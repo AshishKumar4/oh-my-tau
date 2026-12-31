@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type LayoutCell, layoutText, panePlaces, parseLayout, scaleLayout } from "../../src/home/tmux-layout";
 import { Home, Lab, Pty, showing, until, windowState } from "./lab";
+import { keysTest, windowsTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 /** The prefix key of tmux, as the lab's server has it. */
@@ -68,7 +69,7 @@ async function laidOut(
 }
 
 describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
-	it(
+	windowsTest(
 		"gives uneven panes their shares of Home's size, and their layout back, after a terminal that was lost too",
 		async () => {
 			await using lab = new Lab();
@@ -99,7 +100,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it.each([
+	keysTest.each([
 		[168, 70],
 		[82, 156],
 	])(
@@ -130,7 +131,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"gives a window its layout back with the split made in Home within, also after that Home was lost",
 		async () => {
 			await using lab = new Lab();
@@ -159,7 +160,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives three panes their shares, and a room smaller than four panes need the least of each, then all back",
 		async () => {
 			await using lab = new Lab();
@@ -198,7 +199,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"keeps a zoom as it gives the layout back, and gives none back to panes that are not the same any more",
 		async () => {
 			await using lab = new Lab();
@@ -232,7 +233,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives the owner's split windows, 82|156 and 32 over 32 at 239x65, their shares on a smaller screen, and back as they were",
 		async () => {
 			await using lab = new Lab();
@@ -260,7 +261,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"runs a key as written for the pane in view, goes where tmux has the keys after it, and leaves the owner's client where it was",
 		async () => {
 			await using lab = new Lab();
@@ -332,7 +333,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"sends what is typed right after a split into the pane the split made, and closes only the pane asked about in a zoomed window",
 		async () => {
 			await using lab = new Lab();
@@ -379,7 +380,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"lets go of tmux's zoom as the second z asks, after a split of a window of one pane",
 		async () => {
 			await using lab = new Lab();
@@ -403,7 +404,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"reads the user's keys as the prefix comes, and the session's own prefix too",
 		async () => {
 			await using lab = new Lab();
@@ -431,7 +432,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"passes on what a pane in view copies, and nothing of one tmux's zoom hides",
 		async () => {
 			await using lab = new Lab();
@@ -466,7 +467,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"shows the part of a window wider than Home where the active pane's cursor is",
 		async () => {
 			await using lab = new Lab();
@@ -485,7 +486,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"takes back no window another Home holds by a key of the user's; only going in again takes it",
 		async () => {
 			await using lab = new Lab();
@@ -511,7 +512,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"closes no pane asked about once another program took it over, says why, and stays in the window",
 		async () => {
 			await using lab = new Lab();
@@ -541,7 +542,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"runs a new window in the session Home lists the window in, not the one tmux would find for it",
 		async () => {
 			await using lab = new Lab();
@@ -587,7 +588,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"runs `kill-pane -a` as tmux does, keeping the pane in view, and asks nothing",
 		async () => {
 			await using lab = new Lab();
@@ -614,7 +615,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"runs each command of a list written with `\\;`, and types after it where the last one left the keys",
 		async () => {
 			await using lab = new Lab();
@@ -637,7 +638,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"sends a click to no program that took the pane over after the frame clicked on, and to the new one once shown",
 		async () => {
 			await using lab = new Lab();
@@ -678,7 +679,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"reads the list of windows no more than it would when a pane closes as Home starts to show its window",
 		async () => {
 			await using lab = new Lab();
@@ -716,7 +717,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps one client of tmux for a window of four panes",
 		async () => {
 			await using lab = new Lab();
@@ -734,7 +735,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"resizes a pane once a frame as its edge is dragged",
 		async () => {
 			await using lab = new Lab();
@@ -765,7 +766,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"shows a pane again that went to another window and came back with its program",
 		async () => {
 			await using lab = new Lab();
@@ -784,7 +785,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"waits for a key's command that takes long, as tmux does, and types after it where tmux has the keys",
 		async () => {
 			await using lab = new Lab();
@@ -803,7 +804,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"follows a pane the user's key breaks out into a window of its own",
 		async () => {
 			await using lab = new Lab();
@@ -826,7 +827,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"is back in the window after any answer to a question asked there; in the sidebar once the window is gone, and no stray key acts there",
 		async () => {
 			await using lab = new Lab();
@@ -863,7 +864,7 @@ describe.skipIf(!Bun.which("tmux"))("a whole window within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"looks through the session's windows itself: next round, by number, and the last one gone into in that session alone",
 		async () => {
 			await using lab = new Lab();

@@ -27,7 +27,6 @@ import { SIZED_BY, SIZER, WindowSize } from "./tmux-size";
 import {
 	ChangedError,
 	checkFolder,
-	checkVersion,
 	EndedError,
 	commandLine,
 	commandText,
@@ -64,7 +63,7 @@ const PAUSE_AFTER = 1;
 /** How Home's clients attach: of no size of their own. */
 const CLIENT_FLAGS = "ignore-size";
 /** The tmux that runs the user's keys in Home: `source-file -t`, which runs them for the pane in view, came with 3.4. */
-const KEYS_FROM = [3, 4] as const;
+export const KEYS_FROM = [3, 4] as const;
 /**
  * Subscriptions of the client, each of the window, a target tmux 3.6 checks safely once the client has no session any
  * more (those of the session, or of all panes, read the session it does not have, and end the server): of each pane of
@@ -484,6 +483,8 @@ export class TmuxWindow {
 		const groups = making === undefined ? commandGroups(written) : [making];
 		if (!groups) throw new Error(`This needs tmux itself: ${written}`);
 		await this.#ready();
+		// A tmux too old to run them for the pane in view: the command, from Home or an app, says so in one line.
+		if (this.#missing) throw new Error(this.#missing);
 		const runner = this.#freeRunner() ?? (await this.#startRunner());
 		const { window, pane: id } = this.#tmuxOf(pane.id);
 		const known = making !== undefined || laysOut(written);
@@ -522,7 +523,7 @@ export class TmuxWindow {
 		if (!binary) throw new Error(MISSING);
 		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
 		await checkFolder(this.target.server);
-		const runner = new TmuxControl(
+		const runner = await TmuxControl.start(
 			[
 				binary,
 				"-u",
@@ -540,9 +541,10 @@ export class TmuxWindow {
 			{ ...Bun.env, TMUX: undefined, TMUX_PANE: undefined },
 			{
 				output: () => {},
-				// `%config-error <file>:<line>: <what>`, as tmux parses a file before it runs any of it.
+				// `%config-error <file>:<line>: <what>`, as tmux parses a file before it runs any of it; tmux 3.4 and 3.5
+				// write the same words alone on their line.
 				notice: line => {
-					const [, file, what] = /^%config-error (.*):\d+: (.*)$/.exec(line) ?? [];
+					const [, file, what] = /^(?:%config-error )?(\/.*):\d+: (.*)$/.exec(line) ?? [];
 					if (file && what) this.#unread.set(file, what);
 				},
 			},
@@ -644,7 +646,6 @@ export class TmuxWindow {
 	async #run(): Promise<void> {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
-		await checkVersion(binary);
 		const { text: running, at: version } = await versionOf(binary);
 		// What the user's keys need that this tmux has not: typing goes on, and the prefix says so.
 		const missing = isFrom(version, KEYS_FROM)
@@ -691,7 +692,7 @@ export class TmuxWindow {
 		this.#layoutFrom(known, ownPanes);
 		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
 		await checkFolder(target.server);
-		const control = new TmuxControl(
+		const control = await TmuxControl.start(
 			[
 				binary,
 				"-u",

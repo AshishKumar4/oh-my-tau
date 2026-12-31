@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
+import { keysTest, windowsTest } from "./tmux-at";
 
 /** The Home installed before this one, as it may still run in another terminal of the same PC. */
 const OLDER = [path.join(os.homedir(), ".bun", "bin", "omp")];
@@ -24,7 +25,7 @@ async function showsLine(lab: Lab, target: string, text: string): Promise<boolea
 }
 
 describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
-	it(
+	keysTest(
 		"keeps the sidebar beside the window, moves between them with ctrl+\\, and shows the window alone after the prefix and z",
 		async () => {
 			await using lab = new Lab();
@@ -78,7 +79,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it.each(["SIGHUP", "SIGTERM"] as const)(
+	windowsTest.each(["SIGHUP", "SIGTERM"] as const)(
 		"gives a window its size back when the terminal goes away or Home is told to end: %s",
 		async signal => {
 			await using lab = new Lab();
@@ -95,7 +96,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lets the latest to go in size a window: an earlier Home only looks until it goes in again, and only the last gives the size back",
 		async () => {
 			await using lab = new Lab();
@@ -148,7 +149,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it.skipIf(!hasOlder)(
+	windowsTest.skipIf(!hasOlder)(
 		"shares a window with an older Home in either order: each keeps the size before both, and the window ends as it was",
 		async () => {
 			for (const olderFirst of [false, true]) {
@@ -225,7 +226,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		2 * TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lets go of a window when the selection moves to what has none, or a search finds nothing",
 		async () => {
 			await using lab = new Lab();
@@ -243,7 +244,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps a drag that leaves the pane on its edge for the program, and goes on",
 		async () => {
 			await using lab = new Lab();
@@ -288,7 +289,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"shows all panes of a window, sizes it whole, and gives back its size and how its panes were laid out",
 		async () => {
 			await using lab = new Lab();
@@ -340,7 +341,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"after the prefix, the user's own keys: split, the next pane, a key of their own, a new window and back, close a pane",
 		async () => {
 			await using lab = new Lab();
@@ -400,7 +401,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"shows the user's keys a while after the prefix, and puts them away with the next key",
 		async () => {
 			await using lab = new Lab();

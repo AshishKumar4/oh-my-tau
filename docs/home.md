@@ -7,7 +7,7 @@ omoi                     # on this PC
 ssh yourpc -t omoi       # from anywhere else
 ```
 
-Home needs [tmux](https://github.com/tmux/tmux) 3.2 or newer, and 3.4 for your tmux keys within it: with an older one, typing works, and the prefix says what is missing. What you start in Home runs there, so it goes on when you close the terminal or lose the connection. Your own tmux windows are in the list too.
+Home opens windows with [tmux](https://github.com/tmux/tmux) 3.3 or newer, and runs your tmux keys within them from 3.4: with 3.3, typing works, and the prefix says what is missing. With 3.2, as Ubuntu 22.04 has it, Home lists and starts sessions but opens no window, and says why: its server can crash when a pane ends that remain-on-exit keeps while a client like Home's has output of it to send, which 3.3 fixed. The phone and the apps open no terminal there either. What you start in Home runs there, so it goes on when you close the terminal or lose the connection. Your own tmux windows are in the list too.
 
 ## The sidebar and the window
 

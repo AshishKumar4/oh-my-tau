@@ -598,12 +598,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 			await handled;
 			const tab = getTab(name);
 			if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-			const now = spyOn(performance, "now").mockReturnValue(0);
-			const terminate = tab.worker.terminate.bind(tab.worker);
-			const held = spyOn(tab.worker, "terminate").mockImplementation(async () => {
-				await terminate();
-				now.mockReturnValue(30_000);
-			});
+			// The clock stands at the call's start until the tab has its new worker, then past the call's budget: the
+			// re-adoption has its whole budget, however slow the machine, and the call none left after it.
+			const detached = tab.worker;
+			const now = spyOn(performance, "now").mockImplementation(() => (tab.worker === detached ? 0 : 30_000));
 			try {
 				const result = await invoke({ action: "open", url: `${pageUrl}&never`, timeout: 20 }).catch(
 					(error: unknown) => error,
@@ -614,7 +612,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 				expect(page?.url()).toBe(pageUrl);
 			} finally {
 				now.mockRestore();
-				held.mockRestore();
 			}
 		},
 	);

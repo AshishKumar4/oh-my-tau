@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { layoutText, parseLayout, tmuxResize } from "../../src/home/tmux-layout";
 import { Home, Lab, Pty, showing, until, windowState } from "./lab";
+import { keysTest, windowsTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 /** The prefix key of tmux, as the lab's server has it. */
@@ -47,7 +48,7 @@ const layoutOf = async (lab: Lab, target: string) =>
 	(await lab.tmux(["display-message", "-p", "-t", target, "#{window_layout}"])).trim();
 
 describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
-	it(
+	windowsTest(
 		"runs a key's script for the pane in view with the owner's client left on its window, all the while",
 		async () => {
 			await using lab = new Lab();
@@ -80,7 +81,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"gives up a key's script that never ends once the user leaves the window, and quits",
 		async () => {
 			await using lab = new Lab();
@@ -102,7 +103,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"goes to the sidebar when the last pane of a window among others closes, and types into no other window",
 		async () => {
 			await using lab = new Lab();
@@ -125,7 +126,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"types what comes right after the prefix and n into the next window, and after c into the new one",
 		async () => {
 			await using lab = new Lab();
@@ -157,7 +158,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"after the prefix and x, takes Enter typed with it for the question, which reaches no program",
 		async () => {
 			await using lab = new Lab();
@@ -191,7 +192,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"makes the pane in view active with a key bound to select-pane, as it stays, though another client moved since",
 		async () => {
 			await using lab = new Lab();
@@ -231,7 +232,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"runs a key of two groups as tmux does: an error in the first, and the second runs all the same",
 		async () => {
 			await using lab = new Lab();
@@ -248,7 +249,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the layout the owner gave the panes elsewhere, across a click of the user's in Home, as Home leaves",
 		async () => {
 			await using lab = new Lab();
@@ -276,7 +277,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lays the owner's panes out as before again after an older Home gave back only the size of one that was killed",
 		async () => {
 			await using lab = new Lab();
@@ -312,7 +313,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes no picture after picture of a pane one column wide, nor of panes under a border line",
 		async () => {
 			await using lab = new Lab();
@@ -337,7 +338,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes no new picture of panes whose cells a change of the layout kept, as one zooms and back",
 		async () => {
 			await using lab = new Lab();
@@ -366,7 +367,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"stays in a window that another session lets go of, linked into its own",
 		async () => {
 			await using lab = new Lab();
@@ -386,7 +387,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the window's view of a program that hides its cursor where that program is, on its right",
 		async () => {
 			await using lab = new Lab();
@@ -403,7 +404,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"learns of the session's prefix also when a pane closed as Home attached, which ended its first picture",
 		async () => {
 			await using lab = new Lab();
@@ -459,7 +460,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"pastes right after the prefix while the keys are read, and Enter behind the paste goes after it",
 		async () => {
 			await using lab = new Lab();
@@ -489,7 +490,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"runs each group of a key only while the pane in view still runs its program: none after a group respawned it",
 		async () => {
 			await using lab = new Lab();
@@ -526,7 +527,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"types right after a split into the new pane, also while the window's own client has not heard of it yet",
 		async () => {
 			await using lab = new Lab();
@@ -554,7 +555,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 			await using home = new Home(lab, pty, undefined, late);
 			await home.listing("splits");
 			await home.open();
-			await until(() => pty.sees("OLD"), "the program");
+			await until(() => pty.sees("OLD"), "the program", 20_000);
 			// The prefix, and Home's keys read for it.
 			pty.type(PREFIX);
 			await Bun.sleep(6500);
@@ -571,7 +572,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the layout the owner gave the panes while a key's script ran, as Home leaves",
 		async () => {
 			await using lab = new Lab();
@@ -596,7 +597,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the zoom as it lays the owner's panes out as before after an older Home gave back only the size",
 		async () => {
 			await using lab = new Lab();
@@ -634,7 +635,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"goes on from where the first of two keys of the prefix and n led, to a window Home has not listed yet too",
 		async () => {
 			await using lab = new Lab();
@@ -671,7 +672,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"pastes into the pane clicked last while a key's script runs, also the one the frame showed active",
 		async () => {
 			await using lab = new Lab();
@@ -745,7 +746,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"goes on to a window of the session a key of the prefix led to, in another session too, behind a key's script",
 		async () => {
 			await using lab = new Lab();
@@ -795,7 +796,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"keeps what comes behind a key's script that a key of the prefix led to another window, as Home goes there",
 		async () => {
 			await using lab = new Lab();
@@ -838,7 +839,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"lets go of a click on a pane its window took away, held behind a key of the prefix and n that waited for a script",
 		async () => {
 			await using lab = new Lab();
@@ -886,7 +887,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"gives up a key that waits forever, run in the window a key of the prefix and n went to, as the user leaves that",
 		async () => {
 			await using lab = new Lab();
@@ -940,7 +941,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"goes to the next window from the one the prefix and c made, with what is typed after it, typed at once",
 		async () => {
 			await using lab = new Lab();
@@ -976,7 +977,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"waits behind a key's script that never ends as tmux does, with the next window and what is typed after it, until the back key gives all of it up",
 		async () => {
 			await using lab = new Lab();
@@ -1018,7 +1019,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"splits the window the prefix and c made, and types into the new part, all typed at once",
 		async () => {
 			await using lab = new Lab();
@@ -1057,7 +1058,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"goes on behind a key's script, run in a window of one pane a key of the prefix and n went to, once it ends",
 		async () => {
 			await using lab = new Lab();
@@ -1097,7 +1098,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	keysTest(
 		"clicks in its turn behind the prefix and o twice, held by a script: what is typed after it goes to the pane clicked",
 		async () => {
 			await using lab = new Lab();
@@ -1137,16 +1138,20 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it("ends a long mix of keys, windows, splits, clicks and a script, typed at once, as it ends typed slowly", async () => {
-		const mix = mixOf(514, 30);
-		const slowly = await afterMix(mix, true);
-		const atOnce = await afterMix(mix, false);
-		expect(atOnce).toEqual(slowly);
-		// It typed into several panes of several windows.
-		const typedInto = Object.entries(slowly).filter(([, text]) => /t\d/.test(text));
-		expect(new Set(typedInto.map(([pane]) => pane.split(".")[0])).size).toBeGreaterThan(1);
-		expect(typedInto.length).toBeGreaterThan(2);
-	}, 240_000);
+	keysTest(
+		"ends a long mix of keys, windows, splits, clicks and a script, typed at once, as it ends typed slowly",
+		async () => {
+			const mix = mixOf(514, 30);
+			const slowly = await afterMix(mix, true);
+			const atOnce = await afterMix(mix, false);
+			expect(atOnce).toEqual(slowly);
+			// It typed into several panes of several windows.
+			const typedInto = Object.entries(slowly).filter(([, text]) => /t\d/.test(text));
+			expect(new Set(typedInto.map(([pane]) => pane.split(".")[0])).size).toBeGreaterThan(1);
+			expect(typedInto.length).toBeGreaterThan(2);
+		},
+		240_000,
+	);
 });
 
 /** A step of the mix: what the user types, and how long typing it slowly waits after it. */

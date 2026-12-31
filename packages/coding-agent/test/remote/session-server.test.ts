@@ -23,7 +23,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { until } from "../home/lab";
-import { bytesRead, longConversation } from "./conversations";
+import { longConversation, readsOf } from "./conversations";
 import { linkTo } from "./wire";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
@@ -609,11 +609,11 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 
 			// The characters the page left out, of an agent's entry the phone kept from before the service started
 			// again: the agents' files come before the conversation's own.
-			const before = bytesRead();
+			using reads = await readsOf(main);
 			open.receive({ type: "get_entry", id: "whole", entryId: "a1" });
 			const answer = await until(() => frames.find(frame => frame.id === "whole"), "the whole entry");
 			expect(JSON.stringify(answer)).toContain("the agent's task");
-			expect(bytesRead() - before).toBeLessThan(1 << 20);
+			expect(reads.bytes).toBeLessThan(1 << 20);
 
 			// One that is in no file is told so, as an older page before one.
 			open.receive({ type: "get_entry", id: "none", entryId: "nowhere" });
@@ -765,21 +765,23 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect((await Bun.file(sessionManager.getSessionFile()!).text()).trim().split("\n").at(-1)).toContain(
 			"Gone left",
 		);
-		// Opened anew, as after the service started again: the branch the session is on, not the file's last line.
+		// What a phone shows last: its follow's answer, or a snapshot after it.
+		const shown = (frames: Frame[]) => {
+			const last = frames.findLast(frame => frame.id === "follow" || frame.type === "snapshot") as
+				| { data?: { entries: Frame[] }; snapshot?: { entries: Frame[] } }
+				| undefined;
+			return last && ids((last.data ?? last.snapshot)!.entries);
+		};
+		const onBranch = (frames: Frame[]) => JSON.stringify(shown(frames)) === JSON.stringify([start, asked]);
+		// Opened anew straight after, as after the service started again, before the link may have heard of the step
+		// back: it ends on the branch the session is on, not the file's last line, by its answer or the snapshot after it.
 		const again: Frame[] = [];
 		const reopened = opened(again);
 		reopened.receive({ type: "follow", id: "follow" });
-		const { data } = (await until(() => again.find(frame => frame.id === "follow"), "the follow anew")) as {
-			data: { entries: Frame[] };
-		};
-		expect(ids(data.entries)).toEqual([start, asked]);
+		await until(() => onBranch(again), "the branch the session is on, opened anew");
 
-		// Who had it open hears of the step back with what the session does next.
-		await sessionManager.setSessionName("Stepped back");
-		const { snapshot } = (await until(() => frames.find(frame => frame.type === "snapshot"), "the step back")) as {
-			snapshot: { entries: Frame[] };
-		};
-		expect(ids(snapshot.entries)).toEqual([start, asked]);
+		// Who had it open hears of the step back as the session tells it, with nothing else done in the session.
+		await until(() => onBranch(frames), "the step back");
 		open.close();
 		reopened.close();
 		link.close();
@@ -1025,7 +1027,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 				json => (frames.push(JSON.parse(json)), true),
 				() => {},
 			);
-			const before = bytesRead();
+			using reads = await readsOf(main);
 			const askedAt = performance.now();
 			open.receive({ type: "follow", id: "follow", early: true });
 			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
@@ -1035,7 +1037,7 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			expect(data).toMatchObject({ reset: true, status: { sessionId: "conversation-a" } });
 			expect(data.entries.map(entry => entry.id)).toEqual([last.id, "fresh"]);
 			// The newest page of the file at most: no line before it is looked through for the entry it lacks.
-			expect(bytesRead() - before).toBeLessThan(8 << 20);
+			expect(reads.bytes).toBeLessThan(8 << 20);
 			open.close();
 		} finally {
 			link.close();

@@ -26,8 +26,12 @@ export class EndedError extends Error {
 	}
 }
 
-/** Opening a pane needs control mode as tmux 3.2 has it: pausing output, subscriptions. */
-const OPENS_FROM = [3, 2] as const;
+/**
+ * The oldest tmux a control client of ours attaches to: one whose control mode cannot end the server. tmux 3.2 has
+ * pausing output and subscriptions, but its server crashes when a pane's program ends with remain-on-exit on while a
+ * control client still has that pane's output queued (control_write_pending reads the dead pane); 3.3 checks for it.
+ */
+export const CONTROL_FROM = [3, 3] as const;
 /**
  * A format that prints `variables` as one record: each quoted as tmux quotes a word for a shell (`#{q:…}`), between
  * spaces, and `|` after the last, as tmux takes a `;` at the end of a word for the end of a command. Whatever a name,
@@ -235,11 +239,11 @@ export function isFrom(at: readonly [number, number], from: readonly [number, nu
 	return at[0] > from[0] || (at[0] === from[0] && at[1] >= from[1]);
 }
 
-/** Opening needs tmux {@link OPENS_FROM}: older ones would fail with messages of their own. */
+/** A control client needs tmux {@link CONTROL_FROM}: an older one could end the user's server, and is never started. */
 export async function checkVersion(binary: string): Promise<void> {
 	const { text, at } = await versionOf(binary);
-	if (isFrom(at, OPENS_FROM)) return;
+	if (isFrom(at, CONTROL_FROM)) return;
 	throw new Error(
-		`Opening a window needs tmux ${OPENS_FROM.join(".")} or newer; this PC has ${text || "an unknown tmux"}`,
+		`Opening a window needs tmux ${CONTROL_FROM.join(".")} or newer; this computer has ${text || "an unknown tmux"}`,
 	);
 }

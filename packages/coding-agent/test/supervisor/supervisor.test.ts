@@ -511,7 +511,10 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 			await session.prompt("Ask Child twice.");
 			const said = results(session).slice(-2);
 			expect(said.filter(result => result.includes("Sent to Child.")).length).toBe(1);
-			expect((await owned.users()).filter(user => user.sentBy !== undefined).length).toBe(1);
+			// Sent is taken by Child: its entry is written as Child goes on with it.
+			const sent = async () => (await owned.users()).filter(user => user.sentBy !== undefined);
+			await until(async () => (await sent()).length > 0, "the message in Child's file");
+			expect(await sent()).toHaveLength(1);
 		} finally {
 			supervisor.close();
 			await session.dispose();
