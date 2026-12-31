@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
@@ -809,6 +810,32 @@ describe("RPC form dialog", () => {
 	])("%s", async (_case, html, data, expected) => {
 		expect(await answerForm(html, { data }).result).toEqual({ data: expected });
 	});
+
+	/** The answers the omoi apps' shared core builds (crates/core/src/question.rs), every kind of field. */
+	const CORE_CASES: { name: string; html: string; request: { form: object }; data: Record<string, unknown> }[] =
+		JSON.parse(
+			readFileSync(path.join(import.meta.dir, "../../../crates/core/tests/fixtures/questions/forms.json"), "utf8"),
+		);
+	it.each(CORE_CASES.map(c => [c.name, c] as const))(
+		"takes the omoi core's answer: %s",
+		async (_case, { html, request, data }) => {
+			const dialog = dialogHarness();
+			const result = requestRpcFormDialog(
+				dialog.pendingRequests,
+				dialog.output,
+				FRAME_LIMIT,
+				html,
+				undefined,
+				"fields",
+			);
+			// The core read the form the PC sends for this HTML.
+			expect(dialog.wire().form).toEqual(request.form);
+			dialog.respond({ data });
+			// Every field the core answered is carried (an omitted checkbox group the PC fills in as empty).
+			const taken = (await result)?.data ?? {};
+			for (const name of Object.keys(data)) expect(Object.hasOwn(taken, name)).toBe(true);
+		},
+	);
 
 	it("keeps a control named __proto__ as an ordinary key of the data", async () => {
 		const json = '{"__proto__":"x","target":"prod"}';

@@ -117,13 +117,13 @@ fn dialog(computer: &Rc<Computer>, pid: i64, question: Question, toast: Rc<dyn F
 	for part in &question.parts {
 		let group = adw::PreferencesGroup::builder().title(escape(&part.label)).build();
 		match &part.control {
-			Control::Choice { options, many, other } => {
+			Control::Choice { options, many, other, .. } => {
 				let mut first: Option<gtk::CheckButton> = None;
-				let mut entries = options.iter().map(|option| (option.id.clone(), option.label.clone(), option.detail.clone(), option.disabled)).collect::<Vec<_>>();
+				let mut entries = options.iter().map(|option| (option.id.clone(), option.label.clone(), option.detail.clone(), option.disabled, option.mark)).collect::<Vec<_>>();
 				if *other {
-					entries.push((OTHER.to_owned(), "Write my own answer".into(), None, false));
+					entries.push((OTHER.to_owned(), "Write my own answer".into(), None, false, None));
 				}
-				for (id, label, detail, disabled) in entries {
+				for (id, label, detail, disabled, mark) in entries {
 					let check = gtk::CheckButton::new();
 					if !many {
 						match &first {
@@ -137,6 +137,11 @@ fn dialog(computer: &Rc<Computer>, pid: i64, question: Question, toast: Rc<dyn F
 						row.set_subtitle(&escape(&detail));
 					}
 					row.add_prefix(&check);
+					// A checklist's box as the session has it now; the button picks the one to toggle.
+					if let Some(ticked) = mark {
+						let icon = if ticked { "checkbox-checked-symbolic" } else { "checkbox-symbolic" };
+						row.add_suffix(&gtk::Image::builder().icon_name(icon).tooltip_text(if ticked { "Ticked" } else { "Not ticked" }).build());
+					}
 					let part_id = part.id.clone();
 					let choices = choices.clone();
 					let refresh = refresh.clone();

@@ -9,7 +9,8 @@ use crate::hub::HubSession;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
-	Choice { options: Vec<Choice>, many: bool, other: bool },
+	/// `array`: the answer is a list of the values, as the PC takes it for this field (`isArrayChoice`); else one value.
+	Choice { options: Vec<Choice>, many: bool, other: bool, array: bool },
 	Text { placeholder: String, multiline: bool },
 	Card { yes: String, no: String },
 }
@@ -19,7 +20,10 @@ pub struct Choice {
 	pub id: String,
 	pub label: String,
 	pub detail: Option<String>,
+	/// Never answered: not by key, tap, number or quick answer.
 	pub disabled: bool,
+	/// Of a checklist: whether the session has it ticked now; none for an option that is an action (Other, Done).
+	pub mark: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +111,9 @@ impl Question {
 				question.title = request.title.clone();
 				question.is_checklist = request.selection_marker == Some(SelectUiRequestSelectionMarker::Checkbox);
 				let details = request.option_details.as_deref().unwrap_or(&[]);
+				// A checklist's first `markableCount` options carry a box, ticked where the session says; the rest are actions.
+				let markable = request.markable_count.map_or(request.options.len(), |count| usize::try_from(count).unwrap_or(0));
+				let ticked = |index: usize| request.checked_indices.iter().flatten().any(|at| usize::try_from(*at) == Ok(index));
 				let options = request
 					.options
 					.iter()
@@ -116,9 +123,15 @@ impl Question {
 						label: label.clone(),
 						detail: details.get(index).and_then(|detail| detail.description.clone()),
 						disabled: false,
+						mark: (question.is_checklist && index < markable).then(|| ticked(index)),
 					})
 					.collect();
-				question.parts.push(Part { id: "value".into(), label: String::new(), control: Control::Choice { options, many: false, other: false }, required: true });
+				question.parts.push(Part {
+					id: "value".into(),
+					label: String::new(),
+					control: Control::Choice { options, many: false, other: false, array: false },
+					required: true,
+				});
 			}
 			ExtensionUiRequest::Editor(request) => {
 				question.id = request.id.clone();
@@ -185,18 +198,21 @@ impl Question {
 								label: option.value.clone(),
 								detail: Some(rest[mark.len_utf8()..].trim().to_owned()),
 								disabled: option.disabled,
+								mark: None,
 							},
-							None => Choice { id: option.value.clone(), label, detail: None, disabled: option.disabled },
+							None => Choice { id: option.value.clone(), label, detail: None, disabled: option.disabled, mark: None },
 						}
 					})
 					.collect();
 				self.parts.push(Part {
 					id: field.name.clone(),
 					label: plain(&field.label),
-					control: Control::Choice { options, many: field.multi, other: field.other },
+					// As the PC's `isArrayChoice`: a group of several checkboxes, or a multiple select, answers a list.
+					control: Control::Choice { options, many: field.multi, other: field.other, array: field.multi && field.options.len() > 1 },
 					required: field.required,
 				});
-				self.preset.insert(field.name.clone(), field.options.iter().filter(|option| option.checked).map(|option| option.value.clone()).collect());
+				// What the session checked, but for what can never be answered.
+				self.preset.insert(field.name.clone(), field.options.iter().filter(|option| option.checked && !option.disabled).map(|option| option.value.clone()).collect());
 			}
 			FormField::Text(field) => {
 				self.parts.push(Part {
@@ -223,7 +239,7 @@ impl Question {
 			return None;
 		}
 		match &part.control {
-			Control::Choice { options, many: false, other } if options.len() <= 9 && !options.is_empty() => {
+			Control::Choice { options, many: false, other, .. } if options.len() <= 9 && !options.is_empty() => {
 				Some(Quick { asks: (!part.label.is_empty()).then_some(part.label.as_str()), choices: options, other: *other })
 			}
 			_ => None,
@@ -232,11 +248,16 @@ impl Question {
 
 	/// The reply that gives this one choice.
 	pub fn quick_answer(&self, choice: &Choice) -> Option<Value> {
+		if choice.disabled {
+			return None;
+		}
 		let part = self.quick().and(self.parts.first())?;
 		self.response(&HashMap::from([(part.id.clone(), HashSet::from([choice.id.clone()]))]), &HashMap::new())
 	}
 
-	/// The reply, or `None` while something required is missing.
+	/// The reply, or `None` while something required is missing; in the shape the PC checks it in (rpc-mode.ts
+	/// `parseFormDialogResponse`): a choice as one value or a list of them as the field takes it, only enabled options,
+	/// each once, the own answer in place of a single one; a card as `true` or `false`.
 	pub fn response(&self, choices: &HashMap<String, HashSet<String>>, texts: &HashMap<String, String>) -> Option<Value> {
 		let mut data = Map::new();
 		for part in &self.parts {
@@ -252,24 +273,30 @@ impl Question {
 				}
 				Control::Card { .. } => {
 					// A card may be skipped.
-					if let Some(answer) = chosen.and_then(|chosen| chosen.iter().next()) {
-						data.insert(part.id.clone(), Value::String(answer.clone()));
+					match chosen.and_then(|chosen| chosen.iter().next()).map(String::as_str) {
+						Some("true") => _ = data.insert(part.id.clone(), Value::Bool(true)),
+						Some("false") => _ = data.insert(part.id.clone(), Value::Bool(false)),
+						_ => {}
 					}
 				}
-				Control::Choice { options, many, .. } => {
-					let mut answers: Vec<String> =
-						options.iter().filter(|option| chosen.is_some_and(|chosen| chosen.contains(&option.id))).map(|option| option.id.clone()).collect();
-					if chosen.is_some_and(|chosen| chosen.contains(OTHER)) && !text.is_empty() {
-						answers.push(text);
-					}
-					if answers.is_empty() {
-						if part.required {
-							return None;
+				Control::Choice { options, array, .. } => {
+					let mut values: Vec<String> = Vec::new();
+					for option in options {
+						if !option.disabled && chosen.is_some_and(|chosen| chosen.contains(&option.id)) && !values.contains(&option.id) {
+							values.push(option.id.clone());
 						}
-					} else if *many {
-						data.insert(part.id.clone(), Value::Array(answers.into_iter().map(Value::String).collect()));
+					}
+					let own = (chosen.is_some_and(|chosen| chosen.contains(OTHER)) && !text.is_empty()).then_some(text);
+					let value = if *array {
+						values.extend(own);
+						(!values.is_empty()).then(|| Value::Array(values.into_iter().map(Value::String).collect()))
 					} else {
-						data.insert(part.id.clone(), Value::String(answers.swap_remove(0)));
+						own.or_else(|| values.into_iter().next()).map(Value::String)
+					};
+					match value {
+						Some(value) => _ = data.insert(part.id.clone(), value),
+						None if part.required => return None,
+						None => {}
 					}
 				}
 			}
@@ -309,6 +336,47 @@ fn text_of(block: &FormBlock) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Every kind of field, answered as the PC takes it: its own parser accepts each answer (rpc-extension-ui.test.ts).
+	#[test]
+	fn answers_are_what_the_pc_takes() {
+		let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/questions/forms.json")).expect("the cases");
+		for case in cases {
+			let request: ExtensionUiRequest = serde_json::from_value(case["request"].clone()).expect("a form");
+			let question = Question::new(&request).expect("a question");
+			let choices: HashMap<String, HashSet<String>> = serde_json::from_value(case["choices"].clone()).expect("choices");
+			let texts: HashMap<String, String> = serde_json::from_value(case["texts"].clone()).expect("texts");
+			assert_eq!(question.response(&choices, &texts), Some(json!({"id": "f", "data": case["data"]})), "{}", case["name"]);
+		}
+	}
+
+	/// A checklist shows what the session has ticked, apart from what is picked to toggle; its actions carry no box. A
+	/// disabled option is never answered, also not quickly.
+	#[test]
+	fn checklists_show_their_ticks_and_disabled_options_answer_nothing() {
+		let request: ExtensionUiRequest = serde_json::from_value(json!({"type": "extension_ui_request", "method": "select", "id": "c", "title": "Which?",
+			"options": ["A", "B", "C", "Done"], "selectionMarker": "checkbox", "checkedIndices": [1], "markableCount": 3}))
+		.expect("a checklist");
+		let question = Question::new(&request).expect("a question");
+		let Control::Choice { options, .. } = &question.parts[0].control else { panic!("a choice") };
+		assert_eq!(options.iter().map(|option| option.mark).collect::<Vec<_>>(), [Some(false), Some(true), Some(false), None]);
+		assert!(question.quick().is_none(), "a checklist asks again after each choice");
+		assert_eq!(question.response(&HashMap::from([("value".into(), HashSet::from(["B".into()]))]), &HashMap::new()), Some(json!({"id": "c", "value": "B"})));
+
+		let form: ExtensionUiRequest = serde_json::from_value(json!({"type": "extension_ui_request", "method": "form_fields", "id": "f",
+			"form": {"cards": [], "sections": [{"title": [{"text": "Pick"}], "fieldset": false, "blocks": [
+				{"kind": "field", "field": {"kind": "choice", "name": "p", "multi": false, "select": false, "other": false, "required": true, "label": [],
+					"options": [{"value": "a", "label": [{"text": "A"}], "checked": true, "disabled": true}, {"value": "b", "label": [{"text": "B"}], "checked": false, "disabled": false}]}}]}]}}))
+		.expect("a form");
+		let question = Question::new(&form).expect("a question");
+		assert!(question.preset.get("p").is_some_and(HashSet::is_empty), "a disabled option is not preset");
+		let quick = question.quick().expect("one key answers it");
+		assert_eq!(question.quick_answer(&quick.choices[0]), None);
+		assert_eq!(question.quick_answer(&quick.choices[1]), Some(json!({"id": "f", "data": {"p": "b"}})));
+		let session: HubSession = serde_json::from_value(json!({"pid": 1, "project": "/a", "status": "asking", "since": 0, "runningAgents": 0, "controllable": true, "dialog": form}))
+			.expect("a session");
+		assert_eq!(number(Some(&session), 1, Some("f")), Number::Message, "a disabled option's number is a message");
+	}
 
 	#[test]
 	fn a_question_takes_the_answer_its_dialog_wants() {
