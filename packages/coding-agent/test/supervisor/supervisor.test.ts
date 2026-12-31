@@ -367,7 +367,9 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 	}, 30_000);
 
 	it("lets in only its supervisor's messages, at the session's own moment, as plain words", async () => {
-		await using owned = await Owned.start(home.path(), 300, 500);
+		// The owner's quiet time: long enough that a draft still counts as writing when the call after it comes.
+		const quietMs = 2_000;
+		await using owned = await Owned.start(home.path(), quietMs, 500);
 		using client = new Client(owned.pid);
 		// A refusal is the session's answer, with why: no failure.
 		const error = (answer: Record<string, unknown>) =>
@@ -451,7 +453,7 @@ describe.skipIf(process.platform === "win32")("a supervisor and a session it own
 		expect(isRecord(writing.data) && isRecord(writing.data.passes) && typeof writing.data.passes.at).toBe("number");
 		await owned.type("Done typing.");
 		await until(async () => (await owned.users()).some(user => user.text === "Done typing."), "the owner's message");
-		await Bun.sleep(300);
+		await Bun.sleep(quietMs);
 		const unread = await client.call({ ...said, submission: "s-6" });
 		expect(error(unread)).toContain("not read");
 		// The supervisor's own read ends it, nothing of the session's: it passes by nothing else.

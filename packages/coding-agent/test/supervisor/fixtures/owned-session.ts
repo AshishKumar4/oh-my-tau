@@ -4,7 +4,8 @@
  * owner's quiet time for a supervisor's message is the first argument, and how long its model takes for an answer the
  * second, both in milliseconds. Once it serves its socket it
  * prints `{file, sessionId}`, then takes one JSON command a line on stdin:
- * - `{do:"type", text}`: the owner sends `text` from its terminal, as they would; answers `{}` at once.
+ * - `{do:"type", text}`: the owner sends `text` from its terminal, as Enter does, its draft left as it is; answers
+ *   `{}` at once.
  * - `{do:"draft", text}`: the owner types `text` into its composer, key by key, and leaves it there; answers `{}`.
  * - `{do:"ask", text}`: its agent asks the owner `text` with the `ask` tool; answers `{}`.
  * - `{do:"answer", answers, notes}`: the owner answers an `ask` with these fields; answers `{}`.
@@ -99,7 +100,13 @@ for await (const chunk of process.stdin) {
 			continue;
 		}
 		if (command.do === "type") {
-			mode.onInputCallback?.(mode.startPendingSubmission({ text: command.text }));
+			// Where Enter sends it (input-controller.ts): to the input loop that waits for it, or, between turns, while the
+			// loop ends the last one, as a prompt of its own. The loop alone lost what came in a turn's last steps.
+			if (mode.onInputCallback) mode.onInputCallback(mode.startPendingSubmission({ text: command.text }));
+			else
+				void mode.withLocalSubmission(command.text, () =>
+					session.prompt(command.text, { streamingBehavior: "steer" }),
+				);
 		} else if (command.do === "draft") {
 			terminal.type(command.text);
 			await terminal.settle();
