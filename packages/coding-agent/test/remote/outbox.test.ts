@@ -64,20 +64,19 @@ describe("a phone's outbox", () => {
 		).toEqual(Array.from({ length: 20 }, (_, n) => n));
 	});
 
-	it("sends more while round trips stay short, and less once they swell", () => {
+	it("keeps on its way twice what the line delivers in a round trip, and never more", () => {
 		const { outbox, out, pong } = phone();
 		for (let n = 0; n < 400; n++) outbox.send(page(n), "s:7");
 		const first = outbox.window;
-		for (let round = 0; round < 3; round++) pong(700);
-		const grown = outbox.window;
-		expect(grown).toBeGreaterThan(first);
-		// Bytes queue in the network: the trip doubles.
-		pong(1600);
-		expect(outbox.window).toBeLessThan(grown);
-		// Never more on the way than the window allows.
-		const confirmedBefore = out.length;
-		pong(700);
-		expect((out.length - confirmedBefore) * page(0).length).toBeLessThanOrEqual(outbox.window + page(0).length);
+		const sentAt = (from: number) => (out.length - from) * page(0).length;
+		// The line takes all that went each round trip: its pace is what it was given, and more goes each time.
+		let from = out.length;
+		for (let round = 0; round < 4; round++) {
+			pong(700);
+			expect(sentAt(from)).toBeLessThanOrEqual(outbox.window + page(0).length);
+			from = out.length;
+		}
+		expect(outbox.window).toBeGreaterThan(first);
 	});
 
 	it("sends everything to a phone that answers no ping, once its patience is over", async () => {

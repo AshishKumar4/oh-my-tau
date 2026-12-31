@@ -13,17 +13,16 @@
  * - What waits is bounded as the socket bounds what it holds: more than 16 MiB waiting, as for a phone that reads
  *   nothing for long while much is said, ends the connection rather than drop a frame that what follows builds on.
  * - The line's pace comes from WebSocket pings: the phone's pong for a ping comes after every byte before it arrived,
- *   so each pong tells how long its bytes took, with no help from the app. While that stays near the shortest round
- *   trip, the line takes more and the bytes on the way may grow; once it swells, bytes queue in the network and they
- *   shrink (as TCP Vegas and LEDBAT judge a line). A phone that answers no ping gets frames as they come, as before.
+ *   so the pongs tell the round trip and what the line delivers while it is kept busy, with no help from the app. On
+ *   the way are twice the bytes the line holds (its best rate of late times its shortest round trip, as BBR keeps
+ *   it): enough to keep it full, and a frame that waits waits about two round trips at most. A phone that answers no
+ *   ping gets frames as they come, as before.
  */
 
 /** How many bytes may be on their way before the line's pace is known, and at least. */
 const FIRST_WINDOW = 64 * 1024;
-const LEAST_WINDOW = 16 * 1024;
-/** A trip this much longer than the shortest one means bytes queue in the network: fewer go. Shorter: more may. */
-const QUEUED_MS = (shortest: number) => shortest + Math.max(100, shortest);
-const FREE_MS = (shortest: number) => shortest + Math.max(30, shortest / 4);
+/** Bytes on the way, in round trips of the line's best rate. */
+const GAIN = 2;
 /** A frame this large or larger waits for the frames of other streams. */
 export const LARGE_FRAME = 4 * 1024;
 /** Round trips and rates are those of this long. */
@@ -72,7 +71,10 @@ export class Outbox {
 	#nextMark = 1;
 	/** Round trips and delivery rates seen lately, with when. */
 	#trips: { at: number; ms: number }[] = [];
-	#window = FIRST_WINDOW;
+	/** The line's best delivery rates of late, bytes a millisecond, with when; and the last pong, with whether the line
+	 * was kept busy since it. */
+	#rates: { at: number; perMs: number }[] = [];
+	#lastPong: { at: number; busy: boolean } | undefined;
 	/** Whether the phone answers pings; undefined until it did or the patience ran out. */
 	#pongs: boolean | undefined;
 	#firstPingAt: number | undefined;
@@ -97,9 +99,13 @@ export class Outbox {
 		return !this.#held && this.#queued < this.window;
 	}
 
-	/** Bytes that may be on their way now: about what the line holds without a queue of its own. */
+	/** Bytes that may be on their way now: twice what the line holds, once its pace is known. */
 	get window(): number {
-		return this.#window;
+		const now = this.#now();
+		const trip = Math.min(...this.#trips.filter(t => now - t.at < MEMORY_MS).map(t => t.ms));
+		const rate = Math.max(...this.#rates.filter(r => now - r.at < MEMORY_MS).map(r => r.perMs));
+		if (!Number.isFinite(trip) || !Number.isFinite(rate)) return FIRST_WINDOW;
+		return Math.max(FIRST_WINDOW, Math.ceil(GAIN * trip * rate));
 	}
 
 	/** Streams followed ahead of need. */
@@ -153,13 +159,16 @@ export class Outbox {
 		this.#marks = this.#marks.slice(at + 1);
 		const bytes = confirmed.upTo - this.#confirmed;
 		this.#confirmed = confirmed.upTo;
-		const trip = now - confirmed.at;
-		this.#trips = [...this.#trips.filter(t => now - t.at < MEMORY_MS), { at: now, ms: trip }];
-		const shortest = Math.min(...this.#trips.map(t => t.ms));
-		if (trip > QUEUED_MS(shortest)) this.#window = Math.max(LEAST_WINDOW, Math.floor(this.#window * 0.75));
-		// Only a window that held frames back learns that the line takes more.
-		else if (trip < FREE_MS(shortest) && this.#queue.length > 0) this.#window += bytes;
+		this.#trips = [...this.#trips.filter(t => now - t.at < MEMORY_MS), { at: now, ms: now - confirmed.at }];
+		// A rate counts only of a stretch the line was kept busy all along: one with gaps tells of the app, not the line.
+		const last = this.#lastPong;
+		if (last?.busy && now > last.at)
+			this.#rates = [
+				...this.#rates.filter(r => now - r.at < MEMORY_MS),
+				{ at: now, perMs: bytes / (now - last.at) },
+			];
 		this.#pump();
+		this.#lastPong = { at: now, busy: this.#queue.length > 0 || this.#inFlight >= this.window / 2 };
 	}
 
 	close(): void {
@@ -190,6 +199,8 @@ export class Outbox {
 				break;
 			}
 			const at = this.#next();
+			// What is followed ahead of need fills half the window at most: what the user asks next waits less.
+			if (paced && this.#queue[at]!.later && this.#inFlight >= this.window / 2) break;
 			const [waiting] = this.#queue.splice(at, 1);
 			this.#queued -= waiting!.text.length;
 			const sent = this.#wire.send(waiting!.text);
