@@ -6,16 +6,24 @@
  * - Frames keep their order within their stream (a session, a view, the list, the rest). A small frame goes before
  *   large ones of other streams; the list goes after small frames and before large ones; a large one goes as the line
  *   takes it. A stream whose frame waits holds its later frames behind it.
+ * - A stream the phone follows ahead of need (a session it warms, not on screen) gets what the line has left: its
+ *   frames go after all others, until the phone looks at it.
  * - A change of the list or the terminals that still waits takes the next one in: what is sent is the newest state, so
  *   on a slow line those lines come less often.
+ * - What waits is bounded as the socket bounds what it holds: more than 16 MiB waiting, as for a phone that reads
+ *   nothing for long while much is said, ends the connection rather than drop a frame that what follows builds on.
  * - The line's pace comes from WebSocket pings: the phone's pong for a ping comes after every byte before it arrived,
- *   so the pings measure the round trip and what the line delivers, with no help from the app. A phone that answers no
- *   ping gets frames as they come, as before.
+ *   so each pong tells how long its bytes took, with no help from the app. While that stays near the shortest round
+ *   trip, the line takes more and the bytes on the way may grow; once it swells, bytes queue in the network and they
+ *   shrink (as TCP Vegas and LEDBAT judge a line). A phone that answers no ping gets frames as they come, as before.
  */
 
 /** How many bytes may be on their way before the line's pace is known, and at least. */
 const FIRST_WINDOW = 64 * 1024;
 const LEAST_WINDOW = 16 * 1024;
+/** A trip this much longer than the shortest one means bytes queue in the network: fewer go. Shorter: more may. */
+const QUEUED_MS = (shortest: number) => shortest + Math.max(100, shortest);
+const FREE_MS = (shortest: number) => shortest + Math.max(30, shortest / 4);
 /** A frame this large or larger waits for the frames of other streams. */
 export const LARGE_FRAME = 4 * 1024;
 /** Round trips and rates are those of this long. */
@@ -23,12 +31,16 @@ const MEMORY_MS = 10_000;
 /** A phone that answered no ping in this long gets frames as they come. */
 const PONG_PATIENCE_MS = 5_000;
 const MAX_PINGS = 8;
+/** What may wait for one phone: what Bun holds for a socket before it drops (its `backpressureLimit`). */
+const MOST_WAITING = 16 * 1024 * 1024;
 
 /** The ways out of the outbox: the phone's socket. */
 export interface Wire {
 	/** Bytes handed over, or -1 when the socket holds them back until `drain`, or 0 when it dropped them. */
 	send(text: string): number;
 	ping(mark: number): void;
+	/** More waits than a phone that reads would ever leave: the connection ends. */
+	end(): void;
 }
 
 /** Takes a newer change of a list into an older one that still waits. */
@@ -38,6 +50,8 @@ interface Waiting {
 	text: string;
 	stream: string;
 	merge?: Merge;
+	/** Of a stream followed ahead of need. */
+	later?: boolean;
 }
 
 interface Mark {
@@ -58,19 +72,24 @@ export class Outbox {
 	#nextMark = 1;
 	/** Round trips and delivery rates seen lately, with when. */
 	#trips: { at: number; ms: number }[] = [];
-	#rates: { at: number; perMs: number }[] = [];
-	#lastConfirm: { at: number; bytes: number } | undefined;
+	#window = FIRST_WINDOW;
 	/** Whether the phone answers pings; undefined until it did or the patience ran out. */
 	#pongs: boolean | undefined;
 	#firstPingAt: number | undefined;
 	/** The socket holds bytes back until it drains. */
 	#held = false;
 	#closed = false;
+	/** A send was answered that nothing more is taken, and no word that it is came since. */
+	#stuck = false;
+	/** Looks again once the patience for a first pong is over, so a queue never waits on a phone that answers none. */
+	#patience: NodeJS.Timeout | undefined;
 	readonly #onFlowing: () => void;
+	readonly #now: () => number;
 
-	constructor(wire: Wire, onFlowing: () => void) {
+	constructor(wire: Wire, onFlowing: () => void, now: () => number = () => performance.now()) {
 		this.#wire = wire;
 		this.#onFlowing = onFlowing;
+		this.#now = now;
 	}
 
 	/** Whether more may be queued without growing a backlog: the hub's views and lines wait while not. */
@@ -78,13 +97,20 @@ export class Outbox {
 		return !this.#held && this.#queued < this.window;
 	}
 
-	/** Bytes that may be on their way now: one and a half round trips of what the line delivers. */
+	/** Bytes that may be on their way now: about what the line holds without a queue of its own. */
 	get window(): number {
-		const now = performance.now();
-		const trip = Math.min(...this.#trips.filter(t => now - t.at < MEMORY_MS).map(t => t.ms));
-		const rate = Math.max(...this.#rates.filter(r => now - r.at < MEMORY_MS).map(r => r.perMs));
-		if (!Number.isFinite(trip) || !Number.isFinite(rate)) return FIRST_WINDOW;
-		return Math.max(LEAST_WINDOW, Math.ceil(1.5 * trip * rate));
+		return this.#window;
+	}
+
+	/** Streams followed ahead of need. */
+	readonly #later = new Set<string>();
+
+	/** The phone follows `stream` ahead of need, or looks at it now: what of it waits goes as that says. */
+	later(stream: string, later: boolean): void {
+		if (later) this.#later.add(stream);
+		else this.#later.delete(stream);
+		for (const waiting of this.#queue) if (waiting.stream === stream) waiting.later = later;
+		if (!later) this.#pump();
 	}
 
 	/** Queues `text` of `stream`; with `merge`, a change that still waits there takes it in instead. */
@@ -96,11 +122,19 @@ export class Outbox {
 			this.#queued += merged.length - last.text.length;
 			last.text = merged;
 		} else {
-			this.#queue.push({ text, stream, merge });
+			this.#queue.push({ text, stream, merge, later: this.#later.has(stream) || undefined });
 			this.#queued += text.length;
 		}
+		if (this.#queued > MOST_WAITING) {
+			this.close();
+			this.#wire.end();
+			return false;
+		}
 		this.#pump();
-		return this.flowing;
+		const flowing = this.flowing;
+		// Told it takes nothing more: the hub's views and lines wait until told otherwise.
+		if (!flowing) this.#stuck = true;
+		return flowing;
 	}
 
 	/** The socket takes more again. */
@@ -111,7 +145,7 @@ export class Outbox {
 
 	/** The phone's pong for `mark`: everything sent before it arrived. */
 	pong(mark: number): void {
-		const now = performance.now();
+		const now = this.#now();
 		const at = this.#marks.findIndex(m => m.mark === mark);
 		if (at < 0) return;
 		this.#pongs = true;
@@ -119,20 +153,18 @@ export class Outbox {
 		this.#marks = this.#marks.slice(at + 1);
 		const bytes = confirmed.upTo - this.#confirmed;
 		this.#confirmed = confirmed.upTo;
-		this.#trips = [...this.#trips.filter(t => now - t.at < MEMORY_MS), { at: now, ms: now - confirmed.at }];
-		// What the line delivered since the confirmation before, while bytes were on their way all the time.
-		const last = this.#lastConfirm;
-		if (last && now > last.at && this.#sent - this.#confirmed + bytes > 0)
-			this.#rates = [
-				...this.#rates.filter(r => now - r.at < MEMORY_MS),
-				{ at: now, perMs: bytes / (now - last.at) },
-			];
-		this.#lastConfirm = { at: now, bytes };
+		const trip = now - confirmed.at;
+		this.#trips = [...this.#trips.filter(t => now - t.at < MEMORY_MS), { at: now, ms: trip }];
+		const shortest = Math.min(...this.#trips.map(t => t.ms));
+		if (trip > QUEUED_MS(shortest)) this.#window = Math.max(LEAST_WINDOW, Math.floor(this.#window * 0.75));
+		// Only a window that held frames back learns that the line takes more.
+		else if (trip < FREE_MS(shortest) && this.#queue.length > 0) this.#window += bytes;
 		this.#pump();
 	}
 
 	close(): void {
 		this.#closed = true;
+		clearTimeout(this.#patience);
 		this.#queue.length = 0;
 		this.#queued = 0;
 	}
@@ -143,16 +175,20 @@ export class Outbox {
 
 	#paced(): boolean {
 		if (this.#pongs !== undefined) return this.#pongs;
-		if (this.#firstPingAt !== undefined && performance.now() - this.#firstPingAt > PONG_PATIENCE_MS)
-			this.#pongs = false;
+		if (this.#firstPingAt !== undefined && this.#now() - this.#firstPingAt > PONG_PATIENCE_MS) this.#pongs = false;
 		return this.#pongs !== false;
 	}
 
 	#pump(): void {
-		const wasFlowing = this.flowing;
 		while (!this.#held && this.#queue.length > 0) {
 			const paced = this.#paced();
-			if (paced && this.#inFlight >= this.window) break;
+			if (paced && this.#inFlight >= this.window) {
+				if (this.#pongs === undefined && this.#firstPingAt !== undefined && this.#patience === undefined) {
+					const left = PONG_PATIENCE_MS - (this.#now() - this.#firstPingAt);
+					this.#patience = setTimeout(() => this.#pump(), Math.max(0, left) + 1);
+				}
+				break;
+			}
 			const at = this.#next();
 			const [waiting] = this.#queue.splice(at, 1);
 			this.#queued -= waiting!.text.length;
@@ -162,25 +198,32 @@ export class Outbox {
 			if (sent < 0) this.#held = true;
 		}
 		this.#mark();
-		if (!wasFlowing && this.flowing) this.#onFlowing();
+		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
+		if (this.#stuck && this.flowing) {
+			this.#stuck = false;
+			queueMicrotask(this.#onFlowing);
+		}
 	}
 
 	/**
-	 * The frame to send next: the first small one whose stream has nothing before it, then the oldest change of a
-	 * list, then the oldest frame.
+	 * The frame to send next, of those whose stream has nothing before it: the first small one, then the oldest change
+	 * of a list, then the oldest large one; those of streams followed ahead of need after all others.
 	 */
 	#next(): number {
 		const blocked = new Set<string>();
-		let list = -1;
+		let [list, large, later] = [-1, -1, -1];
 		for (let at = 0; at < this.#queue.length; at++) {
-			const { text, stream, merge } = this.#queue[at]!;
-			if (blocked.has(stream)) continue;
-			if (merge) {
+			const waiting = this.#queue[at]!;
+			if (blocked.has(waiting.stream)) continue;
+			blocked.add(waiting.stream);
+			if (waiting.later) {
+				if (later < 0) later = at;
+			} else if (waiting.merge) {
 				if (list < 0) list = at;
-			} else if (text.length < LARGE_FRAME) return at;
-			blocked.add(stream);
+			} else if (waiting.text.length < LARGE_FRAME) return at;
+			else if (large < 0) large = at;
 		}
-		return list >= 0 ? list : 0;
+		return [list, large, later].find(at => at >= 0) ?? 0;
 	}
 
 	/** A ping after the bytes sent since the last one, so the phone's pong confirms them. */
@@ -188,12 +231,13 @@ export class Outbox {
 		const upTo = this.#sent;
 		const lastUpTo = this.#marks.at(-1)?.upTo ?? this.#confirmed;
 		if (upTo === lastUpTo || this.#pongs === false) return;
-		// While much waits, a mark per half window is enough; the last bytes before a pause always get one.
-		if (this.#queue.length > 0 && upTo - lastUpTo < this.window / 2) return;
+		// One mark on its way at a time, or one more per half window: what a mark leaves out gets the next once its pong
+		// came, so a frame alone, as a word of a reply, costs no ping of its own.
+		if (this.#marks.length > 0 && upTo - lastUpTo < this.window / 2) return;
 		if (this.#marks.length >= MAX_PINGS) return;
 		const mark = this.#nextMark++;
-		this.#marks.push({ mark, upTo, at: performance.now() });
-		this.#firstPingAt ??= performance.now();
+		this.#marks.push({ mark, upTo, at: this.#now() });
+		this.#firstPingAt ??= this.#now();
 		this.#wire.ping(mark);
 	}
 }

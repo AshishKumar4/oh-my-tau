@@ -188,6 +188,11 @@ function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: st
  */
 export type Send = (text: string, stream: string, merge?: Merge) => boolean;
 
+/** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
+export interface Ahead {
+	later(stream: string, later: boolean): void;
+}
+
 const mergeSessions = mergeChanges("pid");
 const mergeTerminals = mergeChanges("id");
 
@@ -241,10 +246,12 @@ export class HubClient {
 	readonly #lines: (() => void)[] = [];
 	#closed: Promise<void> | undefined;
 	#flowing = true;
+	readonly #ahead: Ahead | undefined;
 
-	constructor(hub: Hub, send: Send) {
+	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
 		this.#send = send;
+		this.#ahead = ahead;
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),
 			view => view.dropped(),
@@ -358,7 +365,7 @@ export class HubClient {
 		else if (request.op === "lines") this.#readLines(request);
 		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
-		else if (request.op === "open") this.#openSession(pid);
+		else if (request.op === "open") this.#openSession(pid, request.later === true);
 		else if (request.op === "close") this.#closeSession(pid);
 		else void this.#hub.answer(request, this);
 	}
@@ -449,7 +456,9 @@ export class HubClient {
 		session?.close();
 	}
 
-	#openSession(pid: number): void {
+	/** Opens `pid`, or tells again whether the phone follows it ahead of need (`later`) or looks at it. */
+	#openSession(pid: number, later: boolean): void {
+		this.#ahead?.later(`s:${pid}`, later);
 		// Open already: what the phone asked of it is still to be answered.
 		if (this.#open.has(pid)) return;
 		if (!this.#hub.peer(pid) || this.#open.size >= MAX_OPEN) return this.send({ t: "closed", pid });
@@ -1235,10 +1244,10 @@ export class Hub {
 		return told ?? room;
 	}
 
-	connect(send: Send): HubClient {
+	connect(send: Send, ahead?: Ahead): HubClient {
 		// Bring the others up to date first: from here on all phones have the same list.
 		this.#publish();
-		const client = new HubClient(this, send);
+		const client = new HubClient(this, send, ahead);
 		this.#clients.add(client);
 		this.#readTerminals();
 		client.send({ t: "sessions", sessions: [...this.#sent.values()].map(({ session }) => session) });

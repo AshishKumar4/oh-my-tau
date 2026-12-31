@@ -20,6 +20,8 @@ A client is gone only once all it held is settled: what it had typed has reached
 
 A frame the paired transport cannot take any more, as of a phone that reads nothing for long while much is said, ends the connection: what followed would build on what the phone never got. The phone connects again and gets everything anew.
 
+What the service sends a paired phone waits in the service, not in the network, and goes in the order that serves the user. About one and a half round trips of it are on the way at a time: the service pings the phone over the WebSocket, and the phone's pong, which comes after every byte before the ping, tells the round trip and what the line delivers. A phone that answers no ping within 5 seconds gets everything as it comes. Frames keep their order within a session (its `closed` with it), within a view, within the list and within the terminals. Across those, a small frame (under 4 KB) goes before large ones, changes of the list and of the terminals go after small frames and before large ones, and sessions opened `later` go last. A change of the list or of the terminals that still waits takes in the next one, the newer state winning, so on a slow line those lines come less often. So a keystroke's screen, an answer or a word of a reply never waits behind pages still crossing a slow line.
+
 ## The first frame
 
 ```json
@@ -82,7 +84,7 @@ A step that asks waits for `signInReply` with its `n`. A client runs one sign-in
 
 | Frame | Meaning |
 | --- | --- |
-| `{op:"open", pid}` | The client follows the session |
+| `{op:"open", pid, later?}` | The client follows the session. With `later: true` it follows it ahead of need, as a session it brings up to date that is not on screen: on a slow line its frames go after all others. `{op:"open", pid}` again while it is open makes it one the user looks at |
 | `{s:pid, f:frame}` | Both ways: the session's own [follow](rpc.md#following-a-session) frames and commands |
 | `{op:"close", pid}` | The client stops following it. It has no answer |
 | `{t:"closed", pid}` | The session ended, or could not be opened |
