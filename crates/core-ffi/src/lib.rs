@@ -564,6 +564,8 @@ pub struct ConversationState {
 	pub session_id: Option<String>,
 	pub is_current: bool,
 	pub is_asking: bool,
+	/// What shows is what is now, as far as the computer told.
+	pub shows_now: bool,
 	pub has_more: bool,
 	pub has_ended: bool,
 	pub held_messages: u64,
@@ -580,6 +582,7 @@ impl From<conversation::State> for ConversationState {
 			session_id: state.session_id,
 			is_current: state.is_current,
 			is_asking: state.is_asking,
+			shows_now: state.shows_now,
 			has_more: state.has_more,
 			has_ended: state.has_ended,
 			held_messages: u64::try_from(state.held_messages).expect("a count fits 64 bits"),

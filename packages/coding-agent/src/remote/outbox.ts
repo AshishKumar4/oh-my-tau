@@ -51,6 +51,8 @@ export interface How {
 	merge?: Merge;
 	/** Nothing queued behind it goes before it, of any stream. */
 	barrier?: boolean;
+	/** Streams it does not overtake: it tells of what waits in them. */
+	behind?: string[];
 }
 
 interface Waiting {
@@ -61,6 +63,8 @@ interface Waiting {
 	later?: boolean;
 	/** Nothing queued behind it goes before it, of any stream: a session's end, which the list after it builds on. */
 	barrier?: boolean;
+	/** Streams it does not overtake, as the news of an answer the answer itself. */
+	behind?: string[];
 }
 
 interface Mark {
@@ -130,15 +134,16 @@ export class Outbox {
 	}
 
 	/** Queues `text` of `stream`. */
-	send(text: string, stream: string, { merge, barrier }: How = {}): boolean {
+	send(text: string, stream: string, { merge, barrier, behind }: How = {}): boolean {
 		if (this.#closed) return false;
 		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
 			const merged = merge!(last.text, text);
 			this.#queued += merged.length - last.text.length;
 			last.text = merged;
+			if (behind) last.behind = [...(last.behind ?? []), ...behind];
 		} else {
-			this.#queue.push({ text, stream, merge, barrier, later: this.#later.has(stream) || undefined });
+			this.#queue.push({ text, stream, merge, barrier, behind, later: this.#later.has(stream) || undefined });
 			this.#queued += text.length;
 		}
 		if (this.#queued > MOST_WAITING) {
@@ -256,7 +261,7 @@ export class Outbox {
 		let [list, large, later] = [-1, -1, -1];
 		for (let at = 0; at < this.#queue.length; at++) {
 			const waiting = this.#queue[at]!;
-			if (!blocked.has(waiting.stream)) {
+			if (!blocked.has(waiting.stream) && !waiting.behind?.some(stream => blocked.has(stream))) {
 				if (waiting.later) {
 					if (later < 0) later = at;
 				} else if (waiting.merge) {

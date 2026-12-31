@@ -202,8 +202,14 @@ function streamOf(frame: Record<string, unknown>): { stream: string; how?: How }
 	// A session's end goes before anything after it: the list that follows may tell where it went on.
 	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
 	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
-	// The whole list is the base the changes after it build on: it is never merged.
-	if (frame.t === "sessions") return { stream: "list", how: frame.sessions ? undefined : { merge: mergeSessions } };
+	if (frame.t === "sessions") {
+		// The whole list is the base the changes after it build on: it is never merged.
+		if (frame.sessions) return { stream: "list" };
+		// The news of an answer does not come before the answer: an app that shows the session would take it for read.
+		const changed = (frame.changed ?? []) as HubSession[];
+		const behind = changed.filter(session => session.reply).map(session => `s:${session.pid}`);
+		return { stream: "list", how: { merge: mergeSessions, ...(behind.length > 0 ? { behind } : {}) } };
+	}
 	// With the answers: the answer to `terminals` is the base its changes build on.
 	if (frame.t === "terminals") return { stream: "main", how: { merge: mergeTerminals } };
 	return { stream: "main" };

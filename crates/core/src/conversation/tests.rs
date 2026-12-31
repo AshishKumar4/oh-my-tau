@@ -949,6 +949,7 @@ fn while_the_computer_asks_another_conversation_is_kept_unseen() {
 	// The file's page tells of a fork and of newer entries: kept unseen.
 	app.receive(&mut conversation, snapshot(vec![said("e1"), said("e2")], true, false, json!({"sessionId": "b", "asking": true, "title": "Busy"})));
 	assert!(conversation.is_asking() && conversation.status().title.as_deref() == Some("Busy"));
+	assert!(conversation.is_current() && !conversation.state().shows_now, "the copy shows, not what is now");
 	assert!(conversation.entries().iter().map(|entry| entry.id.as_str()).eq(["e1"]) && conversation.session_id() == Some("a"));
 	assert!(conversation.outbox()[0].taken && app.disk.get("a") == copy_of_a.as_ref() && !app.disk.contains_key("b"));
 	// Meanwhile the file tells more, and a status from it names the fork and a line without our message: kept unseen, and
@@ -972,6 +973,24 @@ fn while_the_computer_asks_another_conversation_is_kept_unseen() {
 	let kept_a = app.kept("a").expect("a's copy");
 	assert!(kept_a.entries.iter().all(|entry| entry.id == "e1") && kept_a.outbox.iter().any(|message| message.text == "written while it asks"));
 	assert!(app.prompts().is_empty());
+}
+
+/// What shows is what is now once the file told of it while the session is asked: its newer entries, or that there are
+/// none. A file that could not be read tells nothing, though it is the same conversation.
+#[test]
+fn what_shows_is_now_only_where_the_computer_told_it() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	assert!(conversation.state().shows_now);
+	for (page, reset, is_now) in [(vec![said("e2")], false, true), (vec![], false, true), (vec![], true, false)] {
+		app.breaks(&mut conversation);
+		assert!(!conversation.state().shows_now);
+		app.receive(&mut conversation, snapshot(page, reset, false, json!({"sessionId": "a", "asking": true})));
+		assert_eq!(conversation.state().shows_now, is_now);
+	}
+	app.receive(&mut conversation, snapshot(vec![], false, false, json!({"sessionId": "a"})));
+	assert!(conversation.state().shows_now);
 }
 
 /// A break whose history is not read yet holds back only what went out before it: a message sent after it, and taken

@@ -70,6 +70,8 @@ public final class Conversation {
 	public var sessionId: String? { state.sessionId }
 	public var isCurrent: Bool { state.isCurrent }
 	public var isAsking: Bool { state.isAsking }
+	/// What shows is what is now, as far as the computer told: also from the file of a session that is busy.
+	public var showsNow: Bool { state.showsNow }
 	public var hasMore: Bool { state.hasMore }
 
 	@ObservationIgnored private let core: Core

@@ -171,6 +171,10 @@ pub struct State {
 	/// The computer answered from the session's file and asks the session meanwhile (CONTRACT 3d): the copy shows, what
 	/// is written waits, and nothing is concluded of messages on their way.
 	pub is_asking: bool,
+	/// What shows is what is now, as far as the computer told: from the session, or while it is asked from its file. Not
+	/// where that page does not show, being of another conversation or of one the app does not know yet, nor where the
+	/// file told nothing.
+	pub shows_now: bool,
 	/// Older entries precede the first one.
 	pub has_more: bool,
 	pub has_ended: bool,
@@ -633,11 +637,18 @@ impl Conversation {
 		self.status.asking == Some(true)
 	}
 
+	fn shows_now(&self) -> bool {
+		// Of its page the file told nothing new, where it goes on from what the app knows.
+		let is_same = self.early.as_ref().is_some_and(|early| !early.reset && early.entries.is_empty() && self.status.session_id == self.session_id);
+		self.is_current && (!self.is_asking() || self.known.is_some() || is_same)
+	}
+
 	pub fn state(&self) -> State {
 		State {
 			session_id: self.session_id.clone(),
 			is_current: self.is_current,
 			is_asking: self.is_asking(),
+			shows_now: self.shows_now(),
 			has_more: self.has_more,
 			has_ended: self.has_ended,
 			held_messages: self.held_messages(),
