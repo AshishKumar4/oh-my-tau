@@ -2,6 +2,10 @@
 
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::text::first_line;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
 	pub id: String,
@@ -9,6 +13,8 @@ pub struct Note {
 	pub range: Option<Range<usize>>,
 	pub quote: Option<String>,
 	pub text: String,
+	/// Whose text it is, where comments on several texts go out together.
+	pub source: Option<String>,
 }
 
 fn part(shown: &str, range: &Range<usize>) -> Option<String> {
@@ -16,27 +22,38 @@ fn part(shown: &str, range: &Range<usize>) -> Option<String> {
 	(range.start < range.end && range.end <= count).then(|| shown.chars().skip(range.start).take(range.end - range.start).collect())
 }
 
+/// The line ends as the Mac's text has them: line feed, vertical tab, form feed, return, next line, line and paragraph
+/// separators.
+fn is_line_end(c: char) -> bool {
+	matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Without the line ends before and after it: the spaces before a line of code belong to it.
+fn quoted(part: &str) -> String {
+	part.trim_matches(is_line_end).to_owned()
+}
+
 impl Note {
 	/// `id` is made by the app, as it makes a UUID.
 	pub fn new(id: String, range: Option<Range<usize>>, shown: &str, text: String) -> Note {
 		let found = range.as_ref().and_then(|range| part(shown, range));
-		Note {
-			id,
-			// The spaces before a line of code belong to it.
-			quote: found.as_deref().map(|part| part.trim_matches('\n').to_owned()),
-			range: found.and(range),
-			text,
-		}
+		Note { id, quote: found.as_deref().map(quoted), range: found.and(range), text, source: None }
+	}
+
+	/// A comment on words as they were selected, in the text `source` names; `None` for all of it.
+	pub fn on_words(id: String, quote: Option<String>, text: String, source: Option<String>) -> Note {
+		Note { id, range: None, quote, text, source }
 	}
 
 	/// The same note on a text that may have grown since. A part that is not there any more keeps its words, not its
 	/// place.
 	pub fn anchored(&self, shown: &str) -> Note {
 		let (Some(range), Some(quote)) = (&self.range, &self.quote) else { return self.clone() };
-		if part(shown, range).is_some_and(|part| part.trim_matches('\n') == quote) {
+		if part(shown, range).is_some_and(|part| quoted(&part) == *quote) {
 			return self.clone();
 		}
-		let range = shown.find(quote.as_str()).map(|at| {
+		// Words that are only line ends are nowhere, as the Mac finds them.
+		let range = shown.find(quote.as_str()).filter(|_| !quote.is_empty()).map(|at| {
 			let start = shown[..at].chars().count();
 			start..start + quote.chars().count()
 		});
@@ -46,9 +63,9 @@ impl Note {
 
 /// What a passage is, for the message its comments go out in: `your reply that begins with "The new client…"`.
 pub fn source(kind: &str, passage: &str) -> String {
-	let line = passage.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
-	let start: String = line.chars().take(48).collect();
-	let words = if start.chars().count() < line.chars().count() { format!("{}…", start.rsplit_once(' ').map_or(start.as_str(), |(words, _)| words)) } else { start };
+	let line = first_line(passage);
+	let start: String = line.graphemes(true).take(48).collect();
+	let words = if start.len() < line.len() { format!("{}…", start.rsplit_once(' ').map_or(start.as_str(), |(words, _)| words)) } else { start };
 	format!("{kind} that begins with \"{words}\"")
 }
 
@@ -79,18 +96,34 @@ pub fn messages(notes: &[(Passage, Note)]) -> Vec<(String, Vec<String>)> {
 
 /// All of them as one message, set as omp sets the comments of its own `/annotate`.
 pub fn feedback(notes: &[Note], source: &str) -> String {
-	let mut parts = vec![format!("# Feedback on {source}")];
-	for (index, note) in notes.iter().enumerate() {
-		parts.push(match &note.quote {
-			None => format!("## {}. General feedback\n\n{}", index + 1, note.text),
-			Some(quote) => {
-				let is_inline = !quote.contains(['\n', '`']);
-				let shown = if is_inline { format!("\"{quote}\"") } else { fenced(quote) };
-				format!("## {}. Feedback on this part:\n\n{shown}\n\n{}", index + 1, note.text)
-			}
-		});
+	let parts = notes.iter().enumerate().map(|(index, note)| note.part(index + 1, None));
+	std::iter::once(format!("# Feedback on {source}")).chain(parts).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Comments that may be on several texts: on one, as `feedback`; on more, each says which it is on.
+pub fn feedback_on_each(notes: &[Note]) -> String {
+	let mut sources: Vec<&str> = notes.iter().filter_map(|note| note.source.as_deref()).collect();
+	sources.sort_unstable();
+	sources.dedup();
+	if sources.len() <= 1 {
+		return feedback(notes, sources.first().copied().unwrap_or("your reply"));
 	}
-	parts.join("\n\n")
+	let parts = notes.iter().enumerate().map(|(index, note)| note.part(index + 1, note.source.as_deref()));
+	std::iter::once("# Feedback".to_owned()).chain(parts).collect::<Vec<_>>().join("\n\n")
+}
+
+impl Note {
+	/// One comment of a message of comments, with the words it is on, and the text it is on where several are.
+	fn part(&self, number: usize, of: Option<&str>) -> String {
+		let Some(quote) = &self.quote else {
+			let on = of.map_or_else(|| "General feedback".to_owned(), |source| format!("Feedback on all of {source}"));
+			return format!("## {number}. {on}\n\n{}", self.text);
+		};
+		let is_inline = !quote.contains(|c| is_line_end(c) || c == '`');
+		let shown = if is_inline { format!("\"{quote}\"") } else { fenced(quote) };
+		let of = of.map(|source| format!(" of {source}")).unwrap_or_default();
+		format!("## {number}. Feedback on this part{of}:\n\n{shown}\n\n{}", self.text)
+	}
 }
 
 /// In a fence longer than any in it.
@@ -126,6 +159,22 @@ mod tests {
 		assert_eq!((moved.id.as_str(), moved.range.clone(), moved.text.as_str()), (note.id.as_str(), Some(9..20), "Why?"));
 		let gone = note.anchored("Short");
 		assert_eq!((gone.range, gone.quote.as_deref()), (None, Some("    two = 2")));
+	}
+
+	/// Comments on several texts say which text each is on; on one, they are as on that text.
+	#[test]
+	fn comments_on_several_texts_name_theirs() {
+		let on = |quote: Option<&str>, text: &str, source: &str| Note::on_words(text.into(), quote.map(Into::into), text.into(), Some(source.into()));
+		let one = [on(Some("a b"), "Why?", "your reply"), on(None, "Shorter.", "your reply")];
+		assert_eq!(feedback_on_each(&one), feedback(&one, "your reply"));
+		let two = [on(Some("a b"), "Why?", "your reply"), on(None, "All of it.", "my message")];
+		assert_eq!(
+			feedback_on_each(&two),
+			"# Feedback\n\n## 1. Feedback on this part of your reply:\n\n\"a b\"\n\nWhy?\n\n## 2. Feedback on all of my message\n\nAll of it."
+		);
+		// Words that are only line ends are not found again elsewhere.
+		let blank = Note::new("n".into(), Some(0..1), "\nab", "?".into());
+		assert_eq!((blank.quote.as_deref(), blank.anchored("Zero\nab").range), (Some(""), None));
 	}
 
 	#[test]
