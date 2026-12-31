@@ -1033,7 +1033,7 @@ summary() {
 		recorded link "$BIN_DIR/omp" || session="omoi launch"
 	fi
 	printf '\n%s%s✓ Omoi is ready.%s %s\n' "$BOLD" "$GREEN" "$RESET" "$("$omp" --version </dev/null 2>/dev/null)"
-	command -v tmux >/dev/null || warn "Home, Omoi's view of every session, runs in tmux 3.2 or newer. Install tmux with your package manager (on a Mac: brew install tmux)."
+	command -v tmux >/dev/null || warn "Home, Omoi's view of every session, runs in tmux 3.3 or newer. Install tmux with your package manager (on a Mac: brew install tmux)."
 	cat <<EOF
 
 ${BOLD}Start${RESET}
