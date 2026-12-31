@@ -5276,10 +5276,11 @@ export interface SnapcompactRenderOptions {
 export declare function spawnBreakaway(options: SpawnRawOptions): number
 
 /**
- * Spawn a unit's process that outlives this daemon: in a session of its own
- * (Unix) or process group (Windows), stdin null, stdout and stderr appended
- * to the file `log` (made `0600` if missing), in `group` when given.
- * `reapChild` collects it.
+ * Spawn a unit's process that outlives this daemon.
+ *
+ * It runs in a session of its own (Unix) or process group (Windows), stdin
+ * null, stdout and stderr appended to the file `log` (made `0600` if
+ * missing), in `group` when given. `reapChild` collects it.
  *
  * Returns the child's pid.
  *

@@ -162,6 +162,28 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 	);
 
 	test.skipIf(!userManager)(
+		"a session relaunched in an older session's scope of its name, not delegated, leaves it for one beside it",
+		async () => {
+			// `exec`: systemd-run, then the probe, run as the shell's process, whose pid names the scope.
+			const report = await probe([
+				"sh",
+				"-c",
+				`exec systemd-run --user --scope --quiet --unit=omp-test-session-$$.scope -- ${process.execPath} ${PROBE} session omp-test-session-$$.scope`,
+			]);
+			expect(report).toMatchObject({
+				entry: "groups",
+				before: `omp-test-session-${report.pid}.scope`,
+				unit: `omp-test-session-${report.pid}-1.scope`,
+				own: "omp",
+				child: "omp",
+				strays: 0,
+				delegate: "yes",
+			});
+		},
+		30_000,
+	);
+
+	test.skipIf(!userManager)(
 		"a daemon re-executed in an older daemon's scope, not delegated, leaves it for one beside it, with what it kept",
 		async () => {
 			// `exec`: systemd-run, then the probe, run as the shell's process, whose pid names the scope.

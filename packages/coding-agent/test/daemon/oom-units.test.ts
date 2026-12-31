@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { type DaemonConn, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
@@ -73,6 +74,24 @@ describe.skipIf(!userManager || !python)("a service the memory killers end", () 
 		},
 		60_000,
 	);
+
+	it("serves once its placement gave up on a bus that never answers, its units where it runs", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-silent-bus-"));
+		const socket = path.join(dir, "bus");
+		const silent = Bun.listen({ unix: socket, socket: { data() {} } });
+		try {
+			const started = await TestDaemon.start({ env: { DBUS_SESSION_BUS_ADDRESS: `unix:path=${socket}` } });
+			daemon = started.daemon;
+			const { conn, daemon: d } = started;
+			await conn.openProc("plain", shProc("exec sleep 60", d.root));
+			const pid = await until(async () => (await conn.describe("plain")).pids[0], "plain's pid");
+			const cgroupOf = (of: number) => fs.readFileSync(`/proc/${of}/cgroup`, "utf8").trim();
+			expect(cgroupOf(pid)).toBe(cgroupOf(d.pid));
+		} finally {
+			silent.stop(true);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	}, 60_000);
 
 	it("ends alone when systemd-oomd ends its group, and its unit says why", async () => {
 		const started = await TestDaemon.start();

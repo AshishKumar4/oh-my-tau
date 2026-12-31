@@ -65,13 +65,13 @@ pub enum ScopeEntry {
 #[napi]
 pub fn enter_daemon_scope(description: String) -> task::Promise<ScopeEntry> {
 	task::blocking("user_scope.enter", (), move |_| {
-		let name = format!("{DAEMON_SCOPE}{}.scope", std::process::id());
 		platform::enter_daemon(std::process::id(), &description)
 	})
 }
 
 /// How the daemon's scope is named: this, its pid, `.scope`. A session it
 /// starts tells the daemon's scope by it.
+#[cfg(target_os = "linux")]
 const DAEMON_SCOPE: &str = "omp-daemon-";
 
 /// Where a session runs after [`enter_session_scope`].
@@ -400,7 +400,8 @@ mod platform {
 	/// Where the daemon `stem` (`omp-daemon-<pid>`) runs: in place in its
 	/// own scope, delegated, as a re-executed image finds it; else in a new
 	/// one, named `stem.scope`, or `stem-<n>.scope` beside an older daemon's
-	/// scope of that name, made without delegation, which it leaves.
+	/// scope of that name, made without delegation, which it leaves
+	/// ([`start_scope`]).
 	async fn place_daemon(stem: &str, description: &str, cgroup: &str) -> zbus::Result<Placed> {
 		let Some(connection) = connect().await? else {
 			return Ok(Placed::Unavailable);
@@ -422,22 +423,11 @@ mod platform {
 				return Ok(Placed::InPlace(scope.to_owned(), true));
 			}
 		}
-		let mut name = format!("{stem}.scope");
-		let mut taken = 0u32;
-		loop {
-			match start_scope(&connection, &name, description, None).await {
-				Ok(result) if result == "done" => return Ok(Placed::Moved),
-				Ok(result) => {
-					return Err(zbus::Error::Failure(format!("the scope's start job ended {result}")));
-				},
-				// The older daemon's, which this one runs in.
-				Err(error) if answers(&error, UNIT_EXISTS) => {
-					taken += 1;
-					name = format!("{stem}-{taken}.scope");
-				},
-				Err(error) if answers_absent(&error) => return Ok(Placed::Unavailable),
-				Err(error) => return Err(error),
-			}
+		match start_scope(&connection, &format!("{stem}.scope"), description, None).await {
+			Ok(result) if result == "done" => Ok(Placed::Moved),
+			Ok(result) => Err(zbus::Error::Failure(format!("the scope's start job ended {result}"))),
+			Err(error) if answers_absent(&error) => Ok(Placed::Unavailable),
+			Err(error) => Err(error),
 		}
 	}
 
@@ -615,14 +605,26 @@ mod platform {
 		connection
 			.call_method(Some(SYSTEMD), SYSTEMD_PATH, Some(SYSTEMD_MANAGER), "Subscribe", &())
 			.await?;
-		let job = match start_transient(connection, name, properties(description, slice, true)).await
-		{
-			// The one property a manager before systemd 253 does not take for a
-			// scope, whose scopes keep running after an OOM kill anyway.
-			Err(error) if answers(&error, PROPERTY_READ_ONLY) => {
-				start_transient(connection, name, properties(description, slice, false)).await?
-			},
-			job => job?,
+		// `name`, or `<stem>-<n>.scope` beside a unit of that name: an older
+		// image's scope of this process, made without delegation, which it
+		// leaves (its pid names it).
+		let stem = name.strip_suffix(".scope").unwrap_or(name);
+		let mut name = name.to_owned();
+		let mut taken = 0u32;
+		let job = loop {
+			match start_transient(connection, &name, properties(description, slice, true)).await {
+				// The one property a manager before systemd 253 does not take for
+				// a scope, whose scopes keep running after an OOM kill anyway.
+				Err(error) if answers(&error, PROPERTY_READ_ONLY) => {
+					break start_transient(connection, &name, properties(description, slice, false))
+						.await?;
+				},
+				Err(error) if answers(&error, UNIT_EXISTS) => {
+					taken += 1;
+					name = format!("{stem}-{taken}.scope");
+				},
+				job => break job?,
+			}
 		};
 		while let Some(signal) = removed.next().await {
 			let (_, path, _, result): (u32, OwnedObjectPath, String, String) =
