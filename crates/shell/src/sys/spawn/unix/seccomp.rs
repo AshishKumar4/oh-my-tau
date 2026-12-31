@@ -407,6 +407,11 @@ impl ChildSetup {
 		Ok((Self { sock: child, filter }, ParentChannel { sock: parent }))
 	}
 
+	/// The child's end of the socket: open in the child until it installs.
+	pub(super) fn fd(&self) -> RawFd {
+		self.sock.as_raw_fd()
+	}
+
 	/// Installs the filter and sends its listener to the parent, then closes
 	/// the listener and this end of the socket. Without the filter (no
 	/// `PR_SET_NO_NEW_PRIVS`, a refused filter, a tree under a listener

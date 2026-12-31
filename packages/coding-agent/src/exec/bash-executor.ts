@@ -21,8 +21,9 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
-import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
+import { formatOutputIncompleteNotice, formatTimeoutNotice, type MemoryEnder } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
+import { noteGroupFailure, sessionScopePlaced } from "../subprocess/session-scope";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
@@ -193,6 +194,8 @@ export interface BashResult extends OutputSummary {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/** The system ended processes of the command for the memory they used, and who. */
+	endedFor?: MemoryEnder;
 	/**
 	 * The shell stopped delivering output before the command's output ended (the output
 	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
@@ -831,6 +834,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	// the configured shell `prefix` after any `unset -v` it prepends. A URL cwd
 	// has no `.envrc` on the host. The rc snapshot is independent, so both load
 	// concurrently.
+	// The session's placement too: a command started before it would run in the session's cgroup.
 	const [snapshotPath, preflight] = await Promise.all([
 		bashShell ? getOrCreateSnapshot(shell, shellEnv) : null,
 		applyDirenvPreflight(command, commandCwd ?? process.cwd(), {
@@ -841,6 +845,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
 			commandPrefix: prefix,
 		}),
+		sessionScopePlaced(),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
@@ -1103,7 +1108,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const winner = await Promise.race<
 			{ kind: "result"; result: ShellRunResult } | { kind: "timeout" } | { kind: "abort" }
 		>([
-			runPromise.then(result => ({ kind: "result" as const, result })),
+			runPromise.then(result => {
+				noteGroupFailure(result.groupFailure);
+				return { kind: "result" as const, result };
+			}),
 			timeoutDeferred.promise.then(kind => ({ kind })),
 			abortDeferred.promise.then(kind => ({ kind })),
 		]);
@@ -1209,6 +1217,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
 			...(winner.result.exited ? { exited: true } : {}),
+			...(winner.result.endedFor ? { endedFor: winner.result.endedFor } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),

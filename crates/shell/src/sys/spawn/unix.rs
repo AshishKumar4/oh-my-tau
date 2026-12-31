@@ -411,19 +411,29 @@ fn child_fd(
 /// Move every source fd above every target fd, so installing one target
 /// (`dup2`) can never clobber a source still to be installed.
 fn lift(fds: &mut [(i32, Source)]) -> io::Result<()> {
-	let floor = fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1;
+	let floor = above_targets(fds);
 	for (_, fd) in fds.iter_mut() {
 		if fd.as_raw_fd() < floor {
-			// SAFETY: fcntl on an fd we hold; returns a new descriptor.
-			let lifted = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, floor) };
-			if lifted < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
-			*fd = Source::Owned(unsafe { OwnedFd::from_raw_fd(lifted) });
+			*fd = Source::Owned(lifted(fd.as_raw_fd(), floor)?);
 		}
 	}
 	Ok(())
+}
+
+/// The lowest descriptor above every target of `fds`, and stdio's.
+fn above_targets(fds: &[(i32, Source)]) -> i32 {
+	fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1
+}
+
+/// A close-on-exec duplicate of `fd` at `floor` or above.
+fn lifted(fd: RawFd, floor: i32) -> io::Result<OwnedFd> {
+	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
+	let lifted = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, floor) };
+	if lifted < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: a successful F_DUPFD_CLOEXEC returned a descriptor we own.
+	Ok(unsafe { OwnedFd::from_raw_fd(lifted) })
 }
 
 /// Where the child goes.
@@ -568,6 +578,9 @@ struct Program<'a> {
 	/// Targets the child gets closed ([`StdioSpec::Closed`]): each is
 	/// installed from a null-device placeholder, then closed.
 	closed:  &'a [i32],
+	/// The cgroup the child is born in ([`crate::sys::cgroup`]); its
+	/// parent's without one.
+	cgroup:  Option<BorrowedFd<'a>>,
 }
 
 /// A possible shell text file needs the engine's ENOEXEC retry. The child
@@ -605,13 +618,14 @@ fn may_need_script_fallback(path: &[u8], cwd: &[u8]) -> bool {
 			.contains(&0)
 }
 
-/// Spawn `spec`; `measured`: for `time`, whose report reads its usage
-/// (`measure`).
+/// Spawn `spec`, born in `cgroup` when given; `measured`: for `time`, whose
+/// report reads its usage (`measure`).
 pub(super) fn spawn(
 	shared: &Arc<Shared>,
 	spec: SpawnSpec<'_>,
 	measured: bool,
 	changes: Option<SpawnChanges>,
+	cgroup: Option<BorrowedFd<'_>>,
 ) -> io::Result<Box<dyn ExtProc>> {
 	let SpawnSpec {
 		path,
@@ -679,8 +693,18 @@ pub(super) fn spawn(
 	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
 	// below.
 	let pumps = Pumps::new(pumps, feeds, &tracker);
-	let program =
-		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
+	let program = Program {
+		path,
+		argv,
+		env,
+		cwd,
+		umask,
+		ign: sigmask_ign,
+		rlimits,
+		tty,
+		closed: &closed,
+		cgroup,
+	};
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
@@ -800,15 +824,20 @@ fn launch(
 ) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
 	// to the child's group before the exec, nor install a seccomp filter.
+	// A child born in a cgroup takes it when this libc can place it there.
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 	if seccomp.is_none()
 		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
 		&& state.posix_eligible(prog.umask, prog.ign)
 		&& let Some(add_chdir) = state.add_chdir
+		&& (prog.cgroup.is_none() || posix::set_cgroup().is_some())
 	{
 		let exec = Exec::new(prog)?;
-		return retry_join(place, |p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir));
+		let cgroup = prog.cgroup.map(|dir| dir.as_raw_fd());
+		return retry_join(place, |p| {
+			posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir, cgroup)
+		});
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
@@ -942,6 +971,11 @@ fn fork_exec(
 	place: Place,
 	seccomp: Option<Seccomp>,
 ) -> io::Result<(i32, Place)> {
+	// std forks: a child born in a cgroup is cloned into it instead.
+	#[cfg(target_os = "linux")]
+	if let Some(cgroup) = prog.cgroup {
+		return clone_exec(prog, fds, place, seccomp.as_ref(), cgroup);
+	}
 	let exec = Exec::new(prog)?;
 	let mut cmd = Command::new(OsStr::from_bytes(prog.path));
 	cmd.current_dir(OsStr::from_bytes(prog.cwd));
@@ -969,51 +1003,19 @@ fn fork_exec(
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
+	let child = Child { exec, fds: extra, closed, ignore, mask, session, limits, seccomp };
 	// SAFETY: the hook runs in the forked child before exec and calls only
 	// async-signal-safe functions (umask, dup2, close, signal, setsid,
 	// execve) on data prepared before the fork, without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
-			// Use the whole value: a closure naming only `exec.argv` would
-			// capture that field (a bare `Vec<*mut c_char>`, not `Send`) instead
-			// of the `Exec` whose `Send`/`Sync` covers the pointers.
-			let exec = &exec;
 			// std placed the child in its group already; it takes the
 			// terminal while it still has the shell's dispositions.
 			if let Some(tty) = tty {
 				attach_tty(tty, libc::getpgrp());
 			}
-			libc::umask(mask);
-			for &(target, src) in &extra {
-				if libc::dup2(src, target) < 0 {
-					return Err(io::Error::last_os_error());
-				}
-			}
-			for &target in &closed {
-				libc::close(target);
-			}
-			for (n, &ign) in ignore.iter().enumerate().skip(1) {
-				let n = n as i32;
-				if n == libc::SIGKILL || n == libc::SIGSTOP {
-					continue;
-				}
-				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
-			}
-			if session && libc::setsid() < 0 {
-				return Err(io::Error::last_os_error());
-			}
-			for (res, lim) in &limits {
-				if libc::setrlimit(*res, lim) != 0 {
-					return Err(io::Error::last_os_error());
-				}
-			}
-			// Last: the filter must not see the setup above.
-			if let Some(setup) = &seccomp {
-				setup.install_in_child();
-			}
-			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
-			// Only reached when exec failed: std reports this errno.
-			Err(io::Error::last_os_error())
+			// Only reached when something failed: std reports this errno.
+			Err(io::Error::from_raw_os_error(child.exec()))
 		});
 	}
 	retry_join(place, |p| {
@@ -1022,6 +1024,199 @@ fn fork_exec(
 		}
 		// Dropping the `Child` neither waits nor kills; the waiter owns it.
 		cmd.spawn().map(|child| child.id() as i32)
+	})
+}
+
+/// What a forked child does to become its program, prepared before the fork:
+/// `fds` installed, `closed` closed, the umask and the dispositions set
+/// (then no signal blocked), a session led if asked, the limits and the
+/// change filter in place, and the exec.
+struct Child {
+	exec:    Exec,
+	fds:     Vec<(i32, RawFd)>,
+	closed:  Vec<i32>,
+	ignore:  [bool; NSIG],
+	mask:    libc::mode_t,
+	session: bool,
+	limits:  Vec<(rlimit::Resource, libc::rlimit)>,
+	seccomp: Option<Seccomp>,
+}
+
+impl Child {
+	/// Only in the forked child; returns the errno of what failed, the exec's
+	/// when it returns.
+	///
+	/// # Safety
+	/// As after `fork`: only async-signal-safe calls, on data prepared before
+	/// it, without allocating.
+	unsafe fn exec(&self) -> i32 {
+		// SAFETY: as the caller promised; every pointer is owned by `self`.
+		unsafe {
+			libc::umask(self.mask);
+			for &(target, src) in &self.fds {
+				if libc::dup2(src, target) < 0 {
+					return errno();
+				}
+			}
+			for &target in &self.closed {
+				libc::close(target);
+			}
+			for (n, &ign) in self.ignore.iter().enumerate().skip(1) {
+				let n = n as i32;
+				if n == libc::SIGKILL || n == libc::SIGSTOP {
+					continue;
+				}
+				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
+			}
+			// Only now may pending signals arrive: they act as on the program.
+			let empty = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			if self.session && libc::setsid() < 0 {
+				return errno();
+			}
+			for (res, lim) in &self.limits {
+				if libc::setrlimit(*res, lim) != 0 {
+					return errno();
+				}
+			}
+			// Last: the filter must not see the setup above.
+			if let Some(setup) = &self.seccomp {
+				setup.install_in_child();
+			}
+			let exec = &self.exec;
+			libc::execve(exec.path(), exec.argv.as_ptr().cast(), exec.env.ptrs.as_ptr().cast());
+			errno()
+		}
+	}
+}
+
+/// `fork`, with the child born in `cgroup` when given: 0 in the child, its
+/// pid in the parent.
+///
+/// # Safety
+/// As `fork`: see [`crate::sys::cgroup::clone_into`].
+unsafe fn fork_into(cgroup: Option<BorrowedFd<'_>>) -> io::Result<libc::pid_t> {
+	#[cfg(target_os = "linux")]
+	{
+		// SAFETY: as the caller promised.
+		unsafe { crate::sys::cgroup::clone_into(cgroup) }
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = cgroup;
+		// SAFETY: as the caller promised.
+		let pid = unsafe { libc::fork() };
+		if pid < 0 {
+			Err(io::Error::last_os_error())
+		} else {
+			Ok(pid)
+		}
+	}
+}
+
+/// [`fork_exec`] for a child born in `cgroup`: std cannot clone a child into a
+/// cgroup, so this clones it ([`fork_into`]) and does what std's child does
+/// (its group, the terminal, the working directory, every fd), then
+/// [`Child::exec`]. What fails before the program runs comes back as the
+/// spawn's error, as from std: a refused group join retries as the leader of
+/// a new one, a missing program is `NotFound`, a script `ENOEXEC`.
+#[cfg(target_os = "linux")]
+fn clone_exec(
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<&Seccomp>,
+	cgroup: BorrowedFd<'_>,
+) -> io::Result<(i32, Place)> {
+	let child = Child {
+		exec:    Exec::new(prog)?,
+		fds:     fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect(),
+		closed:  prog.closed.to_vec(),
+		ignore:  ignored(prog.ign),
+		mask:    prog.umask as libc::mode_t,
+		session: place == Place::Session,
+		limits:  limits(prog),
+		seccomp: seccomp.cloned(),
+	};
+	let above = above_targets(fds);
+	retry_join(place, |place| {
+		let mut ends = [0; 2];
+		// SAFETY: writes two descriptors into `ends`.
+		if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: just made, owned here.
+		let (report, made) =
+			unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+		// The child's end above every descriptor it installs: one in their
+		// place would be replaced there, and the error it tells written into
+		// the command's file.
+		let told = lifted(made.as_raw_fd(), above)?;
+		drop(made);
+		// As in `fork_redirs`: every signal blocked across the clone, until
+		// the child's dispositions are the program's.
+		// SAFETY: sigset_t is plain data; the calls only read and write the
+		// sets passed.
+		let old = unsafe {
+			let mut all = std::mem::zeroed::<libc::sigset_t>();
+			let mut old = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigfillset(&raw mut all);
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut old);
+			old
+		};
+		// SAFETY: the child calls only async-signal-safe functions on data
+		// prepared above, without allocating, and ends in `execve` or `_exit`.
+		let pid = unsafe { fork_into(Some(cgroup)) };
+		if pid.as_ref().is_ok_and(|&pid| pid == 0) {
+			// SAFETY: the cloned child, as above.
+			unsafe {
+				let fail = |errno: i32| -> ! {
+					let bytes = errno.to_ne_bytes();
+					libc::write(told.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+					libc::_exit(127)
+				};
+				match place {
+					Place::Session | Place::Inherit => {},
+					Place::Group(pgid) => {
+						if libc::setpgid(0, pgid) < 0 {
+							fail(errno());
+						}
+						if let Some(tty) = prog.tty {
+							attach_tty(tty, libc::getpgrp());
+						}
+					},
+				}
+				if libc::chdir(child.exec.cwd()) != 0 {
+					fail(errno());
+				}
+				fail(child.exec())
+			}
+		}
+		// SAFETY: restores the mask saved above.
+		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
+		let pid = pid?;
+		drop(told);
+		let mut errno = [0u8; 4];
+		let mut read = 0;
+		while read < errno.len() {
+			// SAFETY: reads into the rest of `errno`.
+			let n = unsafe {
+				libc::read(report.as_raw_fd(), errno[read..].as_mut_ptr().cast(), errno.len() - read)
+			};
+			match n {
+				// End of file: the exec closed the child's end.
+				0 => break,
+				n if n > 0 => read += n as usize,
+				_ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {},
+				_ => break,
+			}
+		}
+		if read == 0 {
+			return Ok(pid);
+		}
+		// It never became the program: reaped here, its error is the spawn's.
+		reap(pid);
+		Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)))
 	})
 }
 
@@ -1109,6 +1304,44 @@ fn child_fail(diag: &[u8], errno: i32, status: i32, texts: &[Vec<u8>]) -> ! {
 	unsafe { libc::_exit(status) }
 }
 
+/// Close every descriptor but those of `keep`, in ascending order.
+/// Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn close_all_but(keep: &[i32]) {
+	let mut first = 0;
+	for &fd in keep {
+		close_range(first, fd - 1);
+		first = fd + 1;
+	}
+	close_range(first, i32::MAX);
+}
+
+/// Close the descriptors from `first` to `last`. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn close_range(first: i32, last: i32) {
+	if first > last {
+		return;
+	}
+	// SAFETY: plain syscall on integers.
+	let closed = unsafe {
+		libc::syscall(libc::SYS_close_range, first as libc::c_uint, last as libc::c_uint, 0)
+	};
+	if closed < 0 {
+		// Before Linux 5.9: each one, up to the most this process may have
+		// open.
+		let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: writes the struct passed.
+		unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+		let end = i32::try_from(limit.rlim_cur)
+			.unwrap_or(i32::MAX)
+			.min(last.saturating_add(1));
+		for fd in first..end {
+			// SAFETY: plain syscall on an integer.
+			unsafe { libc::close(fd) };
+		}
+	}
+}
+
 /// The last OS error number. Async-signal-safe.
 fn errno() -> i32 {
 	io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -1140,6 +1373,16 @@ fn fork_redirs(
 	let limits = limits(prog);
 	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
 	let closed = prog.closed;
+	// What the child keeps while it may wait: its targets and the seccomp
+	// socket, in order.
+	#[cfg(target_os = "linux")]
+	let keep = {
+		let mut keep: Vec<i32> = fds.iter().map(|(target, _)| *target).collect();
+		keep.extend(seccomp.map(|setup| setup.fd()));
+		keep.sort_unstable();
+		keep.dedup();
+		keep
+	};
 	// Every signal stays blocked across the fork: the child runs with the
 	// host's handlers until it resets them, and a signal delivered then (a
 	// `kill $!` right after the spawn) would run host code and be lost
@@ -1156,14 +1399,12 @@ fn fork_redirs(
 	};
 	// SAFETY: the child calls only async-signal-safe functions on data
 	// prepared above, without allocating, and ends in `execve` or `_exit`.
-	let pid = unsafe { libc::fork() };
-	if pid != 0 {
+	let pid = unsafe { fork_into(prog.cgroup) };
+	if pid.as_ref().is_ok_and(|&pid| pid != 0) || pid.is_err() {
 		// SAFETY: restores the mask saved above.
 		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
 	}
-	if pid < 0 {
-		return Err(io::Error::last_os_error());
-	}
+	let pid = pid?;
 	if pid == 0 {
 		// SAFETY: as above (the forked child).
 		unsafe {
@@ -1193,6 +1434,13 @@ fn fork_redirs(
 			for &target in closed {
 				libc::close(target);
 			}
+			// The redirections may wait (a FIFO's open) before the exec closes
+			// what this process held: nothing of the host's stays open here
+			// meanwhile, below its highest target or above, such as the end of
+			// another spawn's error pipe whose reader waits for its end, or
+			// another command's output pipe.
+			#[cfg(target_os = "linux")]
+			close_all_but(&keep);
 			libc::umask(mask);
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;
@@ -1275,9 +1523,16 @@ mod posix {
 		/// The actions contain descriptor numbers, not open-file ownership:
 		/// a later spawn always duplicates the descriptors it currently has.
 		static ACTIONS: RefCell<Option<Actions>> = const { RefCell::new(None) };
-		/// Rebuild attributes only when placement or signal dispositions change.
-		static ATTRS: RefCell<Option<(Place, SigSet, u64, Attr)>> = const { RefCell::new(None) };
+		/// Rebuild attributes only when placement, signal dispositions or the
+		/// cgroup's descriptor change.
+		static ATTRS: RefCell<Option<(AttrKey, Attr)>> = const { RefCell::new(None) };
 	}
+
+	/// What attributes are built from: placement, the ignored signals, the
+	/// generation of the host's dispositions, and the cgroup's descriptor (a
+	/// number: one reused for another group's directory names that group at
+	/// the spawn).
+	type AttrKey = (Place, SigSet, u64, Option<i32>);
 
 	/// The cached action list and the inputs that completely describe it.
 	struct Actions {
@@ -1366,6 +1621,36 @@ mod posix {
 		*ADD_CHDIR
 	}
 
+	pub(super) type SetCgroup =
+		unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int;
+
+	/// `posix_spawnattr_setcgroup_np` (glibc 2.39), which places the child
+	/// in a cgroup as it is cloned; looked up at run time, as the build may
+	/// run on an older libc.
+	#[cfg(target_os = "linux")]
+	pub(super) fn set_cgroup() -> Option<SetCgroup> {
+		static SET_CGROUP: std::sync::LazyLock<Option<SetCgroup>> = std::sync::LazyLock::new(|| {
+			// SAFETY: RTLD_DEFAULT and this NUL-terminated symbol name are valid.
+			let symbol =
+				unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"posix_spawnattr_setcgroup_np".as_ptr()) };
+			// SAFETY: the resolved libc function has the SetCgroup signature and
+			// remains available for the lifetime of the process.
+			(!symbol.is_null())
+				.then(|| unsafe { std::mem::transmute::<*mut libc::c_void, SetCgroup>(symbol) })
+		});
+		*SET_CGROUP
+	}
+
+	/// No cgroups off Linux.
+	#[cfg(target_os = "macos")]
+	pub(super) const fn set_cgroup() -> Option<SetCgroup> {
+		None
+	}
+
+	/// `POSIX_SPAWN_SETCGROUP` (`<spawn.h>`, glibc 2.39; absent from the libc
+	/// crate).
+	const SETCGROUP: libc::c_int = 0x100;
+
 	/// `POSIX_SPAWN_SETSID` (`<sys/spawn.h>`, macOS 10.15+; absent from the
 	/// libc crate).
 	#[cfg(target_os = "macos")]
@@ -1387,6 +1672,8 @@ mod posix {
 	/// ones; glibc's child spends a `sigaction` on each signal of the set).
 	/// `add_chdir` is the resolved libc entry point, one value for the
 	/// process, so the cached action list does not key on it.
+	/// `cgroup`: the directory of the cgroup the child is born in, given only
+	/// when [`set_cgroup`] found the libc function.
 	pub fn spawn(
 		exec: &Exec,
 		fds: &[(i32, Source)],
@@ -1394,6 +1681,7 @@ mod posix {
 		place: Place,
 		ign: SigSet,
 		add_chdir: AddChdir,
+		cgroup: Option<i32>,
 	) -> io::Result<i32> {
 		ACTIONS.with_borrow_mut(|cached| {
 			if !cached
@@ -1405,13 +1693,11 @@ mod posix {
 			let actions = &mut cached.as_mut().expect("initialized actions").raw;
 			ATTRS.with_borrow_mut(|cached| {
 				let generation = DISPOSITIONS.load(Ordering::Acquire);
-				if !cached
-					.as_ref()
-					.is_some_and(|(p, i, g, _)| *p == place && *i == ign && *g == generation)
-				{
-					*cached = Some((place, ign, generation, Attr::for_child(place, ign)?));
+				let key = (place, ign, generation, cgroup);
+				if !cached.as_ref().is_some_and(|(cached, _)| *cached == key) {
+					*cached = Some((key, Attr::for_child(place, ign, cgroup)?));
 				}
-				let attr = &mut cached.as_mut().expect("initialized attributes").3;
+				let attr = &mut cached.as_mut().expect("initialized attributes").1;
 				let mut pid: libc::pid_t = 0;
 				// SAFETY: every pointer is valid for the call: NUL-terminated
 				// strings owned by `exec`, NULL-terminated pointer arrays, and
@@ -1467,9 +1753,16 @@ mod posix {
 			Ok(Self(a))
 		}
 
-		fn for_child(place: Place, ign: SigSet) -> io::Result<Self> {
+		fn for_child(place: Place, ign: SigSet, cgroup: Option<i32>) -> io::Result<Self> {
 			let mut attr = Self::new()?;
 			let mut flags = libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF;
+			if let Some(cgroup) = cgroup
+				&& let Some(set_cgroup) = set_cgroup()
+			{
+				flags |= SETCGROUP;
+				// SAFETY: `attr` is initialized; the descriptor is a plain integer.
+				check(unsafe { set_cgroup(attr.ptr(), cgroup) })?;
+			}
 			match place {
 				Place::Session => flags |= SETSID,
 				Place::Group(pgid) => {

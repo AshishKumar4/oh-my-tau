@@ -66,6 +66,26 @@ pub fn has_seccomp_tracking() -> bool {
 
 #[cfg(unix)]
 use self::unix as imp;
+use crate::sys::cgroup::Group;
+
+/// `spawn` with the directory of `group`, made now if it is not yet: what a
+/// child is born in.
+#[cfg(target_os = "linux")]
+fn born_in<T>(
+	group: Option<&Group>,
+	spawn: impl FnOnce(Option<std::os::fd::BorrowedFd<'_>>) -> T,
+) -> T {
+	let made = group.and_then(Group::made);
+	spawn(made.as_deref().map(crate::sys::cgroup::Made::dir))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn born_in<T>(
+	_group: Option<&Group>,
+	spawn: impl FnOnce(Option<std::os::fd::BorrowedFd<'_>>) -> T,
+) -> T {
+	spawn(None)
+}
 #[cfg(windows)]
 use self::windows as imp;
 use crate::{
@@ -327,12 +347,14 @@ impl NativeSpawner {
 	/// non-UTF-8 on Windows). On Windows an extra fd reaches the child only
 	/// as the named pipe its `/dev/fd/N` argument becomes.
 	pub fn spawn(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
-		self.spawn_tracked(spec, None)
+		self.spawn_tracked(spec, None, None)
 	}
 
 	/// [`Self::spawn`], reporting the files the process tree changes to
 	/// `changes` where seccomp tracking is available
-	/// ([`has_seccomp_tracking`]); `changes` says who flushes it.
+	/// ([`has_seccomp_tracking`]); `changes` says who flushes it. The process
+	/// is born in `group`, made now if its first ([`Group`]); in the host's
+	/// cgroup without one, or where there are none.
 	///
 	/// # Errors
 	///
@@ -341,14 +363,15 @@ impl NativeSpawner {
 		&self,
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
+		group: Option<&Group>,
 	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, false, changes)
+			born_in(group, |cgroup| imp::spawn(&self.shared, spec, false, changes, cgroup))
 		}
 		#[cfg(windows)]
 		{
-			drop(changes);
+			drop((changes, group));
 			imp::spawn(&self.shared, spec)
 		}
 	}
@@ -366,7 +389,7 @@ impl NativeSpawner {
 	///
 	/// As [`Self::spawn`].
 	pub fn spawn_measured(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
-		self.spawn_measured_tracked(spec, None)
+		self.spawn_measured_tracked(spec, None, None)
 	}
 
 	/// [`Self::spawn_measured`] with [`Self::spawn_tracked`]'s tracking.
@@ -378,14 +401,15 @@ impl NativeSpawner {
 		&self,
 		spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
+		group: Option<&Group>,
 	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, true, changes)
+			born_in(group, |cgroup| imp::spawn(&self.shared, spec, true, changes, cgroup))
 		}
 		#[cfg(windows)]
 		{
-			drop(changes);
+			drop((changes, group));
 			imp::spawn(&self.shared, spec)
 		}
 	}

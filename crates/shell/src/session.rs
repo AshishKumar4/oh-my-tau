@@ -85,7 +85,7 @@ use crate::{
 	},
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
-	sys::{OutputDecoding, Sessions},
+	sys::{OutputDecoding, Sessions, cgroup::Group},
 	tools::{ToolCalls, ToolConfig},
 	vfs::VfsFs,
 };
@@ -174,6 +174,11 @@ pub struct RunOptions {
 	/// so a `set -e` holds for the rest of that command but never stops a
 	/// later one ([`RunOutcome::errexit`] says one was left on).
 	pub reset_errexit:  bool,
+	/// The cgroup the command's externals are born in
+	/// ([`crate::sys::cgroup`]): the processes it starts, background jobs
+	/// included, and what background work it left spawns until the next
+	/// command. `None`: the session's own cgroup.
+	pub group:          Option<Arc<Group>>,
 }
 
 impl RunOptions {
@@ -190,6 +195,7 @@ impl RunOptions {
 			text_capture:   false,
 			events:         None,
 			reset_errexit:  false,
+			group:          None,
 		}
 	}
 }
@@ -206,6 +212,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("commands", &self.commands)
 			.field("events", &self.events.is_some())
 			.field("reset_errexit", &self.reset_errexit)
+			.field("group", &self.group.is_some())
 			.finish()
 	}
 }
@@ -916,6 +923,7 @@ impl Driver {
 			text_capture,
 			events,
 			reset_errexit,
+			group,
 		} = options;
 		if reset_errexit {
 			self
@@ -924,6 +932,9 @@ impl Driver {
 		}
 		self.host.set_speech(speech);
 		self.host.set_pipe_tap(pipe_tap);
+		// Kept after the run: what it left running in the background spawns
+		// there until the next command takes its place.
+		self.host.set_group(group);
 		self.host.set_commands(commands);
 		// A command owns its observer generation, even when successive
 		// observers request identical event masks.

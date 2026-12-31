@@ -349,6 +349,61 @@ fn missing_program_fails_with_not_found_on_both_paths() {
 	assert_eq!(err.kind(), io::ErrorKind::NotFound, "fork path");
 }
 
+/// A child born in a cgroup takes `posix_spawn` with the cgroup set where
+/// libc can, and is cloned into it on the fork path (`clone_exec`); its own
+/// cgroup here, so no delegated scope is needed. It runs there either way,
+/// and an exec that fails is the spawn's error even with every low
+/// descriptor a target: the pipe the clone tells it through sits above them
+/// all, where installing one cannot replace it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_born_in_a_cgroup_runs_there_and_its_failed_exec_is_the_spawns_error() {
+	use std::os::fd::AsFd;
+
+	let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+	let Some(own) = membership.lines().find_map(|line| line.strip_prefix("0::")) else {
+		return;
+	};
+	let dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{own}"));
+	let procs = std::ffi::CString::new(
+		dir.join("cgroup.procs")
+			.into_os_string()
+			.into_encoded_bytes(),
+	)
+	.unwrap();
+	// SAFETY: a valid path.
+	if unsafe { libc::access(procs.as_ptr(), libc::W_OK) } != 0 {
+		// Not this user's to place children in (a system service's cgroup).
+		return;
+	}
+	let dir = std::fs::File::open(&dir).unwrap();
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let born = |sp: SpawnSpec<'_>| super::spawn(&s.shared, sp, false, None, Some(dir.as_fd()));
+	let host = process_umask().unwrap_or(0o022);
+	for (what, umask) in
+		[("posix_spawn", host), ("clone", if host == 0o077 { 0o027 } else { 0o077 })]
+	{
+		let out = MemFile::default();
+		let a = sh("cat /proc/self/cgroup");
+		let mut sp = spec(&a, &env, NEW);
+		sp.umask = umask;
+		sp.stdio[1] = out.boxed();
+		let mut child = born(sp).unwrap();
+		assert_eq!(wait(&mut child), ExitStatus::Exited(0), "{what}");
+		assert_eq!(out.captured(), format!("0::{own}\n").as_bytes(), "{what}");
+
+		let a = argv(&["/nonexistent/prog"]);
+		let mut sp = spec(&a, &env, NEW);
+		sp.umask = umask;
+		sp.extra_fds = (3..64).map(|fd| (fd, StdioSpec::Null)).collect();
+		let err = born(sp)
+			.err()
+			.unwrap_or_else(|| panic!("{what}: a missing program spawned"));
+		assert_eq!(err.kind(), io::ErrorKind::NotFound, "{what}: {err}");
+	}
+}
+
 /// A script without `#!` cannot be exec'd: the spawn must fail with the
 /// kernel's ENOEXEC intact, so the host can run it in-engine as bash does.
 #[test]
@@ -389,6 +444,58 @@ fn child_open(fds: &[i32], path: &std::path::Path, flags: OpenFlags) -> ChildRed
 const WRITE: OpenFlags = OpenFlags::WRITE
 	.with(OpenFlags::CREATE)
 	.with(OpenFlags::TRUNC);
+
+/// A child waiting in its redirections (a FIFO's open) holds nothing of the
+/// host's meanwhile, between its targets either: another spawn's error pipe,
+/// made before the fork and closed by its own exec, reaches its end while
+/// this one still waits. With the writer held there, that spawn's wait for
+/// the end would never return.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_waiting_in_its_redirections_holds_no_other_spawns_pipe() {
+	use std::{io::Read, os::fd::FromRawFd};
+
+	let fifo = temp_path("held-fifo");
+	let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+	// SAFETY: mkfifo with a valid C path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+	// Another spawn's error pipe, open across this one's fork.
+	let mut ends = [0; 2];
+	// SAFETY: writes two descriptors into `ends`.
+	assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) }, 0, "pipe2");
+	// SAFETY: just made, owned here.
+	let (mut report, told) =
+		unsafe { (std::fs::File::from_raw_fd(ends[0]), std::fs::File::from_raw_fd(ends[1])) };
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let a = sh("echo $$");
+	let mut sp = spec(&a, &env, NEW);
+	sp.redirs = Some(ChildRedirs {
+		list:      vec![child_open(&[1], &fifo, WRITE)],
+		exec_diag: BString::from("test: /bin/sh: "),
+	});
+	// A target above the writer's number, as an inherited fd (`63`) is.
+	sp.extra_fds = vec![(ends[1] + 8, StdioSpec::Null)];
+	let mut p = s.spawn(sp).expect("spawn");
+	// Its exec closes the other spawn's end in the host: only the waiting
+	// child could hold it now.
+	drop(told);
+	let (sent, ended) = std::sync::mpsc::channel();
+	thread::spawn(move || {
+		let mut rest = Vec::new();
+		let _ = sent.send(report.read_to_end(&mut rest).map(|_| rest));
+	});
+	let end = ended.recv_timeout(Duration::from_secs(5));
+	// Let the child go before asserting, so a failure leaves nothing waiting.
+	let said = std::fs::read_to_string(&fifo).expect("read the FIFO");
+	assert_eq!(said.trim(), p.pid().to_string());
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	std::fs::remove_file(&fifo).unwrap();
+	assert!(
+		matches!(end, Ok(Ok(ref rest)) if rest.is_empty()),
+		"the other spawn's pipe ended only once the waiting child let go: {end:?}"
+	);
+}
 
 /// bash's forked child opens a background command's FIFO redirection: the
 /// spawn returns (with the pid `$!` shows) while the open still waits for

@@ -25,6 +25,8 @@ import { stageRunnerScript } from "../runner-cache";
 import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
+import { joinCommandGroup } from "../../subprocess/command-group";
+import { sessionScopePlaced } from "../../subprocess/session-scope";
 import { touchHookEnv } from "../touch-hook/env";
 import { touchHookDir } from "../touch-hook/stage";
 import {
@@ -428,7 +430,11 @@ export class PythonKernel extends BaseKernel {
 		// memory release would shrink the footprint; an explicit setting in the environment wins.
 		if (process.platform === "darwin") spawnEnv.MallocLargeCache ??= "0";
 
-		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
+		const [scriptPath] = await Promise.all([
+			stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT),
+			// A kernel started before the session's placement settled would stay in the session's cgroup.
+			sessionScopePlaced(),
+		]);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
 		const interruptEvent =
 			process.platform === "win32"
@@ -457,7 +463,8 @@ export class PythonKernel extends BaseKernel {
 			throw err;
 		}
 
-		kernel.setProcess(proc);
+		// Before it runs anything of the agent's: the init script comes after this.
+		kernel.setProcess(proc, joinCommandGroup(proc.pid));
 		const board = registerOnBoard({
 			kind: "external",
 			scope: { kind: "session", id: options.sessionId || `process-${process.pid}` },

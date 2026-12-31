@@ -29,6 +29,31 @@ export declare class AudioPlayback {
   stop(): void
 }
 
+/**
+ * The cgroup of one command the session runs outside its shell.
+ *
+ * Such as an eval kernel: what the memory killers end, they end alone. Let
+ * go of it with `release()` once its process is gone; it is removed when
+ * nothing runs in it any more.
+ */
+export declare class CommandGroup {
+  /**
+   * Move process `pid` into the group, before it runs anything of its
+   * command's: a process started without a way to be born there.
+   *
+   * # Errors
+   * When the group cannot be made or the process cannot be moved.
+   */
+  adopt(pid: number): void
+  /**
+   * Who ended processes of the group for the memory they used: `oomd`
+   * (systemd-oomd) or `kernel`; `null` when nobody did.
+   */
+  endedFor(): "oomd" | "kernel" | null
+  /** Let go of the group: it is removed once no process is left in it. */
+  release(): void
+}
+
 /** Persistent, serialized native desktop capture/input/accessibility session. */
 export declare class DesktopSession {
   constructor(options?: DesktopSessionOptions | undefined | null)
@@ -1805,6 +1830,13 @@ export interface ClipboardImage {
  */
 export declare function closeDesktopEventTaps(): void
 
+/**
+ * A group for a command the session runs outside its shell; `null` where
+ * commands get none (no systemd scope of the session's own, no cgroup v2,
+ * off Linux).
+ */
+export declare function commandGroup(): CommandGroup | null
+
 /** A context line (before or after a match). */
 export interface ContextLine {
   /** 1-indexed line number in the source file. */
@@ -2632,6 +2664,21 @@ export declare enum Encoding {
 }
 
 /**
+ * Run this session where its commands get groups of their own.
+ *
+ * In place, in a scope delegated to it that keeps running after an OOM kill
+ * (one it made before, as for a relaunch in place, or one made for it with
+ * `Delegate=yes`), or in the new transient user scope `name` (ending in
+ * `.scope`), described as `description`, in the slice of the scope it
+ * leaves. A scope that limits memory is never left.
+ *
+ * # Errors
+ * When the manager is there but cannot be read or refuses the scope, or the
+ * scope's cgroup cannot be arranged.
+ */
+export declare function enterSessionScope(name: string, description: string): Promise<SessionScope>
+
+/**
  * Move this process into the transient systemd user scope `name` (ending in
  * `.scope`), described as `description`, whatever unit it runs in now.
  *
@@ -3364,16 +3411,6 @@ export interface KillProcessFamilyOptions {
 }
 
 /**
- * Move this process into the transient systemd user scope `name` (ending in
- * `.scope`), described as `description`, when the scope it runs in stops
- * once the kernel OOM-kills one of its processes (`OOMPolicy=stop`).
- *
- * # Errors
- * When the manager is there but cannot be read or refuses the scope.
- */
-export declare function leaveOomStoppingScope(name: string, description: string): Promise<ScopeEntry>
-
-/**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
  *
  * Match `i` is on line `lines[i]` for pattern `rules[i]`, and its named
@@ -4068,6 +4105,16 @@ export interface PtyRunResult {
   cancelled: boolean
   /** Whether command timed out. */
   timedOut: boolean
+  /**
+   * Who ended processes of the command for the memory they used:
+   * `oomd` (systemd-oomd) or `kernel`; none when nobody did.
+   */
+  endedFor?: "oomd" | "kernel"
+  /**
+   * Why the command's cgroup could not be made, so it ran in the
+   * session's, as without one.
+   */
+  groupFailure?: string
 }
 
 /** Options for running a command in a PTY session. */
@@ -4406,11 +4453,6 @@ export declare enum ScopeEntry {
    */
   Entered = 'entered',
   /**
-   * It stays: the unit it runs in is not a scope that stops when the kernel
-   * OOM-kills one of its processes.
-   */
-  Unneeded = 'unneeded',
-  /**
    * It stays: no systemd user manager answers within a few seconds, or it
    * does not manage this process (off Linux, without a session bus, with no
    * systemd on it, a bus that stalls, a login session's scope).
@@ -4465,6 +4507,33 @@ export interface SearchResult {
   limitReached: boolean
   /** Error message, if any. */
   error?: string
+}
+
+/** Where a session runs after [`enter_session_scope`]. */
+export declare enum SessionScope {
+  /**
+   * In a scope delegated to it, in a leaf of its own, and each command it
+   * runs is born in a group of its own beside that leaf.
+   */
+  Groups = 'groups',
+  /**
+   * It stays where it runs, with its commands: a service's process
+   * belongs to it, a scope with a memory limit keeps it (a limit the user
+   * set is never escaped), a process deeper in a scope is another
+   * session's command, or the scope cannot hand the memory controller to
+   * children.
+   */
+  Stays = 'stays',
+  /**
+   * As [`Self::Groups`], in a scope delegated to it that stops or is
+   * killed whole once the kernel OOM-kills a process in it
+   * (`OOMPolicy=stop` or `kill`) and that limits memory, so it is not
+   * left: systemd-oomd ends a command alone, but a command the kernel
+   * ends takes the scope, and the session, with it.
+   */
+  GroupsForOomd = 'groups-for-oomd',
+  /** As [`ScopeEntry::Unavailable`]. */
+  Unavailable = 'unavailable',
 }
 
 export declare function setHangulCompatJamoWidthOverride(value: number): void
@@ -5007,6 +5076,16 @@ export interface ShellRunResult {
    * wedge. The exit status is still the command's own.
    */
   outputIncomplete: boolean
+  /**
+   * Who ended processes of the command for the memory they used:
+   * `oomd` (systemd-oomd) or `kernel`; none when nobody did.
+   */
+  endedFor?: "oomd" | "kernel"
+  /**
+   * Why the command's cgroup could not be made, so it ran in the
+   * session's, as without one.
+   */
+  groupFailure?: string
 }
 
 /** The application's speech synthesizer, injected into a shell run. */

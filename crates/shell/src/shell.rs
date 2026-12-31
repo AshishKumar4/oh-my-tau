@@ -43,6 +43,7 @@ use crate::{
 		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
 		SessionError,
 	},
+	sys::cgroup::{Ender, Group},
 	taps::PipeTaps,
 	vfs::VfsFs,
 };
@@ -213,6 +214,8 @@ struct ShellRunConfig {
 	/// The run's session commands; they end when the run's config is
 	/// dropped.
 	commands:   Option<RunLease>,
+	/// The cgroup the run's externals are born in ([`crate::sys::cgroup`]).
+	group:      Option<Arc<Group>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -251,20 +254,26 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
-	pub exit_code:   Option<i32>,
-	pub cancelled:   bool,
-	pub timed_out:   bool,
+	pub exit_code:     Option<i32>,
+	pub cancelled:     bool,
+	pub timed_out:     bool,
 	/// The command ended through `exit` or `set -e`: the termination path,
 	/// not a claim about what was left; a trailing `exit` sets it too.
-	pub exited:      bool,
-	pub minimized:   Option<MinimizerResult>,
-	pub working_dir: Option<String>,
+	pub exited:        bool,
+	pub minimized:     Option<MinimizerResult>,
+	pub working_dir:   Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
 	/// it); a later command that passes `cwd` starts there instead.
-	pub moved_cwd:   bool,
+	pub moved_cwd:     bool,
 	/// The command ended with `errexit` on; the next command starts with it
 	/// off.
-	pub errexit:     bool,
+	pub errexit:       bool,
+	/// The system ended processes of the command for the memory they used
+	/// ([`crate::sys::cgroup::Group::ended_for`]).
+	pub ended_for:     Option<Ender>,
+	/// Why the command's cgroup could not be made, the command running in
+	/// the session's ([`crate::sys::cgroup::Group::failure`]).
+	pub group_failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -439,7 +448,9 @@ impl Shell {
 			trace:      options.trace,
 			speech:     options.speech,
 			commands:   options.commands.as_ref().map(RunLease::new),
+			group:      Group::new("cmd"),
 		};
+		let group = run_config.group.clone();
 		let result = run_shell_session(
 			self.session.clone(),
 			self.abort_state.clone(),
@@ -455,7 +466,11 @@ impl Shell {
 		if let Some(taps) = taps {
 			taps.end();
 		}
-		result
+		result.map(|result| ShellRunResult {
+			ended_for: group.as_deref().and_then(Group::ended_for),
+			group_failure: group.as_deref().and_then(Group::failure).map(str::to_owned),
+			..result
+		})
 	}
 
 	pub async fn abort(&self) {
@@ -537,6 +552,7 @@ pub async fn execute_shell(
 		trace: None,
 		speech: None,
 		commands: None,
+		group: None,
 	};
 	run_shell_oneshot(config, run_config, on_chunk, cancel_token).await
 }
@@ -581,6 +597,7 @@ pub async fn execute_shell_streams(
 		trace:      None,
 		speech:     None,
 		commands:   None,
+		group:      None,
 	};
 	run_shell_oneshot_streams(config, run_config, streams, cancel_token).await
 }
@@ -643,14 +660,16 @@ impl CommandResult {
 
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
-			exit_code:   Some(self.status),
-			cancelled:   false,
-			timed_out:   false,
-			exited:      self.exited,
-			minimized:   self.minimized,
-			working_dir: Some(self.working_dir),
-			moved_cwd:   self.moved_cwd,
-			errexit:     self.errexit,
+			exit_code:     Some(self.status),
+			cancelled:     false,
+			timed_out:     false,
+			exited:        self.exited,
+			minimized:     self.minimized,
+			working_dir:   Some(self.working_dir),
+			moved_cwd:     self.moved_cwd,
+			errexit:       self.errexit,
+			ended_for:     None,
+			group_failure: None,
 		}
 	}
 }
@@ -658,14 +677,16 @@ impl CommandResult {
 /// The result of a run cancelled by `reason`.
 const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	ShellRunResult {
-		exit_code:   None,
-		cancelled:   matches!(reason, AbortReason::Signal),
-		timed_out:   matches!(reason, AbortReason::Timeout),
-		exited:      false,
-		minimized:   None,
-		working_dir: None,
-		moved_cwd:   false,
-		errexit:     false,
+		exit_code:     None,
+		cancelled:     matches!(reason, AbortReason::Signal),
+		timed_out:     matches!(reason, AbortReason::Timeout),
+		exited:        false,
+		minimized:     None,
+		working_dir:   None,
+		moved_cwd:     false,
+		errexit:       false,
+		ended_for:     None,
+		group_failure: None,
 	}
 }
 
@@ -1359,6 +1380,7 @@ impl<'a> CommandScope<'a> {
 				.as_ref()
 				.map(|trace| Arc::clone(trace) as Arc<dyn crate::bash::EventSink>),
 			reset_errexit: self.first_run.swap(false, Ordering::Relaxed),
+			group: self.options.group.clone(),
 		}
 	}
 }

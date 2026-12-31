@@ -24,6 +24,7 @@
 //!
 //! Executors that sandbox or virtualize the filesystem wrap or replace these.
 
+pub mod cgroup;
 pub mod cmdline;
 #[cfg(windows)]
 pub mod console;

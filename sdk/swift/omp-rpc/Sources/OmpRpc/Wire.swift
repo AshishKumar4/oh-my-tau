@@ -2387,6 +2387,12 @@ extension Wire {
 
 extension Wire {
 	public struct BashResult: Codable, Hashable, Sendable {
+		public struct EndedFor: RawRepresentable, Codable, Hashable, Sendable {
+			public var rawValue: String
+			public init(rawValue: String) { self.rawValue = rawValue }
+			public static let oomd = Self(rawValue: "oomd")
+			public static let kernel = Self(rawValue: "kernel")
+		}
 		public var output: String
 		public var cancelled: Bool
 		public var truncated: Bool
@@ -2398,6 +2404,8 @@ extension Wire {
 		public var timedOut: Bool?
 		/// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 		public var outputIncomplete: Bool?
+		/// The system ended processes of the command for the memory they used: systemd-oomd, or the kernel's OOM killer.
+		public var endedFor: EndedFor?
 		public var artifactId: String?
 		public var artifactElidedBytes: Int?
 		/// Bytes dropped from the middle of `output`, which keeps the head and tail.
@@ -2427,7 +2435,7 @@ extension Wire {
 		/// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
 		public var fork: Wire.ShellForkOutcome?
 
-		public init(output: String, cancelled: Bool, truncated: Bool, totalLines: Int, totalBytes: Int, outputLines: Int, outputBytes: Int, exitCode: Int? = nil, timedOut: Bool? = nil, outputIncomplete: Bool? = nil, artifactId: String? = nil, artifactElidedBytes: Int? = nil, elidedBytes: Int? = nil, elidedLines: Int? = nil, columnDroppedBytes: Int? = nil, columnTruncatedLines: Int? = nil, columnTruncatedRange: Wire.LineRange? = nil, columnMax: Int? = nil, artifactError: [String: JSONValue]? = nil, minimized: [String: JSONValue]? = nil, workingDir: String? = nil, movedCwd: Bool? = nil, errexit: Bool? = nil, exited: Bool? = nil, images: [Wire.ImageContent]? = nil, trace: [String: JSONValue]? = nil, fork: Wire.ShellForkOutcome? = nil) {
+		public init(output: String, cancelled: Bool, truncated: Bool, totalLines: Int, totalBytes: Int, outputLines: Int, outputBytes: Int, exitCode: Int? = nil, timedOut: Bool? = nil, outputIncomplete: Bool? = nil, endedFor: EndedFor? = nil, artifactId: String? = nil, artifactElidedBytes: Int? = nil, elidedBytes: Int? = nil, elidedLines: Int? = nil, columnDroppedBytes: Int? = nil, columnTruncatedLines: Int? = nil, columnTruncatedRange: Wire.LineRange? = nil, columnMax: Int? = nil, artifactError: [String: JSONValue]? = nil, minimized: [String: JSONValue]? = nil, workingDir: String? = nil, movedCwd: Bool? = nil, errexit: Bool? = nil, exited: Bool? = nil, images: [Wire.ImageContent]? = nil, trace: [String: JSONValue]? = nil, fork: Wire.ShellForkOutcome? = nil) {
 			self.output = output
 			self.cancelled = cancelled
 			self.truncated = truncated
@@ -2438,6 +2446,7 @@ extension Wire {
 			self.exitCode = exitCode
 			self.timedOut = timedOut
 			self.outputIncomplete = outputIncomplete
+			self.endedFor = endedFor
 			self.artifactId = artifactId
 			self.artifactElidedBytes = artifactElidedBytes
 			self.elidedBytes = elidedBytes
@@ -2469,6 +2478,7 @@ extension Wire {
 			self.exitCode = try object.decodeIfPresent(Int.self, forKey: "exitCode")
 			self.timedOut = try object.decodeIfPresent(Bool.self, forKey: "timedOut")
 			self.outputIncomplete = try object.decodeIfPresent(Bool.self, forKey: "outputIncomplete")
+			self.endedFor = try object.decodeIfPresent(EndedFor.self, forKey: "endedFor")
 			self.artifactId = try object.decodeIfPresent(String.self, forKey: "artifactId")
 			self.artifactElidedBytes = try object.decodeIfPresent(Int.self, forKey: "artifactElidedBytes")
 			self.elidedBytes = try object.decodeIfPresent(Int.self, forKey: "elidedBytes")
@@ -2500,6 +2510,7 @@ extension Wire {
 			try object.encodeIfPresent(exitCode, forKey: "exitCode")
 			try object.encodeIfPresent(timedOut, forKey: "timedOut")
 			try object.encodeIfPresent(outputIncomplete, forKey: "outputIncomplete")
+			try object.encodeIfPresent(endedFor, forKey: "endedFor")
 			try object.encodeIfPresent(artifactId, forKey: "artifactId")
 			try object.encodeIfPresent(artifactElidedBytes, forKey: "artifactElidedBytes")
 			try object.encodeIfPresent(elidedBytes, forKey: "elidedBytes")

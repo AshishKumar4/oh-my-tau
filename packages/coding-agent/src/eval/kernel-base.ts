@@ -1,6 +1,8 @@
 import type { EvalStatusEvent, EvalView } from "../tools/details/eval";
 import { isRecord, logger, readLines, Snowflake } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
+import type { CommandGroup } from "@oh-my-pi/pi-natives";
+import { settleCommandGroup } from "../subprocess/command-group";
 import { type EvalDisplayOutput, evalImageMetadata } from "./types";
 
 export type KernelRuntimeEnv = Record<string, string | null>;
@@ -218,14 +220,17 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		this.#options = options;
 	}
 
-	setProcess(proc: Subprocess<"pipe", "pipe", "pipe">) {
+	/** `group`: the cgroup of its own it runs in, which tells whether the system ended it for memory. */
+	setProcess(proc: Subprocess<"pipe", "pipe", "pipe">, group?: CommandGroup) {
 		this.#proc = proc;
 		this.#stdin = proc.stdin;
 		this.#exitedPromise = proc.exited;
 		this.#exitObserved = this.#exitedPromise
 			.then(code => {
 				this.#markDead();
-				this.#exitReason = `${this.#options.languageName} kernel exited with code ${code}`;
+				const kernel = `${this.#options.languageName} kernel`;
+				const endedForMemory = settleCommandGroup(group, `the ${kernel}`);
+				this.#exitReason = `${kernel} exited with code ${code}${endedForMemory ? `: ${endedForMemory}` : ""}`;
 				this.#abortPendingExecutions(this.#exitReason, {
 					kernelKilled: true,
 				});

@@ -28,8 +28,8 @@ async function probe(command: string[], env: Record<string, string | undefined> 
 	return JSON.parse(stdout);
 }
 
-/** Runs the probe in a scope of the user manager with `oomPolicy` where scopes have one, the way tmux runs a pane. */
-async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") {
+/** Runs the probe in a scope of the user manager with `properties`, the way tmux runs a pane or `systemd-run` a command. */
+async function inScope(call: "enter" | "session" | "relaunch", properties: string[]) {
 	const id = `${process.pid}-${++runs}`;
 	const outer = `omp-test-pane-${id}.scope`;
 	const name = `omp-test-${id}.scope`;
@@ -39,7 +39,7 @@ async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") 
 		"--scope",
 		"--quiet",
 		`--unit=${outer}`,
-		...(scopesHavePolicy ? [`--property=OOMPolicy=${oomPolicy}`] : []),
+		...properties.map(property => `--property=${property}`),
 		"--",
 		process.execPath,
 		PROBE,
@@ -49,34 +49,91 @@ async function inScope(call: "enter" | "leave", oomPolicy: "stop" | "continue") 
 	return { outer, name, report };
 }
 
+/** A pane's scope: one that stops on an OOM kill, where scopes have a policy. */
+const pane = scopesHavePolicy ? ["OOMPolicy=stop"] : [];
+
 describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
-	test.skipIf(!scopesHavePolicy)(
-		"a session leaves a scope that stops on an OOM kill, with what it started, during the move too",
+	test.skipIf(!userManager)(
+		"a session leaves a pane's scope for one delegated to it, in a leaf of its own with what it started",
 		async () => {
-			const { outer, name, report } = await inScope("leave", "stop");
-			expect(report).toEqual({
-				entry: "entered",
-				before: outer,
-				own: name,
-				child: name,
+			const { name, report } = await inScope("session", pane);
+			expect(report).toMatchObject({
+				entry: "groups",
+				unit: name,
+				own: "omp",
+				child: "omp",
 				strays: 0,
-				oomPolicy: "continue",
+				oomPolicy: continues,
+				delegate: "yes",
+				memory: true,
+				adopted: { group: "eval-N", removed: true },
+				commands: ["cmd-N", "cmd-N", "cmd-N", "pty-N"],
+				unmade: {
+					output: "omp",
+					failure: "Permission denied (os error 13)",
+					pty: { output: "omp", failure: "Permission denied (os error 13)" },
+				},
+			});
+		},
+		30_000,
+	);
+
+	test.skipIf(!scopesHavePolicy)(
+		"a session leaves a scope that keeps running after an OOM kill too: its commands need groups",
+		async () => {
+			const { name, report } = await inScope("session", ["OOMPolicy=continue"]);
+			expect(report).toMatchObject({ entry: "groups", unit: name, own: "omp", child: "omp", strays: 0 });
+		},
+		30_000,
+	);
+
+	test.skipIf(!scopesHavePolicy)(
+		"a session leaves a scope delegated to it that stops on an OOM kill, unless the scope limits memory",
+		async () => {
+			const left = await inScope("session", ["Delegate=yes", "OOMPolicy=stop"]);
+			expect(left.report).toMatchObject({ entry: "groups", unit: left.name, own: "omp", oomPolicy: continues });
+			const kept = await inScope("session", ["Delegate=yes", "OOMPolicy=kill", "MemoryMax=8G"]);
+			expect(kept.report).toMatchObject({
+				entry: "groups-for-oomd",
+				unit: kept.outer,
+				own: "omp",
+				oomPolicy: "kill",
+				unmade: { output: "omp", failure: "Permission denied (os error 13)" },
 			});
 		},
 		30_000,
 	);
 
 	test.skipIf(!userManager)(
-		"a session stays in a scope that keeps running after an OOM kill",
+		"a session never escapes a memory limit set on its scope",
 		async () => {
-			const { outer, report } = await inScope("leave", "continue");
-			expect(report).toEqual({
-				entry: "unneeded",
+			const { outer, report } = await inScope("session", [...pane, "MemoryMax=8G"]);
+			expect(report).toMatchObject({
+				entry: "stays",
 				before: outer,
+				unit: outer,
 				own: outer,
 				child: outer,
 				strays: 0,
-				oomPolicy: continues,
+			});
+		},
+		30_000,
+	);
+
+	test.skipIf(!userManager)(
+		"a session arranges a scope delegated to it in place, and a process of it started later finds it arranged",
+		async () => {
+			const { outer, report } = await inScope("relaunch", ["Delegate=yes", "MemoryMax=8G"]);
+			expect(report).toMatchObject({
+				entry: "groups",
+				before: outer,
+				unit: outer,
+				own: "omp",
+				child: "omp",
+				strays: 0,
+				delegate: "yes",
+				memory: true,
+				relaunched: { entry: "groups", before: "omp", unit: outer, own: "omp" },
 			});
 		},
 		30_000,
@@ -85,10 +142,11 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 	test.skipIf(!userManager)(
 		"the daemon always leaves, into a scope that keeps running after an OOM kill",
 		async () => {
-			const { outer, name, report } = await inScope("enter", "continue");
-			expect(report).toEqual({
+			const { outer, name, report } = await inScope("enter", scopesHavePolicy ? ["OOMPolicy=continue"] : []);
+			expect(report).toMatchObject({
 				entry: "entered",
 				before: outer,
+				unit: name,
 				own: name,
 				child: name,
 				strays: 0,
@@ -98,7 +156,7 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 		30_000,
 	);
 
-	test.each(["enter", "leave"] as const)(
+	test.each(["enter", "session"] as const)(
 		"%s stays where it is when the session bus accepts and never answers",
 		async call => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-silent-bus-"));

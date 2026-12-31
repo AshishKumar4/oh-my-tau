@@ -4,6 +4,8 @@ import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { Settings } from "../config/settings";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
 import { cfgPtyNotify } from "../modes/settings";
+import type { MemoryEnder } from "./details/bash";
+import { noteGroupFailure, sessionScopePlaced } from "../subprocess/session-scope";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "./streaming-output";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { holdBlockedStatus } from "../utils/run-status";
@@ -19,6 +21,8 @@ export interface BashInteractiveResult extends OutputSummary {
 	exitCode: number | undefined;
 	cancelled: boolean;
 	timedOut: boolean;
+	/** The system ended processes of the command for the memory they used, and who. */
+	endedFor?: MemoryEnder;
 	/** Terminal graphics extracted from raw PTY output before transcript sanitization. */
 	images?: ImageContent[];
 }
@@ -109,7 +113,7 @@ export async function runInteractiveBashPty(
 		onStart?: (pid: number) => void;
 	},
 ): Promise<BashInteractiveResult> {
-	const settings = await Settings.init();
+	const [settings] = await Promise.all([Settings.init(), sessionScopePlaced()]);
 	const graphics = new TerminalGraphicsDecoder();
 	const newlines = new StreamNewlineNormalizer();
 	const sink = new OutputSink({
@@ -158,9 +162,10 @@ export async function runInteractiveBashPty(
 					model.dispose();
 				};
 				let finished = false;
-				const finalize = ({ exitCode, cancelled, timedOut }: PtyRunResult): void => {
+				const finalize = ({ exitCode, cancelled, timedOut, endedFor, groupFailure }: PtyRunResult): void => {
 					if (finished) return;
 					finished = true;
+					noteGroupFailure(groupFailure);
 					inputWatch.stop();
 					model.complete({ exitCode, cancelled, timedOut });
 					void (async () => {
@@ -173,6 +178,7 @@ export async function runInteractiveBashPty(
 							exitCode,
 							cancelled,
 							timedOut,
+							...(endedFor ? { endedFor } : {}),
 							...summary,
 							output,
 							...(images.length > 0 ? { images } : {}),

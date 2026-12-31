@@ -5,20 +5,26 @@
 
 use std::{
 	io,
-	os::{fd::OwnedFd, unix::process::CommandExt as _},
+	os::{
+		fd::{OwnedFd, RawFd},
+		unix::process::CommandExt as _,
+	},
 	path::Path,
 	process::{Child, Command},
 };
 
 use super::{Spawn, env::Env};
 
-/// Starts `spawn`'s program on the pseudoterminal whose slave is `slave`.
-/// The program is found on its own environment's `PATH`.
+/// Starts `spawn`'s program on the pseudoterminal whose slave is `slave`,
+/// in the cgroup whose `cgroup.procs` is `group` when given: it joins it
+/// before it execs, so what it starts is born there; one it cannot join
+/// leaves it where it was (`omp_shell::sys::cgroup::join`). The program is
+/// found on its own environment's `PATH`.
 ///
 /// # Errors
 /// When the program cannot start (one not found included) or the child
 /// cannot take the pseudoterminal as its controlling terminal.
-pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
+pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>, group: Option<RawFd>) -> io::Result<Child> {
 	let mut command = Command::new(spawn.program);
 	command
 		.args(spawn.args)
@@ -42,6 +48,11 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 	// reserved before the fork.
 	unsafe {
 		command.pre_exec(move || {
+			// std forks: a process that has run nothing of its program yet
+			// moves to its group.
+			if let Some(procs) = group {
+				omp_shell::sys::cgroup::join(procs);
+			}
 			for signal in 1..SIGNALS {
 				libc::signal(signal, libc::SIG_DFL);
 			}
