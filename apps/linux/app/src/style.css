@@ -589,6 +589,11 @@ button.option:hover {
   min-height: 20px;
   padding: 0;
 }
+/* A conversation that is not live. A return within a blink is no news. */
+scrolledwindow.stale {
+  opacity: 0.5;
+  transition: opacity 300ms ease-out 350ms;
+}
 button.jump {
   border-radius: 99px;
   padding: 6px 14px;

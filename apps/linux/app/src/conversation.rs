@@ -818,12 +818,19 @@ impl ConversationView {
 		self.model.set_label(conversation.status().model.as_ref().map(|model| model.name.as_str()).or(session.as_ref().and_then(|session| session.model.as_deref())).unwrap_or(""));
 		self.stop.set_visible(conversation.is_working());
 		let state = self.computer.state();
+		// What shows is from before while the computer has not told what is now: it stands there pale.
+		let is_live = conversation.has_ended() || state == State::Live && conversation.state().shows_now;
+		if is_live {
+			self.scroller.remove_css_class("stale");
+		} else {
+			self.scroller.add_css_class("stale");
+		}
 		let note = if conversation.has_ended() {
 			Some(format!("Not running on {}. Resume it to go on.", self.computer.name()))
 		} else if session.as_ref().is_some_and(|session| !session.controllable) {
 			Some("Read only. Restart omp in its terminal to write from here.".to_owned())
 		} else if state != State::Live && state != State::Connecting {
-			Some(format!("{} is not connected. What you write goes out when it is.", self.computer.name()))
+			Some(format!("{} is not connected: this is from before. What you write goes out when it is.", self.computer.name()))
 		} else {
 			None
 		};
