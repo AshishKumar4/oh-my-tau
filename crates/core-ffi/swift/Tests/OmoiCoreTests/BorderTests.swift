@@ -9,7 +9,7 @@ import Testing
 	let snapshot = #"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a"},"reply":[{"type":"live","phase":"start"},{"type":"live","text":"Hel"}]}}"#
 	_ = try core.read(frame: Data(snapshot.utf8))
 	let view = core.atOpen()
-	#expect(view.entries.map(\.id) == ["e1"])
+	#expect(view.entryCount == 1 && core.entries().map(\.id) == ["e1"])
 	#expect(view.reply?.blocks.map(\.text) == ["Hel"])
 	let word = try core.read(frame: Data(#"{"type":"live","text":"lo"}"#.utf8))
 	#expect(word.changes == [.appended(block: 0, text: "lo")])

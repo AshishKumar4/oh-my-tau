@@ -563,12 +563,9 @@ fn index(at: usize) -> u64 {
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 #[allow(clippy::large_enum_variant, reason = "UniFFI hands enums across by value; a status changes seldom")]
 pub enum Change {
-	/// The entries anew.
-	Entries { entries: Vec<Entry> },
-	/// Entries at the end, each in place of the one with its id where there is one.
-	Put { entries: Vec<Entry> },
-	/// Entries above the first one.
-	Older { entries: Vec<Entry> },
+	/// The entries changed, anew, at the end or above: there are `count` now. They stay in the core (`Core::entries`);
+	/// what the apps draw of them crosses as turns and rows.
+	Entries { count: u64 },
 	/// The reply anew, or none.
 	Reply { reply: Option<Reply> },
 	Begun { block: ReplyBlock },
@@ -605,9 +602,7 @@ impl Change {
 	fn of(change: conversation::Change, core: &conversation::Conversation) -> Self {
 		use conversation::Change as Core;
 		match change {
-			Core::Entries(entries) => Self::Entries { entries },
-			Core::Put(entries) => Self::Put { entries },
-			Core::Older(entries) => Self::Older { entries },
+			Core::Entries(_) | Core::Put(_) | Core::Older(_) => Self::Entries { count: index(core.entries().len()) },
 			Core::Reply(reply) => Self::Reply { reply },
 			Core::Begun(block) => Self::Begun { block },
 			Core::Appended { block, text } => Self::Appended { block, text },
@@ -685,7 +680,7 @@ pub struct Update {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Opened {
 	pub state: ConversationState,
-	pub entries: Vec<Entry>,
+	pub entry_count: u64,
 	pub turns: Vec<ReadTurn>,
 	pub rows: Vec<ReadRow>,
 	pub reply: Option<Reply>,
@@ -751,7 +746,7 @@ impl Core {
 		let core = self.core();
 		Opened {
 			state: core.state().into(),
-			entries: core.entries().to_vec(),
+			entry_count: index(core.entries().len()),
 			turns: core.turns().iter().map(ReadTurn::from).collect(),
 			rows: core.rows().iter().map(ReadRow::from).collect(),
 			reply: core.reply().cloned(),
@@ -763,6 +758,11 @@ impl Core {
 			notices: core.notices().to_vec(),
 			edits_not_taken: core.edits_not_taken().iter().cloned().map(NotTaken::from).collect(),
 		}
+	}
+
+	/// The entries, as they are now: asked for where they are read whole, not with each change.
+	pub fn entries(&self) -> Vec<Entry> {
+		self.core().entries().to_vec()
 	}
 
 	// MARK: In the order the connection read it
@@ -1108,7 +1108,8 @@ mod tests {
 		let snapshot = br#"{"type":"snapshot","snapshot":{"entries":[{"type":"message","id":"e1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}],"reset":true,"hasMore":false,"status":{"sessionId":"a","title":"Fix it"},"reply":[{"type":"live","phase":"start"},{"type":"live","text":"Hel"}]}}"#;
 		conversation.read(snapshot.to_vec()).expect("a snapshot");
 		let view = conversation.at_open();
-		assert_eq!(view.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1"]);
+		assert_eq!(view.entry_count, 1);
+		assert_eq!(conversation.entries().iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["e1"]);
 		assert_eq!(view.reply.map(|reply| reply.blocks.into_iter().map(|block| block.text).collect::<Vec<_>>()), Some(vec!["Hel".to_owned()]));
 		assert!(view.state.is_current && view.status.title.as_deref() == Some("Fix it"));
 		let word = conversation.read(br#"{"type":"live","text":"lo"}"#.to_vec()).expect("a word");

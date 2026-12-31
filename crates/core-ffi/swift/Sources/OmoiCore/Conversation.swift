@@ -31,9 +31,15 @@ import Observation
 public final class Conversation {
 	/// The process it runs in, which changes when its session is resumed in another.
 	public private(set) var pid: Int64
-	public private(set) var entries: [Entry]
-	/// Grows with each change of `entries`, and with nothing else: what is drawn from the entries is drawn again then.
+	/// How many entries it has. The entries stay in the core: what is drawn of them crosses as `turns` and `rows`.
+	public private(set) var entryCount: Int
+	/// Grows with each change of the entries, and with nothing else.
 	public private(set) var entriesRevision = 0
+	/// The entries as they are now, asked of the core: for whoever reads them whole, such as a test.
+	public var entries: [Entry] {
+		_ = entriesRevision
+		return core.entries()
+	}
 	/// The turns, in order, as the core reads them.
 	public private(set) var turns: [ReadTurn]
 	/// Grows with each change of `turns`, and with nothing else.
@@ -84,7 +90,7 @@ public final class Conversation {
 		core = Core(pid: pid, sessionId: sessionId, found: found)
 		queue = DispatchQueue(label: "omoi.conversation.\(pid)")
 		let opened = core.atOpen()
-		(entries, reply, status, outbox, line, numbersHad) = (opened.entries, opened.reply, opened.status, opened.outbox, opened.line, opened.had)
+		(entryCount, reply, status, outbox, line, numbersHad) = (Int(opened.entryCount), opened.reply, opened.status, opened.outbox, opened.line, opened.had)
 		(turns, rows) = (opened.turns, opened.rows)
 		(tools, notices, editsNotTaken, state) = (opened.tools, opened.notices, opened.editsNotTaken, opened.state)
 	}
@@ -223,16 +229,8 @@ public final class Conversation {
 
 	private func take(_ change: Change) {
 		switch change {
-		case .entries(let entries):
-			self.entries = entries
-			entriesRevision += 1
-		case .put(let put):
-			for entry in put {
-				if let at = entries.lastIndex(where: { $0.id == entry.id }) { entries[at] = entry } else { entries.append(entry) }
-			}
-			entriesRevision += 1
-		case .older(let older):
-			entries.insert(contentsOf: older, at: 0)
+		case .entries(let count):
+			entryCount = Int(count)
 			entriesRevision += 1
 		case .reply(let reply): self.reply = reply
 		case .begun(let block): reply?.blocks.append(block)
