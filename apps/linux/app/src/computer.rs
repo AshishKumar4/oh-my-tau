@@ -70,6 +70,12 @@ const ANSWER: Duration = Duration::from_secs(2);
 /// How long a computer may take to say it is ready: ssh gives up on a host after 10 s, and omp starts in a few.
 const READY: Duration = Duration::from_secs(20);
 
+/// How many conversations stay followed, those on screen among them. Those shown last stay as they are now while others
+/// are looked at: opened again, each is there at once with what came meanwhile. The computer lets a client have eight
+/// open: one more is brought up to date ahead of need, and one is left for a command to a session nobody follows;
+/// more such commands at a time make room for themselves.
+const MOST_FOLLOWED: usize = 6;
+
 /// What would be lost if the app ended now.
 pub enum Loss {
 	/// A message to this conversation, not sent and not saved.
@@ -115,6 +121,9 @@ pub struct Computer {
 	told: RefCell<HashMap<String, f64>>,
 	started: f64,
 	chats: RefCell<HashMap<i64, Rc<Chat>>>,
+	/// The sessions a command the user waits for runs in, each once for each command: closed before its answer, one would
+	/// be told to have failed.
+	commanded: RefCell<Vec<i64>>,
 	/// Where a session went on that was resumed in another process, and its conversation: only while no other conversation
 	/// runs under the old number.
 	successors: RefCell<HashMap<i64, (i64, String)>>,
@@ -182,6 +191,7 @@ impl Computer {
 			told: RefCell::default(),
 			started: now_ms(),
 			chats: RefCell::new(HashMap::new()),
+			commanded: RefCell::default(),
 			successors: RefCell::new(HashMap::new()),
 			warmed: RefCell::new(None),
 			drafts: RefCell::new(Drafts::default()),
@@ -246,15 +256,20 @@ impl Computer {
 		self.run(pid, &omp_rpc::AbortCommand {}).await
 	}
 
-	/// Runs a command in a session, on screen or not: one that nothing shows is opened for it, and closed after unless it
-	/// was opened meanwhile, whose new follow that would end.
+	/// Runs a command in a session, on screen or not: one that nothing follows is opened for it, and closed after unless it
+	/// was opened or warmed meanwhile, whose new follow that would end. An open one takes the `open` as nothing.
 	async fn run<C: Command<Output = ()>>(&self, pid: i64, command: &C) -> Result<(), Failure> {
-		let is_open = |computer: &Computer| computer.chats.borrow().contains_key(&pid);
-		let opens = !is_open(self);
-		let done = self.call(pid, command, opens).await;
-		if opens && !is_open(self) {
+		let is_followed = || self.chats.borrow().contains_key(&pid) || self.warmed.borrow().as_ref().is_some_and(|chat| chat.pid() == pid);
+		let was_followed = is_followed();
+		self.commanded.borrow_mut().push(pid);
+		self.let_go();
+		let done = self.call(pid, command, true).await;
+		let at = self.commanded.borrow().iter().position(|commanded| *commanded == pid).expect("noted before it went");
+		self.commanded.borrow_mut().swap_remove(at);
+		if !was_followed && !is_followed() && !self.commanded.borrow().contains(&pid) {
 			self.send(wire::close(pid));
 		}
+		self.let_go();
 		done
 	}
 
@@ -914,26 +929,42 @@ impl Computer {
 			}
 		};
 		chat.shown(1);
+		// Before its follow goes: the computer refuses one more than it lets a client have open.
+		self.let_go();
 		self.claim_note(&chat);
 		chat.give_back();
 		chat
 	}
 
-	/// A view of it closed. It is followed until all it asked for is answered and all that waits to be sent has gone out.
+	/// A view of it closed. It is followed as long as it is among those shown last, and until all it asked for is answered
+	/// and all that waits to be sent has gone out.
 	pub fn put_away(&self, chat: &Rc<Chat>) {
 		chat.shown(-1);
-		self.let_go(chat);
+		chat.save();
+		self.let_go();
 	}
 
-	pub fn let_go(&self, chat: &Rc<Chat>) {
-		let pid = chat.pid();
-		if chat.is_on_screen() || !chat.is_settled() || !self.chats.borrow().get(&pid).is_some_and(|open| Rc::ptr_eq(open, chat)) {
-			return;
+	/// Lets go of what is followed for nobody: a session that ended, and of more than stay followed the one shown longest
+	/// ago. One on screen stays, and one with something on its way out or a command to answer.
+	pub fn let_go(&self) {
+		loop {
+			let gone = {
+				let chats = self.chats.borrow();
+				let commanded = self.commanded.borrow();
+				let idle = || chats.values().filter(|chat| !chat.is_on_screen() && chat.is_settled() && !commanded.contains(&chat.pid()));
+				let warmed = self.warmed.borrow().as_ref().map(|chat| chat.pid());
+				let alone: HashSet<i64> = commanded.iter().copied().filter(|pid| !chats.contains_key(pid) && warmed != Some(*pid)).collect();
+				let is_full = chats.len() + alone.len().saturating_sub(1) > MOST_FOLLOWED;
+				let ended = idle().find(|chat| chat.has_ended());
+				ended.or_else(|| idle().filter(|_| is_full).min_by_key(|chat| chat.shown_at())).cloned()
+			};
+			let Some(chat) = gone else { return };
+			let pid = chat.pid();
+			chat.save();
+			self.chats.borrow_mut().remove(&pid);
+			self.settle(pid);
+			self.send(wire::close(pid));
 		}
-		chat.save();
-		self.chats.borrow_mut().remove(&pid);
-		self.settle(pid);
-		self.send(wire::close(pid));
 	}
 
 	fn made(&self, pid: i64, session_id: Option<String>) -> Rc<Chat> {
@@ -1005,6 +1036,7 @@ impl Computer {
 					if let Some(computer) = me.upgrade()
 						&& computer.is_current.get() && !computer.sessions.borrow().contains_key(&chat.pid()) {
 							chat.set_ended(true);
+							computer.let_go();
 						}
 				});
 			}
@@ -1034,6 +1066,7 @@ impl Computer {
 			}
 			let chat = self.made(pid, Some(id));
 			self.chats.borrow_mut().insert(pid, chat.clone());
+			self.let_go();
 			self.follow(&chat, 0);
 		}
 	}
@@ -1085,11 +1118,13 @@ impl Computer {
 				kept.follow().await;
 				let Some(computer) = me.upgrade() else { return };
 				computer.warmed.borrow_mut().take();
-				// Unless it was opened for real meanwhile, or has something to send first.
+				// Unless it was opened for real meanwhile.
 				if computer.chats.borrow().contains_key(&session.pid) {
 					continue;
 				}
-				if !kept.is_settled() && kept.is_current() {
+				// It has something to send or a command to answer first, or stays as it is now while there is room.
+				let stays = kept.is_current() && (!kept.is_settled() || computer.chats.borrow().len() < MOST_FOLLOWED);
+				if stays || computer.commanded.borrow().contains(&session.pid) {
 					computer.chats.borrow_mut().insert(session.pid, kept);
 				} else {
 					computer.settle(session.pid);

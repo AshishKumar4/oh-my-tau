@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::oneshot;
 use gtk::glib;
@@ -40,6 +40,7 @@ pub struct Chat {
 	changed: Observers<ChatChange>,
 	/// How many views show it.
 	on_screen: Cell<i32>,
+	shown_at: Cell<Option<Instant>>,
 	/// Nothing was on its way after what it was told last.
 	was_settled: Cell<bool>,
 	/// Whether it worked when the views were last told: it decides which steps run and which turns fold.
@@ -54,7 +55,7 @@ impl Chat {
 	pub fn new(computer: Weak<Computer>, pid: i64, session_id: Option<String>, copy: LocalCopy) -> Rc<Chat> {
 		let found = session_id.as_deref().map_or(omoi_core::copy::Found::Nothing, |id| copy.conversation(id));
 		let conversation = RefCell::new(Conversation::new(pid, session_id, found));
-		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), was_settled: Cell::new(true), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default() })
+		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), shown_at: Cell::default(), was_settled: Cell::new(true), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default() })
 	}
 
 	pub fn listen(&self, listener: impl Fn(&ChatChange) -> ControlFlow + 'static) {
@@ -97,8 +98,14 @@ impl Chat {
 		self.on_screen.get() > 0
 	}
 
+	/// When a view of it opened or closed last.
+	pub(crate) fn shown_at(&self) -> Option<Instant> {
+		self.shown_at.get()
+	}
+
 	pub(crate) fn shown(&self, by: i32) {
 		self.on_screen.set((self.on_screen.get() + by).max(0));
+		self.shown_at.set(Some(Instant::now()));
 	}
 
 	pub(crate) fn set_ended(self: &Rc<Self>, ended: bool) {
@@ -183,7 +190,7 @@ impl Chat {
 		self.conversation.borrow_mut().discard(message);
 		self.pump();
 		if let Some(computer) = self.computer() {
-			computer.let_go(self);
+			computer.let_go();
 		}
 	}
 
@@ -322,7 +329,7 @@ impl Chat {
 			&& !self.was_settled.replace(is_settled)
 			&& let Some(computer) = self.computer()
 		{
-			computer.let_go(self);
+			computer.let_go();
 		}
 		self.was_settled.set(is_settled);
 	}
