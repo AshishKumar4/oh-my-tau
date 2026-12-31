@@ -67,8 +67,12 @@ describe.skipIf(process.platform !== "linux")("systemd user scopes", () => {
 				delegate: "yes",
 				memory: true,
 				adopted: { group: "eval-N", removed: true },
-				commands: ["cmd-N", "cmd-N", "cmd-N"],
-				unmade: { output: "omp", failure: "Permission denied (os error 13)" },
+				commands: ["cmd-N", "cmd-N", "cmd-N", "pty-N"],
+				unmade: {
+					output: "omp",
+					failure: "Permission denied (os error 13)",
+					pty: { output: "omp", failure: "Permission denied (os error 13)" },
+				},
 			});
 		},
 		30_000,

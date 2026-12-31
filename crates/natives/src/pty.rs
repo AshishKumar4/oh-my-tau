@@ -1152,6 +1152,10 @@ fn run_pty_sync(
 	};
 	#[cfg(unix)]
 	let child_process_id = child.id();
+	#[cfg(unix)]
+	if let Some(group) = &group {
+		group.check(child_process_id);
+	}
 
 	#[cfg(windows)]
 	let (pty, process) = {

@@ -42,6 +42,12 @@ mod other {
 		Ok(false)
 	}
 
+	/// Never called off Linux: there are no groups to join.
+	///
+	/// # Safety
+	/// None needed.
+	pub const unsafe fn join(_procs: i32) {}
+
 	pub fn is_on() -> bool {
 		false
 	}
@@ -77,6 +83,8 @@ mod other {
 		pub const fn failure(&self) -> Option<&str> {
 			None
 		}
+
+		pub const fn check(&self, _pid: u32) {}
 	}
 }
 #[cfg(not(target_os = "linux"))]
@@ -214,6 +222,20 @@ mod linux {
 		}
 	}
 
+	/// Join, in a forked child before it execs, the group of `procs`.
+	///
+	/// `procs` is the group's `cgroup.procs`, open for writing; what the child
+	/// starts is born there. Only async-signal-safe calls. A child that cannot
+	/// stays in its parent's cgroup, as without a group, and its parent tells
+	/// ([`Group::check`]).
+	///
+	/// # Safety
+	/// `procs` is open in the child.
+	pub unsafe fn join(procs: RawFd) {
+		// SAFETY: a write of a static buffer to a descriptor the caller holds.
+		unsafe { libc::write(procs, b"0".as_ptr().cast(), 1) };
+	}
+
 	/// A command's group, made when its command spawns its first process.
 	/// Dropping the last handle lets go of it: it is removed once no process
 	/// is left in it.
@@ -264,6 +286,34 @@ mod linux {
 		/// session's cgroup; none when it was, or was not needed.
 		pub fn failure(&self) -> Option<&str> {
 			self.failure.get().map(String::as_str)
+		}
+
+		/// After process `pid` started to join the group itself ([`join`]):
+		/// when it runs elsewhere, [`Self::failure`] says so. One gone already
+		/// tells nothing.
+		pub fn check(&self, pid: u32) {
+			let Some(made) = self.made.lock().clone() else {
+				return;
+			};
+			let Ok(membership) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+				return;
+			};
+			let Ok(wanted) = made.path.strip_prefix("/sys/fs/cgroup") else {
+				return;
+			};
+			let joined = membership
+				.lines()
+				.filter_map(|line| line.strip_prefix("0::"))
+				.any(|cgroup| {
+					Path::new(cgroup)
+						.strip_prefix("/")
+						.is_ok_and(|cgroup| cgroup == wanted)
+				});
+			if !joined {
+				let _ = self
+					.failure
+					.set(format!("process {pid} could not join its cgroup {}", made.path.display()));
+			}
 		}
 
 		/// Move process `pid` into the group, made now if it is not yet: for

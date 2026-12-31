@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { commandGroup, enterSessionScope, enterUserScope, Shell } from "../../native/index.js";
+import { commandGroup, enterSessionScope, enterUserScope, PtySession, Shell } from "../../native/index.js";
 
 const [call, name] = process.argv.slice(2);
 if (!name || (call !== "enter" && call !== "session" && call !== "relaunch"))
@@ -88,6 +88,25 @@ try {
 	// The shell's commands, each born in a group of its own, whichever way it starts them: `posix_spawn`, a clone for a
 	// umask `posix_spawn` cannot set, a bare one for a redirection only the child may open (a FIFO's).
 	let commands: string[] | undefined;
+	/** A PTY command's group, and what it prints. */
+	const ptyCgroup = async () => {
+		let output = "";
+		const result = await new PtySession().startArgv(
+			{
+				application: "python3",
+				args: ["-c", "print(open('/proc/self/cgroup').read().strip().split('/')[-1])"],
+				cwd: os.tmpdir(),
+				env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+				timeoutMs: 10_000,
+				cols: 80,
+				rows: 24,
+			},
+			(_error, chunk) => {
+				output += chunk;
+			},
+		);
+		return { output: output.trim().replace(/\d+$/, "N"), failure: result.groupFailure };
+	};
 	if (entry === "groups") {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-groups-"));
 		const print = `python3 -c "print(open('/proc/self/cgroup').read().strip().split('/')[-1])"`;
@@ -100,13 +119,14 @@ try {
 				});
 				commands.push(out.trim().replace(/\d+$/, "N"));
 			}
+			commands.push((await ptyCgroup()).output);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	}
 	// A group that cannot be made (here: the scope no longer this user's to add to) fails no command: it runs in the
 	// session's cgroup, as before commands had their own, and its result says why.
-	let unmade: { output: string; failure?: string } | undefined;
+	let unmade: { output: string; failure?: string; pty?: { output: string; failure?: string } } | undefined;
 	if (entry === "groups" || entry === "groups-for-oomd") {
 		const root = `/sys/fs/cgroup${cgroup.slice(0, cgroup.lastIndexOf("/"))}`;
 		const mode = fs.statSync(root).mode & 0o7777;
@@ -119,7 +139,12 @@ try {
 					output += chunk;
 				},
 			);
-			unmade = { output: output.trim(), failure: result.groupFailure?.replace(/^.*: /, "") };
+			const pty = await ptyCgroup();
+			unmade = {
+				output: output.trim(),
+				failure: result.groupFailure?.replace(/^.*: /, ""),
+				pty: { output: pty.output, failure: pty.failure?.replace(/^.*: /, "") },
+			};
 		} finally {
 			fs.chmodSync(root, mode);
 		}

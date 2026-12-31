@@ -17,13 +17,13 @@ use super::{Spawn, env::Env};
 
 /// Starts `spawn`'s program on the pseudoterminal whose slave is `slave`,
 /// in the cgroup whose `cgroup.procs` is `group` when given: it joins it
-/// before it execs, so what it starts is born there. The program is found on
-/// its own environment's `PATH`.
+/// before it execs, so what it starts is born there; one it cannot join
+/// leaves it where it was (`omp_shell::sys::cgroup::join`). The program is
+/// found on its own environment's `PATH`.
 ///
 /// # Errors
-/// When the program cannot start (one not found included), the child cannot
-/// take the pseudoterminal as its controlling terminal, or cannot join its
-/// group.
+/// When the program cannot start (one not found included) or the child
+/// cannot take the pseudoterminal as its controlling terminal.
 pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>, group: Option<RawFd>) -> io::Result<Child> {
 	let mut command = Command::new(spawn.program);
 	command
@@ -49,11 +49,9 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>, group: Option<RawFd>) -> 
 	unsafe {
 		command.pre_exec(move || {
 			// std forks: a process that has run nothing of its program yet
-			// moves to its group (`0` is the writer).
-			if let Some(procs) = group
-				&& libc::write(procs, b"0".as_ptr().cast(), 1) != 1
-			{
-				return Err(io::Error::last_os_error());
+			// moves to its group.
+			if let Some(procs) = group {
+				omp_shell::sys::cgroup::join(procs);
 			}
 			for signal in 1..SIGNALS {
 				libc::signal(signal, libc::SIG_DFL);
