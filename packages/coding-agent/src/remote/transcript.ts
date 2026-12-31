@@ -11,7 +11,7 @@ import * as fs from "node:fs/promises";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { isHistoryEntry } from "../modes/rpc/rpc-messages";
 import { lastSelfSelectedLeafId, type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
-import { compactEntry } from "./compact";
+import { compactEntry, withStepLines } from "./compact";
 import { keyOf, LineIndex, type LineKeys, readKeys } from "./line-index";
 
 const CHUNK_BYTES = 1 << 20;
@@ -21,19 +21,23 @@ const LONG_CHUNK_BYTES = 16 << 20;
 interface PageSize {
 	/** Messages, or parts of long ones; the results of their tool calls come with them. */
 	messages: number;
+	/**
+	 * Messages with words, of the user or the model. An app shows the steps between two of them as one line: an agent
+	 * that works for hours without a word made page after page of a single line, each a trip over the network.
+	 */
+	words: number;
 	/** About this much JSON, a third of it on the wire. */
 	chars: number;
+	/** Of so many messages the steps come as they are shown when opened, of those before with their line alone. */
+	steps: number;
 }
 
-/**
- * The newest page fills a screen also where the agent worked long: an app shows a stretch of steps as one line, and
- * sixteen of them were less than a line.
- */
-const NEWEST: PageSize = { messages: 48, chars: 120_000 };
-/** Read ahead of a reader on their way up: each page is a trip over the network. */
-const OLDER: PageSize = { messages: 96, chars: 200_000 };
+/** The newest page fills a screen. */
+const NEWEST: PageSize = { messages: 48, words: 12, chars: 240_000, steps: 48 };
+/** Read ahead of a reader on their way up. */
+const OLDER: PageSize = { messages: 96, words: 24, chars: 300_000, steps: 0 };
 /** What came since a client looked last: what does not fit takes the place of all it has, and of where they read. */
-const SINCE: PageSize = { messages: 200, chars: 400_000 };
+const SINCE: PageSize = { messages: 200, words: 0, chars: 400_000, steps: 200 };
 /** Some providers write hundreds of thoughts, words and calls as one message: it is shown in parts of this size. */
 const PART_BLOCKS = 8;
 const PART_CHARS = 6_000;
@@ -50,8 +54,8 @@ class Rewritten extends Error {}
 interface View {
 	/** Part of the conversation, as the session itself counts it. */
 	isHistory: boolean;
-	/** JSON of the compact entry; of each part of a long message. */
-	shown: string[];
+	/** The compact entry; each part of a long message. */
+	shown: Json[];
 	/** The call this is the result of. */
 	resultOf?: string;
 	/** The calls of each part. */
@@ -155,7 +159,7 @@ export class Transcript {
 		fromParts: number | undefined,
 		after: Buffer | undefined,
 		size: PageSize,
-		carried = new Map<string, string>(),
+		carried = new Map<string, Json>(),
 	): Promise<TranscriptPage> {
 		const leaf = this.leaf;
 		const page = new Page(size);
@@ -191,8 +195,8 @@ export class Transcript {
 	 * The results of the calls of line `slot` on the branch the conversation is on: those between it and the next
 	 * message. None when it is not on that branch.
 	 */
-	async #resultsAfter(slot: number): Promise<Map<string, string>> {
-		const results = new Map<string, string>();
+	async #resultsAfter(slot: number): Promise<Map<string, Json>> {
+		const results = new Map<string, Json>();
 		const at = this.#index.at(slot);
 		const later: number[] = [];
 		const walk = this.#index.walk();
@@ -240,7 +244,7 @@ export class Transcript {
 			for (const slot of added.toReversed()) {
 				const line = await this.#view(slot);
 				if (!line) return undefined;
-				for (const json of line.shown) entries.push(JSON.parse(json));
+				entries.push(...line.shown);
 			}
 			return entries;
 		});
@@ -251,7 +255,7 @@ export class Transcript {
 		return this.#operation(async () => {
 			const slot = this.#index.slotOf(id);
 			if (slot === NONE || !this.#index.isMet(slot)) return undefined;
-			return (await this.#view(slot))?.shown.map(json => JSON.parse(json));
+			return (await this.#view(slot))?.shown;
 		});
 	}
 
@@ -525,7 +529,16 @@ export class Transcript {
 	}
 }
 
-function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<string, string>): string[] {
+/** The user or the model says something in it. */
+function hasWords({ message }: Json): boolean {
+	if (!isRecord(message) || !Array.isArray(message.content)) return false;
+	return (
+		(message.role === "assistant" || (message.role === "user" && message.attribution !== "agent")) &&
+		message.content.some(block => isRecord(block) && block.type === "text" && String(block.text ?? "").trim() !== "")
+	);
+}
+
+function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<string, Json>): Json[] {
 	return (calls ?? []).flatMap(call => {
 		const result = results.get(call);
 		return result === undefined ? [] : [result];
@@ -535,8 +548,9 @@ function resultsOf(calls: readonly string[] | undefined, results: ReadonlyMap<st
 /** Collects a page from its newest entry back. */
 class Page {
 	readonly #size: PageSize;
-	readonly #entries: string[] = [];
+	readonly #entries: Json[] = [];
 	#messages = 0;
+	#words = 0;
 	#chars = 0;
 
 	constructor(size: PageSize) {
@@ -544,17 +558,20 @@ class Page {
 	}
 
 	/** Adds a message and the results of its calls; true once the page is full. */
-	add(message: string, results: readonly string[]): boolean {
-		for (const json of [...results.toReversed(), message]) {
-			this.#entries.push(json);
-			this.#chars += json.length;
+	add(message: Json, results: readonly Json[]): boolean {
+		const { messages, words, chars, steps } = this.#size;
+		for (const entry of [...results.toReversed(), message]) {
+			const shown = this.#messages < steps ? entry : withStepLines(entry);
+			this.#entries.push(shown);
+			this.#chars += JSON.stringify(shown).length;
 		}
 		this.#messages++;
-		return this.#messages >= this.#size.messages || this.#chars >= this.#size.chars;
+		if (hasWords(message)) this.#words++;
+		return (this.#messages >= messages && this.#words >= words) || this.#chars >= chars;
 	}
 
 	entries(): Json[] {
-		return this.#entries.toReversed().map(json => JSON.parse(json));
+		return this.#entries.toReversed();
 	}
 }
 
@@ -568,10 +585,10 @@ function partOf(id: string): [id: string, part: number | undefined] {
 function view(entry: SessionEntry): View {
 	if (!isHistoryEntry(entry)) return { isHistory: false, shown: [] };
 	const compact = compactEntry(entry);
-	if (entry.type !== "message") return { isHistory: true, shown: [JSON.stringify(compact)] };
+	if (entry.type !== "message") return { isHistory: true, shown: [compact] };
 	if (entry.message.role === "toolResult")
-		return { isHistory: true, shown: [JSON.stringify(compact)], resultOf: entry.message.toolCallId };
-	if (entry.message.role !== "assistant") return { isHistory: true, shown: [JSON.stringify(compact)] };
+		return { isHistory: true, shown: [compact], resultOf: entry.message.toolCallId };
+	if (entry.message.role !== "assistant") return { isHistory: true, shown: [compact] };
 	const message = compact.message as Json & { content: Json[] };
 	// Some models answer a notice with nothing.
 	if (message.content.length === 0 && !message.errorMessage && message.stopReason !== "aborted")
@@ -586,22 +603,20 @@ function view(entry: SessionEntry): View {
 		chars += size;
 	}
 	const calls = (blocks: Json[]) => blocks.flatMap(block => (block.type === "toolCall" ? [String(block.id)] : []));
-	if (parts.length < 2) return { isHistory: true, shown: [JSON.stringify(compact)], calls: [calls(message.content)] };
+	if (parts.length < 2) return { isHistory: true, shown: [compact], calls: [calls(message.content)] };
 	// How it ended and what it cost belongs to the last part.
 	const { stopReason, errorMessage, cost, tokens, ...rest } = message;
 	return {
 		isHistory: true,
-		shown: parts.map((content, part) =>
-			JSON.stringify({
-				...compact,
-				id: `${entry.id}#${part}`,
-				message: {
-					...rest,
-					...(part === parts.length - 1 ? { stopReason, errorMessage, cost, tokens } : {}),
-					content,
-				},
-			}),
-		),
+		shown: parts.map((content, part) => ({
+			...compact,
+			id: `${entry.id}#${part}`,
+			message: {
+				...rest,
+				...(part === parts.length - 1 ? { stopReason, errorMessage, cost, tokens } : {}),
+				content,
+			},
+		})),
 		calls: parts.map(calls),
 	};
 }
