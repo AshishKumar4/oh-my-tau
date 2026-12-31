@@ -1098,37 +1098,78 @@ impl ConversationView {
 		self.notes_label.set_label(&if count == 1 { "1 comment".to_owned() } else { format!("{count} comments") });
 	}
 
-	/// A comment on what is selected in a label, kept until the comments are sent together.
+	/// A field under what is selected in a label: what is written there is a comment on it, kept until the comments are
+	/// sent together. Nothing selected, it is on all of the text.
 	fn comment_on(self: &Rc<Self>, label: &gtk::Label, kind: &'static str) {
 		let shown = label.text().to_string();
-		let range = label.selection_bounds().map(|(start, end)| start.min(end) as usize..start.max(end) as usize);
+		let range = label.selection_bounds().map(|(start, end)| start.min(end) as usize..start.max(end) as usize).filter(|range| range.start < range.end);
 		let quote: String = range.as_ref().map(|range| shown.chars().skip(range.start).take(range.end - range.start).collect()).unwrap_or_default();
-		let entry = gtk::Entry::builder().placeholder_text("Your comment").activates_default(true).build();
-		let alert = adw::AlertDialog::builder()
-			.heading("Comment")
-			.body(if quote.trim().is_empty() { "On all of it".to_owned() } else { format!("“{}”", omoi_core::text::start_of(quote.trim(), 160, 3)) })
-			.extra_child(&entry)
-			.default_response("add")
-			.close_response("cancel")
-			.build();
-		alert.add_responses(&[("cancel", "Cancel"), ("add", "Add")]);
-		alert.set_response_appearance("add", adw::ResponseAppearance::Suggested);
+		let field = gtk::Entry::builder().placeholder_text(if range.is_some() { "Comment on this" } else { "Comment on all of it" }).width_chars(34).build();
+		let add = gtk::Button::builder().label("Add").css_classes(["suggested-action"]).sensitive(false).build();
+		let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+		row.append(&field);
+		row.append(&add);
+		let popover = gtk::Popover::builder().child(&row).position(gtk::PositionType::Bottom).css_classes(["comment"]).build();
+		// On the view, not the label: a row can be drawn anew while the comment is written.
+		popover.set_parent(&self.root);
+		popover.set_pointing_to(Some(&self.end_of_selection(label, range.as_ref().map(|range| range.end))));
+		popover.connect_closed(|popover| {
+			let popover = popover.clone();
+			glib::idle_add_local_once(move || popover.unparent());
+		});
+		{
+			let add = add.clone();
+			field.connect_changed(move |field| add.set_sensitive(!field.text().trim().is_empty()));
+		}
 		// The comment is on this conversation, whichever one the view shows when it is added.
 		let key = self.draft_key.borrow().clone();
-		let weak = Rc::downgrade(self);
-		let written = entry.clone();
-		alert.connect_response(None, move |_, response| {
-			let Some(view) = weak.upgrade() else { return };
-			let text = written.text().to_string();
-			if response == "add" && !text.trim().is_empty() {
-				let range = range.clone().filter(|range| range.start < range.end);
+		let write = {
+			let (weak, field, popover) = (Rc::downgrade(self), field.clone(), popover.downgrade());
+			Rc::new(move || {
+				let text = field.text().to_string();
+				let (Some(view), Some(popover), false) = (weak.upgrade(), popover.upgrade(), text.trim().is_empty()) else { return };
 				let passage = Passage { kind: kind.to_owned(), text: shown.clone() };
-				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(glib::uuid_string_random().into(), range, &shown, text));
+				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(glib::uuid_string_random().into(), range.clone(), &shown, text));
 				view.update_notes();
+				popover.popdown();
+			})
+		};
+		let written = write.clone();
+		field.connect_activate(move |_| written());
+		add.connect_clicked(move |_| write());
+		// Ctrl+C still copies what is selected: the field has nothing of its own to copy yet.
+		let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+		let (typed, closes) = (field.clone(), popover.downgrade());
+		keys.connect_key_pressed(move |_, key, _, modifiers| {
+			let copies = key.to_lower() == gtk::gdk::Key::c && modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+			if !copies || quote.is_empty() || !typed.text().is_empty() {
+				return glib::Propagation::Proceed;
 			}
+			typed.clipboard().set_text(&quote);
+			if let Some(popover) = closes.upgrade() {
+				popover.popdown();
+			}
+			glib::Propagation::Stop
 		});
-		alert.present(Some(&self.root));
-		entry.grab_focus();
+		popover.add_controller(keys);
+		popover.popup();
+		field.grab_focus();
+	}
+
+	/// Where a character of a label ends, in the view; the label's foot without one.
+	fn end_of_selection(&self, label: &gtk::Label, end: Option<usize>) -> gtk::gdk::Rectangle {
+		let (x, y) = match end {
+			Some(end) => {
+				let text = label.text();
+				let at = text.char_indices().nth(end).map_or(text.len(), |(at, _)| at);
+				let place = label.layout().index_to_pos(at as i32);
+				let (left, top) = label.layout_offsets();
+				(left + place.x() / gtk::pango::SCALE, top + (place.y() + place.height()) / gtk::pango::SCALE)
+			}
+			None => (label.width() / 2, label.height()),
+		};
+		let point = label.compute_point(&self.root, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or_else(|| gtk::graphene::Point::new(0.0, 0.0));
+		gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1)
 	}
 }
 

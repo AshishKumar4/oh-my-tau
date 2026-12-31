@@ -80,7 +80,10 @@ pub fn build(row: &Row, context: &RowContext) -> gtk::Widget {
 	}
 }
 
-/// A reply or prompt can take notes on what is selected in it.
+/// How long after a selection a press may go on with it, as a third click does, before the comment is offered.
+const SELECTED: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A reply or prompt takes comments on what is selected in it: a selection by the pointer offers one at once.
 fn with_notes(label: &gtk::Label, kind: &'static str, context: &RowContext) {
 	let menu = gtk::gio::Menu::new();
 	menu.append(Some("Comment on the selection…"), Some("row.comment"));
@@ -96,6 +99,25 @@ fn with_notes(label: &gtk::Label, kind: &'static str, context: &RowContext) {
 	});
 	group.add_action(&action);
 	label.insert_action_group("row", Some(&group));
+	// The label's own gestures take the pointer; this only hears when it is let go of.
+	let pointer = gtk::EventControllerLegacy::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+	let (target, comment, presses) = (label.downgrade(), context.comment.clone(), Rc::new(Cell::new(0u64)));
+	pointer.connect_event(move |_, event| {
+		match event.event_type() {
+			gtk::gdk::EventType::ButtonPress => presses.set(presses.get() + 1),
+			gtk::gdk::EventType::ButtonRelease => {
+				let (target, comment, presses, this) = (target.clone(), comment.clone(), presses.clone(), presses.get());
+				glib::timeout_add_local_once(SELECTED, move || {
+					if let Some(label) = target.upgrade().filter(|label| presses.get() == this && label.selection_bounds().is_some()) {
+						comment(&label, kind);
+					}
+				});
+			}
+			_ => {}
+		}
+		glib::Propagation::Proceed
+	});
+	label.add_controller(pointer);
 }
 
 fn noted(widget: &gtk::Widget, kind: &'static str, context: &RowContext) {
