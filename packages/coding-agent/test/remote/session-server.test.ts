@@ -765,21 +765,23 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		expect((await Bun.file(sessionManager.getSessionFile()!).text()).trim().split("\n").at(-1)).toContain(
 			"Gone left",
 		);
-		// Opened anew, as after the service started again: the branch the session is on, not the file's last line.
+		// What a phone shows last: its follow's answer, or a snapshot after it.
+		const shown = (frames: Frame[]) => {
+			const last = frames.findLast(frame => frame.id === "follow" || frame.type === "snapshot") as
+				| { data?: { entries: Frame[] }; snapshot?: { entries: Frame[] } }
+				| undefined;
+			return last && ids((last.data ?? last.snapshot)!.entries);
+		};
+		const onBranch = (frames: Frame[]) => JSON.stringify(shown(frames)) === JSON.stringify([start, asked]);
+		// Opened anew straight after, as after the service started again, before the link may have heard of the step
+		// back: it ends on the branch the session is on, not the file's last line, by its answer or the snapshot after it.
 		const again: Frame[] = [];
 		const reopened = opened(again);
 		reopened.receive({ type: "follow", id: "follow" });
-		const { data } = (await until(() => again.find(frame => frame.id === "follow"), "the follow anew")) as {
-			data: { entries: Frame[] };
-		};
-		expect(ids(data.entries)).toEqual([start, asked]);
+		await until(() => onBranch(again), "the branch the session is on, opened anew");
 
-		// Who had it open hears of the step back with what the session does next.
-		await sessionManager.setSessionName("Stepped back");
-		const { snapshot } = (await until(() => frames.find(frame => frame.type === "snapshot"), "the step back")) as {
-			snapshot: { entries: Frame[] };
-		};
-		expect(ids(snapshot.entries)).toEqual([start, asked]);
+		// Who had it open hears of the step back as the session tells it, with nothing else done in the session.
+		await until(() => onBranch(frames), "the step back");
 		open.close();
 		reopened.close();
 		link.close();
