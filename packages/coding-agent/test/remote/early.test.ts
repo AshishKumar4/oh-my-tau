@@ -551,7 +551,7 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		phone.session.receive({ type: "prompt", id: "prompt", message: "Taken in the burst", submission: "b1" });
 		// The session takes it, answers, writes it and its answer, and lets it go: all of it held.
 		await until(
-			() => /"command":"prompt"/.test(relay.heard) && relay.heard.includes("Answer to"),
+			() => /"command":"prompt"/.test(relay.heard) && relay.heard.includes("An answer"),
 			"the turn",
 			20_000,
 		);
@@ -587,19 +587,35 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		phone.close();
 	}, 30_000);
 
-	it("without early, answers once the session answered what the phone sent before", async () => {
-		await using live = await LiveSession.start(home.path());
+	it("without early, answers at once from what the session told, and tells its messages after in their order", async () => {
+		const sessionHome = home.join("session");
+		fs.mkdirSync(sessionHome);
+		await using live = await LiveSession.start(sessionHome);
+		homedir.mockReturnValue(sessionHome);
+		const socket = sessionEndpoint(live.pid);
+		homedir.mockReturnValue(home.path());
+		await using relay = await Relay.open(sessionEndpoint(live.pid), socket);
 		const phone = new Phone(live);
 		await phone.linked();
-		live.tell({ do: "busy", ms: 1_000, text: "Meanwhile" });
-		expect(await live.next()).toEqual({ busy: true });
+		phone.session.receive({ type: "follow", id: "first", early: true });
+		await phone.answer("first");
+		// What the session says to the hub waits, while it takes the message, answers, writes it and lets it go.
+		relay.hold();
 		phone.session.receive({ type: "prompt", id: "prompt", message: "Before the follow", submission: "w1" });
-		phone.session.receive({ type: "follow", id: "follow" });
-		const follow = await phone.answer("follow");
-		const taken = (follow.data?.status.taken as { submission: string }[] | undefined) ?? [];
-		const isEntered = follow.data?.entries.some(entry => (entry as Frame["entry"])?.message?.submission === "w1");
-		expect(taken.some(item => item.submission === "w1") || isEntered).toBe(true);
-		await live.ids();
+		await until(
+			() => /"command":"prompt"/.test(relay.heard) && relay.heard.includes("An answer"),
+			"the turn",
+			20_000,
+		);
+		await Bun.sleep(300);
+		phone.session.receive({ type: "follow", id: "again" });
+		const again = await phone.answer("again");
+		expect(again.data?.status.asking).toBeUndefined();
+
+		relay.release();
+		await until(() => phone.entries().length === 4, "the message and its answer");
+		expect(heardOf(phone.frames, "w1")).toMatchObject({ isTakenBefore: true, isEnteredBefore: true });
+		expect(phone.entries()).toEqual(messagesOf(live.file));
 		phone.close();
 	}, 30_000);
 });

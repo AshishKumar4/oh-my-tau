@@ -524,8 +524,8 @@ export class SessionWatch implements SessionLink {
 			this.#ready = false;
 			this.#dialogs.clear();
 			this.#greeting = undefined;
-			// What it held of the session goes with the socket: a phone that had it open hears so.
-			if (wasReady) for (const listener of this.#listeners) listener.down();
+			// What it held of the session goes with the socket, and what was asked through it: the phones hear so.
+			for (const listener of this.#listeners) listener.down(wasReady);
 			this.#changed();
 			this.#closed(wasReady);
 		});

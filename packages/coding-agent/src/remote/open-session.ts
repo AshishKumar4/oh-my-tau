@@ -90,10 +90,11 @@ export class OpenSession {
 	#heardTo: number | undefined;
 	/** The phone was answered from the file and the room, `asking`, until the session answers on the link. */
 	#isAsking = false;
-	/** The requests of the phone the session has not answered yet, by their ids on the link. */
-	readonly #unanswered = new Set<string>();
-	/** Who waits for the session to have answered all the phone sent before. */
-	readonly #whenAnswered: (() => void)[] = [];
+	/** The requests of the phone the session has not answered yet, by their own ids on the link. */
+	readonly #unanswered = new Map<string, Json>();
+	#requests = 0;
+	/** Who waits for the session to answer on the link: what it told then, or nothing when it will not. */
+	readonly #whenLive: ((told: Told | undefined) => void)[] = [];
 	/** The session greeted the phone, as it greets each client that comes. */
 	#isGreeted = false;
 	#transcript: Transcript | undefined;
@@ -151,20 +152,21 @@ export class OpenSession {
 	readonly #listener: LinkListener = {
 		heard: (frame, seq) => this.#heard(frame, seq),
 		// Taken now, before what the session tells after: it goes to the phone after what waits for its turn.
-		live: told => this.#later(() => this.#goLive(told)),
-		down: () => this.close(),
+		live: told => {
+			for (const waits of this.#whenLive.splice(0)) waits(told);
+			this.#later(() => this.#goLive(told));
+		},
+		down: wasLive => (wasLive ? this.close() : this.#unanswer()),
 	};
 
 	/** A frame of the session on the link. */
 	#heard(frame: Json, seq: number): void {
 		if (frame.type === "response") {
-			const id = typeof frame.id === "string" && frame.id.startsWith(this.#tag) ? frame.id : undefined;
+			const asked = typeof frame.id === "string" ? this.#unanswered.get(frame.id) : undefined;
 			// Another phone's.
-			if (!id) return;
-			this.#unanswered.delete(id);
-			if (this.#unanswered.size === 0) for (const answered of this.#whenAnswered.splice(0)) answered();
-			const own = JSON.parse(id.slice(this.#tag.length)) ?? undefined;
-			return this.#later(async () => this.#emit({ ...frame, id: own }));
+			if (!asked) return;
+			this.#unanswered.delete(frame.id as string);
+			return this.#later(async () => this.#emit({ ...frame, id: asked.id }));
 		}
 		this.#later(async () => {
 			if (this.#heardTo !== undefined && seq > this.#heardTo) await this.#onFrame(frame);
@@ -186,10 +188,10 @@ export class OpenSession {
 					return;
 				}
 				if (link && CONNECTION_CHOICES.has(String(frame.type))) return this.#respond(frame, undefined, SHARED);
-				// Named apart from every other phone's on the link.
-				const id = `${this.#tag}${JSON.stringify(frame.id ?? null)}`;
+				// Named apart from every other request on the link, this phone's too: its answer finds its way back.
+				const id = `${this.#tag}${++this.#requests}`;
 				if (!link?.send({ ...frame, id })) return this.#respond(frame, undefined, READ_ONLY);
-				this.#unanswered.add(id);
+				this.#unanswered.set(id, frame);
 			} catch (error) {
 				this.#respond(frame, undefined, error instanceof Error ? error.message : String(error));
 			}
@@ -237,7 +239,7 @@ export class OpenSession {
 		if (this.#isClosed) return;
 		this.#isClosed = true;
 		this.#unlisten?.();
-		for (const answered of this.#whenAnswered.splice(0)) answered();
+		for (const waits of this.#whenLive.splice(0)) waits(undefined);
 		this.#transcript?.close();
 		for (const { transcript } of this.#agents.values()) transcript.close();
 		this.#closed();
@@ -384,13 +386,13 @@ export class OpenSession {
 		const isEarly = frame.early === true;
 		this.#agentsShown = isEarly ? new Map() : undefined;
 		const link = this.#listen();
-		if (link?.isConnected && !isEarly) {
-			// Without `early`, the PC waits for the session as before: until it answered all the phone sent before.
-			if (!link.isLive) await link.settled();
-			await this.#answeredAll();
+		if (link?.isLive) return this.#followLink(frame, after, link.told());
+		if (link?.isConnected) {
+			if (isEarly) return this.#followEarly(frame, after, link);
+			// Without `early`, the PC waits for the session to answer on the link, and answers with what it told then.
+			const told = await this.#untilLive(link);
+			if (told) return this.#followLink(frame, after, told);
 		}
-		if (link?.isLive) return this.#followLink(frame, after, link);
-		if (link?.isConnected && isEarly) return this.#followEarly(frame, after, link);
 		// No socket, or the session would not answer on it: its file tells the conversation, and the room the rest.
 		this.#isLive = false;
 		this.#heardTo = undefined;
@@ -404,21 +406,35 @@ export class OpenSession {
 		this.#watch();
 	}
 
-	/** Settles once the session answered every request the phone sent before, or the link went down. */
-	#answeredAll(): Promise<void> {
-		if (this.#unanswered.size === 0) return Promise.resolve();
-		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#whenAnswered.push(resolve);
+	/** What the session told when it answered on the link; nothing once it is known it will not. */
+	#untilLive(link: SessionLink): Promise<Told | undefined> {
+		const { promise, resolve } = Promise.withResolvers<Told | undefined>();
+		this.#whenLive.push(resolve);
+		// Answered, the link told it at that very point.
+		void link.settled().then(() => {
+			const at = this.#whenLive.indexOf(resolve);
+			if (at >= 0) this.#whenLive.splice(at, 1)[0]!(undefined);
+		});
 		return promise;
 	}
 
 	/**
-	 * The phone is answered at once from what the session told on the link, whatever its thread does now: as its own
-	 * follow would answer, and then what it tells from there on. It greets the phone, and shows its dialogs, as it
-	 * does each client that comes.
+	 * The session's link went down before the session answered on it: what the phone asked through it goes nowhere,
+	 * and the phone hears so.
 	 */
-	async #followLink(frame: Json, after: string | undefined, link: SessionLink): Promise<void> {
-		const told = link.told();
+	#unanswer(): void {
+		for (const asked of this.#unanswered.values())
+			this.#later(async () => this.#respond(asked, undefined, "The session went away before it answered"));
+		this.#unanswered.clear();
+		for (const waits of this.#whenLive.splice(0)) waits(undefined);
+	}
+
+	/**
+	 * The phone is answered at once from what the session told on the link up to `told`, whatever its thread does now:
+	 * as its own follow would answer, and then what it tells from there on. It greets the phone, and shows its
+	 * dialogs, as it does each client that comes.
+	 */
+	async #followLink(frame: Json, after: string | undefined, told: Told): Promise<void> {
 		this.#heardTo = told.seq;
 		this.#isLive = true;
 		this.#isAsking = false;

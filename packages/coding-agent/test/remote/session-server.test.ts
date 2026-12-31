@@ -1030,4 +1030,50 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 			await session.close();
 		}
 	}, 30_000);
+	it("answers what a phone asked when the session's link goes before it answered, and waits for it no more", async () => {
+		const pid = 2 ** 22 + 4332;
+		const main = home.join("main.jsonl");
+		await longConversation(main, 1);
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		// It takes the connection and what is sent there, and goes without a word.
+		const fake = net.createServer(socket => {
+			socket.resume();
+			setTimeout(() => socket.destroy(), 300);
+		});
+		await new Promise<void>(resolve => fake.listen(sessionEndpoint(pid), resolve));
+		const link = linkTo(pid);
+		try {
+			await link.connected();
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				() => room,
+				() => link,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			// Two without an id, each answered.
+			open.receive({ type: "get_available_commands" });
+			open.receive({ type: "get_available_commands" });
+			open.receive({ type: "follow", id: "follow" });
+			const isAnswer = (frame: Frame) => frame.type === "response" && frame.command === "get_available_commands";
+			await until(() => frames.filter(isAnswer).length === 2, "the answers");
+			for (const answer of frames.filter(isAnswer)) expect(answer).toMatchObject({ success: false });
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; status: Frame };
+			};
+			expect(data.status.asking).toBeUndefined();
+			expect(data.entries.length).toBeGreaterThan(0);
+			open.close();
+		} finally {
+			link.close();
+			fake.close();
+		}
+	}, 20_000);
 });

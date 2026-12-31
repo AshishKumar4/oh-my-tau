@@ -53,8 +53,8 @@ export interface LinkListener {
 	heard(frame: Json, seq: number): void;
 	/** The session answered its follow on the link: what it told so far, before any frame after it. */
 	live(told: Told): void;
-	/** The link went down after the session had answered on it. */
-	down(): void;
+	/** The link went down: after the session had answered on it, or before. */
+	down(wasLive: boolean): void;
 }
 
 /** Blocks of a reply a phone that comes to it gets: the newest, as the session tells them. */
