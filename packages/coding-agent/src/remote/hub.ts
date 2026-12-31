@@ -613,10 +613,14 @@ export class SessionWatch implements SessionLink {
 			for (const listener of this.#listeners) listener.live(told);
 			return;
 		}
-		// Before its follow answered, a new client hears what the session does, not what changed of it; and the answers
-		// to the watch's own questions, which have no id, are its alone.
-		const isOwn = frame.type === "response" && frame.id === undefined;
-		if (!wasReady || !this.#ready || isOwn || frame.type === "ready") return;
+		// An answer to a phone reaches it whatever else, also when the session's follow failed; the answers to the
+		// watch's own questions, which have no id, are its alone.
+		if (frame.type === "response") {
+			if (frame.id !== undefined) this.#tellPhones(frame);
+			return;
+		}
+		// Before its follow answered, a new client hears what the session does, not what changed of it.
+		if (!wasReady || !this.#ready || frame.type === "ready") return;
 		this.#tellPhones(frame);
 	}
 

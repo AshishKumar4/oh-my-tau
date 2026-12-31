@@ -618,4 +618,51 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		expect(phone.entries()).toEqual(messagesOf(live.file));
 		phone.close();
 	}, 30_000);
+	it("answers a follow with what the session told when it came, also while a read before it holds the line", async () => {
+		const sessionHome = home.join("session");
+		fs.mkdirSync(sessionHome);
+		await using live = await LiveSession.start(sessionHome);
+		homedir.mockReturnValue(sessionHome);
+		const socket = sessionEndpoint(live.pid);
+		homedir.mockReturnValue(home.path());
+		await using relay = await Relay.open(sessionEndpoint(live.pid), socket);
+		// An agent's file that cannot be read until the test lets it: a question about it waits that long.
+		const pipe = home.join("agent.jsonl");
+		expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+		const room = { ...live.room(), agents: [{ id: "agent-1", status: "running" as const, sessionFile: pipe }] };
+		const phone = new Phone(live, () => room);
+		await phone.linked();
+		phone.session.receive({ type: "follow", id: "first", early: true });
+		await phone.answer("first");
+		relay.hold();
+		phone.session.receive({ type: "prompt", id: "prompt", message: "Behind a read", submission: "q1" });
+		await until(
+			() => /"command":"prompt"/.test(relay.heard) && relay.heard.includes("An answer"),
+			"the turn",
+			20_000,
+		);
+		await Bun.sleep(300);
+
+		// A read that waits holds what the phone asked after it; the session's word comes meanwhile.
+		phone.session.receive({ type: "get_entry", id: "nowhere", entryId: "nowhere" });
+		phone.session.receive({ type: "follow", id: "again", early: true });
+		const told = phone.link.told().seq;
+		relay.release();
+		await until(() => phone.link.told().seq > told + 3, "the session's word");
+		// The file ends at once for each reading of it now.
+		await until(() => {
+			try {
+				fs.closeSync(fs.openSync(pipe, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+			} catch (error) {
+				// No reading of it yet.
+				if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
+			}
+			return phone.frames.some(frame => frame.id === "nowhere");
+		}, "the read");
+		await phone.answer("again");
+		await until(() => phone.entries().length === 4, "the message and its answer");
+		expect(heardOf(phone.frames, "q1")).toMatchObject({ isTakenBefore: true, isEnteredBefore: true });
+		expect(phone.entries()).toEqual(messagesOf(live.file));
+		phone.close();
+	}, 30_000);
 });

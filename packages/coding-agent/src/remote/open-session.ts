@@ -95,6 +95,9 @@ export class OpenSession {
 	#requests = 0;
 	/** Who waits for the session to answer on the link: what it told then, or nothing when it will not. */
 	readonly #whenLive: ((told: Told | undefined) => void)[] = [];
+	/** What the session told when it last answered on the link, while the link is live, and how often it did. */
+	#liveAt: Told | undefined;
+	#lives = 0;
 	/** The session greeted the phone, as it greets each client that comes. */
 	#isGreeted = false;
 	#transcript: Transcript | undefined;
@@ -153,10 +156,16 @@ export class OpenSession {
 		heard: (frame, seq) => this.#heard(frame, seq),
 		// Taken now, before what the session tells after: it goes to the phone after what waits for its turn.
 		live: told => {
+			this.#liveAt = told;
+			this.#lives++;
 			for (const waits of this.#whenLive.splice(0)) waits(told);
 			this.#later(() => this.#goLive(told));
 		},
-		down: wasLive => (wasLive ? this.close() : this.#unanswer()),
+		down: wasLive => {
+			this.#liveAt = undefined;
+			if (wasLive) this.close();
+			else this.#unanswer();
+		},
 	};
 
 	/** A frame of the session on the link. */
@@ -176,13 +185,18 @@ export class OpenSession {
 	/** A frame of the phone. */
 	receive(frame: unknown): void {
 		if (!isRecord(frame)) return;
+		// A follow is answered with what the session told when it came: what the session tells after it, the answers to
+		// the phone among it, waits behind it in order, however long what came before it takes.
+		const told = frame.type === "follow" && this.#listen()?.isLive ? this.#listened!.told() : undefined;
+		const lives = this.#lives;
 		this.#later(async () => {
 			const link = this.#listen();
 			await link?.connected();
 			try {
 				// A session of an older version does not look at it itself.
 				assertPromptSession(frame, this.#peer()?.sessionId);
-				if (await this.#answer(frame)) return;
+				// A link that answered after the follow came tells it at that point.
+				if (await this.#answer(frame, told ?? (this.#lives > lives ? this.#liveAt : undefined))) return;
 				if (ANSWERS.has(String(frame.type))) {
 					if (!link?.send(frame)) this.#respond(frame, undefined, READ_ONLY);
 					return;
@@ -336,11 +350,11 @@ export class OpenSession {
 		return same() ? { found, peer } : undefined;
 	}
 
-	/** Answers what the transcript knows; false for what only the session itself can do. */
-	async #answer(frame: Json): Promise<boolean> {
+	/** Answers what the transcript knows, and a follow with `told`; false for what only the session itself can do. */
+	async #answer(frame: Json, told: Told | undefined): Promise<boolean> {
 		switch (frame.type) {
 			case "follow":
-				await this.#follow(frame, typeof frame.after === "string" ? frame.after : undefined);
+				await this.#follow(frame, typeof frame.after === "string" ? frame.after : undefined, told);
 				return true;
 			case "get_history_page": {
 				const before = typeof frame.before === "string" ? frame.before : undefined;
@@ -382,11 +396,15 @@ export class OpenSession {
 		return true;
 	}
 
-	async #follow(frame: Json, after: string | undefined): Promise<void> {
+	/**
+	 * `told`: what the session had told on a live link when the follow came, or at the point the link answered after
+	 * that: what came after it waits behind the follow.
+	 */
+	async #follow(frame: Json, after: string | undefined, told: Told | undefined): Promise<void> {
 		const isEarly = frame.early === true;
 		this.#agentsShown = isEarly ? new Map() : undefined;
 		const link = this.#listen();
-		if (link?.isLive) return this.#followLink(frame, after, link.told());
+		if (link?.isLive) return this.#followLink(frame, after, told ?? link.told());
 		if (link?.isConnected) {
 			if (isEarly) return this.#followEarly(frame, after, link);
 			// Without `early`, the PC waits for the session to answer on the link, and answers with what it told then.

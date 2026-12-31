@@ -77,9 +77,10 @@ const isDialog = (method: string) => (frame: Frame) => frame.type === "extension
 
 /**
  * A session's socket that answers the hub's link as a terminal session does, from `snapshot`, its transcript `file`:
- * what else it is asked it keeps in `asked`, and `tell` says something more on every connection.
+ * what else it is asked it keeps in `asked` and answers `{}`, and `tell` says something more on every connection. A
+ * snapshot that is a string is the error it answers a follow with.
  */
-async function fakeSession(pid: number, snapshot: Frame, file: string | null) {
+async function fakeSession(pid: number, snapshot: Frame | string, file: string | null) {
 	const asked: Frame[] = [];
 	const sockets = new Set<Socket>();
 	const server = net.createServer(socket => {
@@ -96,12 +97,23 @@ async function fakeSession(pid: number, snapshot: Frame, file: string | null) {
 					socket.write(
 						`${JSON.stringify({ id: request.id, type: "response", command: request.type, success: true, data })}\n`,
 					);
-				if (request.type === "follow") answer(snapshot);
+				if (request.type === "follow" && typeof snapshot === "string")
+					socket.write(
+						`${JSON.stringify({ type: "response", command: "follow", success: false, error: snapshot })}\n`,
+					);
+				else if (request.type === "follow") answer(snapshot);
 				else if (request.type === "get_status")
-					answer({ sessionId: (snapshot.status as Frame).sessionId, sessionFile: file, cwd: "/" });
+					answer({
+						sessionId: typeof snapshot === "string" ? undefined : (snapshot.status as Frame).sessionId,
+						sessionFile: file,
+						cwd: "/",
+					});
 				else if (request.type === "negotiate_protocol") answer({ protocolVersion: 2 });
 				else if (request.type === "set_form_dialog") answer({ format: request.format });
-				else asked.push(request);
+				else {
+					asked.push(request);
+					if (request.id !== undefined) answer({});
+				}
 			}
 		});
 	});
@@ -1074,6 +1086,46 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		} finally {
 			link.close();
 			fake.close();
+		}
+	}, 20_000);
+	it("answers what a phone asks of a session whose follow failed, and follows it from its file", async () => {
+		const pid = 2 ** 22 + 4333;
+		const main = home.join("main.jsonl");
+		await longConversation(main, 1);
+		const room: MeshPeer = {
+			pid,
+			project: home.path(),
+			sessionFile: main,
+			sessionId: "conversation-a",
+			status: "idle",
+			agents: [],
+		};
+		const session = await fakeSession(pid, "The state is larger than a frame", main);
+		const link = linkTo(pid);
+		try {
+			await link.settled();
+			expect(link.isLive).toBe(false);
+			const frames: Frame[] = [];
+			const open = new OpenSession(
+				() => room,
+				() => link,
+				json => (frames.push(JSON.parse(json)), true),
+				() => {},
+			);
+			open.receive({ type: "get_available_commands", id: "commands" });
+			open.receive({ type: "follow", id: "follow" });
+			expect(await until(() => frames.find(frame => frame.id === "commands"), "the answer")).toMatchObject({
+				success: true,
+			});
+			const { data } = (await until(() => frames.find(frame => frame.id === "follow"), "the follow")) as {
+				data: { entries: Frame[]; status: Frame };
+			};
+			expect(data.status.asking).toBeUndefined();
+			expect(data.entries.length).toBeGreaterThan(0);
+			open.close();
+		} finally {
+			link.close();
+			await session.close();
 		}
 	}, 20_000);
 });
