@@ -21,6 +21,10 @@
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+/// The leaf of a root the process that arranged it runs in, beside its
+/// commands' groups.
+pub const LEAF: &str = "omp";
+
 /// Who ended a command for the memory it used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -74,6 +78,10 @@ mod other {
 
 		pub fn adopt(&self, _pid: u32) -> std::io::Result<()> {
 			Ok(())
+		}
+
+		pub const fn of_kept(_pid: u32, _kind: &'static str) -> Option<std::sync::Arc<Self>> {
+			None
 		}
 
 		pub const fn ended_for(&self) -> Option<Ender> {
@@ -316,6 +324,77 @@ mod linux {
 			}
 		}
 
+		/// The group of a process `pid` this one kept across a re-exec: the
+		/// root's group it runs in, made by an image before; or, for one in the
+		/// root's leaf (an older image's, which ran it without a group, or
+		/// what followed this process there), a new group of `kind` it moves
+		/// into with every process of its tree in that leaf. None for one that
+		/// runs anywhere else, such as a session that moved into a scope of its
+		/// own: it is left where it runs.
+		pub fn of_kept(pid: u32, kind: &'static str) -> Option<Arc<Self>> {
+			let root = ROOT.get()?;
+			let path = cgroup_of(pid)?;
+			let leaf = root.join(super::LEAF);
+			// One of the groups made here, `<kind>-<n>`: anything else under the
+			// root is not this process's to take.
+			let made_here = path
+				.file_name()
+				.and_then(|name| name.to_str())
+				.is_some_and(|name| {
+					name
+						.rsplit_once('-')
+						.is_some_and(|(kind, n)| !kind.is_empty() && n.parse::<u64>().is_ok())
+				});
+			if path.parent() == Some(root.as_path()) && made_here {
+				let made = Made::open(path).ok()?;
+				// Made already: its kind names no other.
+				return Some(Arc::new(Self {
+					kind:    "",
+					made:    Mutex::new(Some(Arc::new(made))),
+					failure: OnceLock::new(),
+				}));
+			}
+			if path != leaf {
+				return None;
+			}
+			let group = Self::new(kind)?;
+			group.adopt_tree(pid, &leaf).ok()?;
+			Some(group)
+		}
+
+		/// Move process `pid` and every process of its tree that runs in
+		/// `from` into the group: the leader first, so what it starts later is
+		/// born there; then again until none of the tree is left in `from`.
+		/// What `from` lists is what runs there: an exited process not reaped
+		/// yet is not listed, and is not waited for.
+		fn adopt_tree(&self, pid: u32, from: &Path) -> io::Result<()> {
+			let made = self
+				.made()
+				.ok_or_else(|| io::Error::other(self.failure().unwrap_or("no group").to_owned()))?;
+			let procs = made.path.join("cgroup.procs");
+			loop {
+				let listed = fs::read_to_string(from.join("cgroup.procs"))?;
+				let mut left: Vec<u32> = listed
+					.lines()
+					.filter_map(|line| line.trim().parse::<u32>().ok())
+					.filter(|&p| descends_from(p, pid))
+					.collect();
+				if left.is_empty() {
+					return Ok(());
+				}
+				// The leader first.
+				left.sort_by_key(|&p| p != pid);
+				for p in left {
+					match fs::write(&procs, p.to_string()) {
+						Ok(()) => {},
+						// It exited meanwhile.
+						Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {},
+						Err(error) => return Err(error),
+					}
+				}
+			}
+		}
+
 		/// Move process `pid` into the group, made now if it is not yet: for
 		/// a process that cannot be born there, before it runs anything of its
 		/// command's.
@@ -366,16 +445,20 @@ mod linux {
 				// The kernel ends the whole group of the process it chose; oomd
 				// takes the group as one, whatever it holds.
 				fs::write(path.join("memory.oom.group"), "1")?;
-				Ok(Self {
-					dir:   open(&path, libc::O_DIRECTORY)?,
-					procs: open(&path.join("cgroup.procs"), libc::O_WRONLY)?,
-					path:  path.clone(),
-				})
+				Self::open(path.clone())
 			})();
 			if made.is_err() {
 				let _ = fs::remove_dir(&path);
 			}
 			made
+		}
+
+		fn open(path: PathBuf) -> io::Result<Self> {
+			Ok(Self {
+				dir: open(&path, libc::O_DIRECTORY)?,
+				procs: open(&path.join("cgroup.procs"), libc::O_WRONLY)?,
+				path,
+			})
 		}
 
 		/// The group's directory, as `CLONE_INTO_CGROUP` takes it.
@@ -424,6 +507,42 @@ mod linux {
 			fs::read_to_string(self.path.join("cgroup.events"))
 				.is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
 		}
+	}
+
+	/// The directory of the cgroup process `pid` runs in; none once it is
+	/// gone.
+	fn cgroup_of(pid: u32) -> Option<PathBuf> {
+		let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+		let own = membership
+			.lines()
+			.find_map(|line| line.strip_prefix("0::"))?;
+		Some(Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/')))
+	}
+
+	/// Whether process `pid` is `ancestor` or one of its descendants, by the
+	/// parents `/proc` names; false once a link of it is gone.
+	fn descends_from(mut pid: u32, ancestor: u32) -> bool {
+		loop {
+			if pid == ancestor {
+				return true;
+			}
+			let Some(parent) = parent_of(pid) else {
+				return false;
+			};
+			if parent <= 1 {
+				return false;
+			}
+			pid = parent;
+		}
+	}
+
+	/// The parent of `pid`, from `/proc/<pid>/stat`; `None` once it is gone.
+	fn parent_of(pid: u32) -> Option<u32> {
+		let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+		// The command name is parenthesized and may hold anything, so fields
+		// count from its close.
+		let (_, fields) = stat.rsplit_once(')')?;
+		fields.split_whitespace().nth(1)?.parse().ok()
 	}
 
 	fn open(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {

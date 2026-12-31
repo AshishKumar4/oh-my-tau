@@ -20,6 +20,7 @@ import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 import { joinCommandGroup, settleCommandGroup } from "./command-group";
+import { formatEndedForMemory } from "../tools/details/bash";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -340,7 +341,8 @@ export function createWorkerSubprocess<Outbound>(options: {
 		onExit(_proc, exitCode, signalCode) {
 			unregisterFault();
 			startStderrDrain();
-			const endedForMemory = settleCommandGroup(group, `the ${options.exitLabel}`);
+			const ender = settleCommandGroup(group);
+			const endedForMemory = ender && formatEndedForMemory(ender, `the ${options.exitLabel}`);
 			if (exitCode === 0 && !options.reportCleanExit) return;
 			// Swallow only the expected SIGKILL from `terminate()`; every other
 			// signal exit (SIGSEGV from a native fault, OOM SIGKILL, operator

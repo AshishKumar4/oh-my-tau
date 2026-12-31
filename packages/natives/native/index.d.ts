@@ -50,6 +50,11 @@ export declare class CommandGroup {
    * (systemd-oomd) or `kernel`; `null` when nobody did.
    */
   endedFor(): "oomd" | "kernel" | null
+  /**
+   * Why a process meant for the group runs elsewhere: it could not be made
+   * or joined. `null` when it was not.
+   */
+  failure(): string | null
   /** Let go of the group: it is removed once no process is left in it. */
   release(): void
 }
@@ -1831,11 +1836,26 @@ export interface ClipboardImage {
 export declare function closeDesktopEventTaps(): void
 
 /**
- * A group for a command the session runs outside its shell; `null` where
- * commands get none (no systemd scope of the session's own, no cgroup v2,
- * off Linux).
+ * A group for a process started outside the shell.
+ *
+ * `eval`: a session's eval kernel; `unit`: a process the daemon runs for a
+ * unit. `null` where there are none (no systemd scope of this process's
+ * own, no cgroup v2, off Linux).
+ *
+ * # Errors
+ * For any other kind.
  */
-export declare function commandGroup(): CommandGroup | null
+export declare function commandGroup(kind: "eval" | "unit"): CommandGroup | null
+
+/**
+ * The group of a unit's process `pid` this daemon kept across a re-exec.
+ *
+ * The one it runs in, or, for one an older daemon ran without a group in
+ * what is now the daemon's leaf, a new one it moves into with its tree.
+ * `null` for one that runs anywhere else (a session that moved into a scope
+ * of its own), which is left where it runs.
+ */
+export declare function commandGroupOf(pid: number): CommandGroup | null
 
 /** A context line (before or after a match). */
 export interface ContextLine {
@@ -2664,6 +2684,19 @@ export declare enum Encoding {
 }
 
 /**
+ * Move this process, the omp daemon, into its own transient user scope.
+ *
+ * The scope is `omp-daemon-<pid>.scope`, described as `description`,
+ * whatever unit it runs in now, and arranged for its units' groups. A
+ * re-executed image keeps the scope and arranges it again.
+ *
+ * # Errors
+ * When the manager is there but refuses the scope, or the scope cannot be
+ * arranged.
+ */
+export declare function enterDaemonScope(description: string): Promise<ScopeEntry>
+
+/**
  * Run this session where its commands get groups of their own.
  *
  * In place, in a scope delegated to it that keeps running after an OOM kill
@@ -2677,15 +2710,6 @@ export declare enum Encoding {
  * scope's cgroup cannot be arranged.
  */
 export declare function enterSessionScope(name: string, description: string): Promise<SessionScope>
-
-/**
- * Move this process into the transient systemd user scope `name` (ending in
- * `.scope`), described as `description`, whatever unit it runs in now.
- *
- * # Errors
- * When the manager is there but refuses the scope.
- */
-export declare function enterUserScope(name: string, description: string): Promise<ScopeEntry>
 
 /**
  * execve in place: clears CLOEXEC on keepFds, replaces the image, same PID.
@@ -5255,10 +5279,25 @@ export interface SnapcompactRenderOptions {
 export declare function spawnBreakaway(options: SpawnRawOptions): number
 
 /**
- * Spawn in its own process group with three pipes; parent-side fds are
- * CLOEXEC raw fds owned by the caller.
+ * Spawn a unit's process that outlives this daemon.
+ *
+ * It runs in a session of its own (Unix) or process group (Windows), stdin
+ * null, stdout and stderr appended to the file `log` (made `0600` if
+ * missing), in `group` when given. `reapChild` collects it.
+ *
+ * Returns the child's pid.
+ *
+ * # Errors
+ * The open or spawn error, as a JS error whose `code` is errno-style.
  */
-export declare function spawnRaw(options: SpawnRawOptions): RawChild
+export declare function spawnDetached(options: SpawnRawOptions, log: string, group?: CommandGroup | undefined | null): number
+
+/**
+ * Spawn in its own process group with three pipes, in `group` when given
+ * (a daemon unit's); parent-side fds are CLOEXEC raw fds owned by the
+ * caller.
+ */
+export declare function spawnRaw(options: SpawnRawOptions, group?: CommandGroup | undefined | null): RawChild
 
 /** Options for `spawnRaw` and `spawnBreakaway`. */
 export interface SpawnRawOptions {

@@ -32,12 +32,40 @@ pub struct CommandGroup {
 	group: Mutex<Option<Arc<Group>>>,
 }
 
-/// A group for a command the session runs outside its shell; `null` where
-/// commands get none (no systemd scope of the session's own, no cgroup v2,
-/// off Linux).
+/// A group for a process started outside the shell.
+///
+/// `eval`: a session's eval kernel; `unit`: a process the daemon runs for a
+/// unit. `null` where there are none (no systemd scope of this process's
+/// own, no cgroup v2, off Linux).
+///
+/// # Errors
+/// For any other kind.
+#[napi(ts_args_type = "kind: \"eval\" | \"unit\"")]
+pub fn command_group(kind: String) -> Result<Option<CommandGroup>> {
+	let kind = match kind.as_str() {
+		"eval" => "eval",
+		"unit" => "unit",
+		other => return Err(napi::Error::from_reason(format!("no command group kind {other}"))),
+	};
+	Ok(Group::new(kind).map(|group| CommandGroup { group: Mutex::new(Some(group)) }))
+}
+
+/// The group of a unit's process `pid` this daemon kept across a re-exec.
+///
+/// The one it runs in, or, for one an older daemon ran without a group in
+/// what is now the daemon's leaf, a new one it moves into with its tree.
+/// `null` for one that runs anywhere else (a session that moved into a scope
+/// of its own), which is left where it runs.
 #[napi]
-pub fn command_group() -> Option<CommandGroup> {
-	Group::new("eval").map(|group| CommandGroup { group: Mutex::new(Some(group)) })
+pub fn command_group_of(pid: u32) -> Option<CommandGroup> {
+	Group::of_kept(pid, "unit").map(|group| CommandGroup { group: Mutex::new(Some(group)) })
+}
+
+impl CommandGroup {
+	/// The group, until released.
+	pub fn group(&self) -> Option<Arc<Group>> {
+		self.group.lock().clone()
+	}
 }
 
 #[napi]
@@ -63,6 +91,13 @@ impl CommandGroup {
 	#[napi(ts_return_type = "\"oomd\" | \"kernel\" | null")]
 	pub fn ended_for(&self) -> Option<String> {
 		ended_for(self.group.lock().as_deref())
+	}
+
+	/// Why a process meant for the group runs elsewhere: it could not be made
+	/// or joined. `null` when it was not.
+	#[napi]
+	pub fn failure(&self) -> Option<String> {
+		self.group.lock().as_ref()?.failure().map(str::to_owned)
 	}
 
 	/// Let go of the group: it is removed once no process is left in it.
