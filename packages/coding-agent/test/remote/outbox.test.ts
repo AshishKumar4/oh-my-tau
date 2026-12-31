@@ -129,6 +129,19 @@ describe("a phone's outbox", () => {
 		]);
 	});
 
+	it("merges no change of the list into one that waits before a session's end", () => {
+		const { outbox, out, pong } = phone();
+		for (let n = 0; n < 30; n++) outbox.send(page(n), "s:9");
+		outbox.send('{"t":"sessions","changed":[{"pid":1,"status":"idle"}]}', "list", { merge: SESSIONS });
+		outbox.send(page(100).replace('"s":7', '"s":5'), "s:5");
+		outbox.send('{"t":"closed","pid":5}', "s:5", { barrier: true });
+		outbox.send('{"t":"sessions","changed":[{"pid":6,"sessionId":"was-5"}]}', "list", { merge: SESSIONS });
+		while (out.length < 34) pong(100);
+		const closed = out.indexOf('{"t":"closed","pid":5}');
+		expect(out.indexOf('{"t":"sessions","changed":[{"pid":6,"sessionId":"was-5"}]}')).toBeGreaterThan(closed);
+		expect(out.indexOf('{"t":"sessions","changed":[{"pid":1,"status":"idle"}]}')).toBeLessThan(closed);
+	});
+
 	it("keeps changes of the terminals behind the answer they build on", () => {
 		const { outbox, out, pong } = phone();
 		for (let n = 0; n < 30; n++) outbox.send(page(n), "s:5");

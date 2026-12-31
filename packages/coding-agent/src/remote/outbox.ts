@@ -132,7 +132,7 @@ export class Outbox {
 	/** Queues `text` of `stream`. */
 	send(text: string, stream: string, { merge, barrier }: How = {}): boolean {
 		if (this.#closed) return false;
-		const last = merge ? this.#queue.findLast(waiting => waiting.stream === stream) : undefined;
+		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
 			const merged = merge!(last.text, text);
 			this.#queued += merged.length - last.text.length;
@@ -151,6 +151,17 @@ export class Outbox {
 		// Told it takes nothing more: the hub's views and lines wait until told otherwise.
 		if (!flowing) this.#stuck = true;
 		return flowing;
+	}
+
+	/** The newest frame of `stream` that waits with no barrier after it: what a change may still be merged into. */
+	#lastBefore(stream: string): Waiting | undefined {
+		for (let at = this.#queue.length - 1; at >= 0; at--) {
+			const waiting = this.#queue[at]!;
+			if (waiting.stream === stream) return waiting;
+			// A change merged before a session's end would go before it.
+			if (waiting.barrier) return undefined;
+		}
+		return undefined;
 	}
 
 	/** The socket takes more again. */
