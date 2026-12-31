@@ -41,6 +41,7 @@ function phone() {
 
 const page = (n: number) => `{"s":7,"f":{"type":"response","n":${n},"data":"${"x".repeat(LARGE_FRAME)}"}}`;
 const SESSIONS = mergeChanges("pid");
+const TERMINALS = mergeChanges("id");
 
 describe("a phone's outbox", () => {
 	it("lets small frames of other streams go before pages, and keeps each stream's order", () => {
@@ -116,18 +117,51 @@ describe("a phone's outbox", () => {
 		expect(box.outbox.send("{}", "main")).toBe(false);
 	});
 
+	it("lets nothing behind a session's end go before it", () => {
+		const { outbox, out, pong } = phone();
+		for (let n = 0; n < 30; n++) outbox.send(page(n), "s:5");
+		outbox.send('{"t":"closed","pid":5}', "s:5", { barrier: true });
+		outbox.send('{"t":"sessions","changed":[{"pid":9,"sessionId":"was-5"}]}', "list", { merge: SESSIONS });
+		while (out.length < 32) pong(100);
+		expect(out.slice(-2)).toEqual([
+			'{"t":"closed","pid":5}',
+			'{"t":"sessions","changed":[{"pid":9,"sessionId":"was-5"}]}',
+		]);
+	});
+
+	it("keeps changes of the terminals behind the answer they build on", () => {
+		const { outbox, out, pong } = phone();
+		for (let n = 0; n < 30; n++) outbox.send(page(n), "s:5");
+		const answer = `{"t":"result","id":"c1","data":[${'{"id":"@1"},'.repeat(LARGE_FRAME / 10)}{"id":"@2"}]}`;
+		outbox.send(answer, "main");
+		outbox.send('{"t":"terminals","gone":["@1"]}', "main", { merge: TERMINALS });
+		while (out.length < 32) pong(100);
+		expect(out.indexOf(answer)).toBeLessThan(out.indexOf('{"t":"terminals","gone":["@1"]}'));
+	});
+
+	it("sends what is followed ahead of need to a phone that answers no ping, once its patience is over", async () => {
+		const { outbox, out, wait } = phone();
+		outbox.later("s:5", true);
+		outbox.send(page(0), "s:7");
+		wait(4_990);
+		// Held at half the window, with nothing else to come: the patience alone lets them go.
+		for (let n = 0; n < 20; n++) outbox.send(page(n), "s:5");
+		expect(out.length).toBeLessThan(21);
+		wait(20);
+		await Bun.sleep(50);
+		expect(out.length).toBe(21);
+	});
+
 	it("merges changes of the list that wait, and never the whole list", () => {
 		const { outbox, out, pong } = phone();
 		for (let n = 0; n < 40; n++) outbox.send(page(n), "s:7");
 		const sent = out.length;
 		outbox.send('{"t":"sessions","sessions":[]}', "list");
-		outbox.send(
-			'{"t":"sessions","changed":[{"pid":1,"status":"working"},{"pid":2,"status":"idle"}]}',
-			"list",
-			SESSIONS,
-		);
-		outbox.send('{"t":"sessions","changed":[{"pid":1,"status":"idle"}],"gone":[2]}', "list", SESSIONS);
-		outbox.send('{"t":"sessions","changed":[{"pid":3,"status":"asking"}]}', "list", SESSIONS);
+		outbox.send('{"t":"sessions","changed":[{"pid":1,"status":"working"},{"pid":2,"status":"idle"}]}', "list", {
+			merge: SESSIONS,
+		});
+		outbox.send('{"t":"sessions","changed":[{"pid":1,"status":"idle"}],"gone":[2]}', "list", { merge: SESSIONS });
+		outbox.send('{"t":"sessions","changed":[{"pid":3,"status":"asking"}]}', "list", { merge: SESSIONS });
 		expect(out.length).toBe(sent);
 		pong(100);
 		// Before the pages that wait: the whole list, then one change with the newest of each.

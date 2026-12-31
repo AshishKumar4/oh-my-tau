@@ -275,7 +275,7 @@ export class Gateway {
 		send(phone, readyFrame());
 		const outbox = this.#outbox(phone);
 		phone.data.outbox = outbox;
-		const hub = this.#hub.connect((text, stream, merge) => outbox.send(text, stream, merge), outbox);
+		const hub = this.#hub.connect((text, stream, how) => outbox.send(text, stream, how), outbox);
 		phone.data.hub = hub;
 		// Let in at once; what it asks waits until what its connections before held is through: what they typed reaches
 		// a pane before anything of this one, and a size they took is given back first.

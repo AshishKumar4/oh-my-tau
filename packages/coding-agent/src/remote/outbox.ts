@@ -45,12 +45,22 @@ export interface Wire {
 /** Takes a newer change of a list into an older one that still waits. */
 export type Merge = (older: string, newer: string) => string;
 
+/** How a frame goes besides its stream. */
+export interface How {
+	/** A change that still waits in its stream, made with the same merge, takes this one in instead. */
+	merge?: Merge;
+	/** Nothing queued behind it goes before it, of any stream. */
+	barrier?: boolean;
+}
+
 interface Waiting {
 	text: string;
 	stream: string;
 	merge?: Merge;
 	/** Of a stream followed ahead of need. */
 	later?: boolean;
+	/** Nothing queued behind it goes before it, of any stream: a session's end, which the list after it builds on. */
+	barrier?: boolean;
 }
 
 interface Mark {
@@ -119,16 +129,16 @@ export class Outbox {
 		if (!later) this.#pump();
 	}
 
-	/** Queues `text` of `stream`; with `merge`, a change that still waits there takes it in instead. */
-	send(text: string, stream: string, merge?: Merge): boolean {
+	/** Queues `text` of `stream`. */
+	send(text: string, stream: string, { merge, barrier }: How = {}): boolean {
 		if (this.#closed) return false;
 		const last = merge ? this.#queue.findLast(waiting => waiting.stream === stream) : undefined;
-		if (last?.merge) {
+		if (last?.merge && last.merge === merge) {
 			const merged = merge!(last.text, text);
 			this.#queued += merged.length - last.text.length;
 			last.text = merged;
 		} else {
-			this.#queue.push({ text, stream, merge, later: this.#later.has(stream) || undefined });
+			this.#queue.push({ text, stream, merge, barrier, later: this.#later.has(stream) || undefined });
 			this.#queued += text.length;
 		}
 		if (this.#queued > MOST_WAITING) {
@@ -182,6 +192,16 @@ export class Outbox {
 		return this.#sent - this.#confirmed;
 	}
 
+	/**
+	 * Held back for a pong: a phone that never answered one is given everything once its patience is over, so nothing
+	 * waits on a pong that never comes. One that answered before is waited for, as a silent line is.
+	 */
+	#awaitPong(): void {
+		if (this.#pongs !== undefined || this.#firstPingAt === undefined || this.#patience !== undefined) return;
+		const left = PONG_PATIENCE_MS - (this.#now() - this.#firstPingAt);
+		this.#patience = setTimeout(() => this.#pump(), Math.max(0, left) + 1);
+	}
+
 	#paced(): boolean {
 		if (this.#pongs !== undefined) return this.#pongs;
 		if (this.#firstPingAt !== undefined && this.#now() - this.#firstPingAt > PONG_PATIENCE_MS) this.#pongs = false;
@@ -192,15 +212,15 @@ export class Outbox {
 		while (!this.#held && this.#queue.length > 0) {
 			const paced = this.#paced();
 			if (paced && this.#inFlight >= this.window) {
-				if (this.#pongs === undefined && this.#firstPingAt !== undefined && this.#patience === undefined) {
-					const left = PONG_PATIENCE_MS - (this.#now() - this.#firstPingAt);
-					this.#patience = setTimeout(() => this.#pump(), Math.max(0, left) + 1);
-				}
+				this.#awaitPong();
 				break;
 			}
 			const at = this.#next();
 			// What is followed ahead of need fills half the window at most: what the user asks next waits less.
-			if (paced && this.#queue[at]!.later && this.#inFlight >= this.window / 2) break;
+			if (paced && this.#queue[at]!.later && this.#inFlight >= this.window / 2) {
+				this.#awaitPong();
+				break;
+			}
 			const [waiting] = this.#queue.splice(at, 1);
 			this.#queued -= waiting!.text.length;
 			const sent = this.#wire.send(waiting!.text);
@@ -225,14 +245,16 @@ export class Outbox {
 		let [list, large, later] = [-1, -1, -1];
 		for (let at = 0; at < this.#queue.length; at++) {
 			const waiting = this.#queue[at]!;
-			if (blocked.has(waiting.stream)) continue;
+			if (!blocked.has(waiting.stream)) {
+				if (waiting.later) {
+					if (later < 0) later = at;
+				} else if (waiting.merge) {
+					if (list < 0) list = at;
+				} else if (waiting.text.length < LARGE_FRAME) return at;
+				else if (large < 0) large = at;
+			}
 			blocked.add(waiting.stream);
-			if (waiting.later) {
-				if (later < 0) later = at;
-			} else if (waiting.merge) {
-				if (list < 0) list = at;
-			} else if (waiting.text.length < LARGE_FRAME) return at;
-			else if (large < 0) large = at;
+			if (waiting.barrier) break;
 		}
 		return [list, large, later].find(at => at >= 0) ?? 0;
 	}

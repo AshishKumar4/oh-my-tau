@@ -74,7 +74,7 @@ import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
 import { OpenSession, runningReply } from "./open-session";
-import { type Merge, mergeChanges } from "./outbox";
+import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
@@ -186,7 +186,7 @@ function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: st
  * Sends to the phone; false while more than the network takes is waiting. `stream` names what the frame keeps its
  * order within (a session, a view, the list); with `merge`, a change of a list that still waits takes this one in.
  */
-export type Send = (text: string, stream: string, merge?: Merge) => boolean;
+export type Send = (text: string, stream: string, how?: How) => boolean;
 
 /** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
 export interface Ahead {
@@ -196,14 +196,16 @@ export interface Ahead {
 const mergeSessions = mergeChanges("pid");
 const mergeTerminals = mergeChanges("id");
 
-/** The stream a frame of the hub keeps its order within, and how a waiting change takes a newer one in. */
-function streamOf(frame: Record<string, unknown>): { stream: string; merge?: Merge } {
+/** The stream a frame of the hub keeps its order within, and how it goes besides. */
+function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
 	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
-	if (frame.t === "closed") return { stream: `s:${frame.pid}` };
+	// A session's end goes before anything after it: the list that follows may tell where it went on.
+	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
 	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
 	// The whole list is the base the changes after it build on: it is never merged.
-	if (frame.t === "sessions") return { stream: "list", merge: frame.sessions ? undefined : mergeSessions };
-	if (frame.t === "terminals") return { stream: "terminals", merge: mergeTerminals };
+	if (frame.t === "sessions") return { stream: "list", how: frame.sessions ? undefined : { merge: mergeSessions } };
+	// With the answers: the answer to `terminals` is the base its changes build on.
+	if (frame.t === "terminals") return { stream: "main", how: { merge: mergeTerminals } };
 	return { stream: "main" };
 }
 
@@ -301,8 +303,8 @@ export class HubClient {
 	}
 
 	send(frame: Record<string, unknown>): void {
-		const { stream, merge } = streamOf(frame);
-		this.#sendText(JSON.stringify(frame), stream, merge);
+		const { stream, how } = streamOf(frame);
+		this.#sendText(JSON.stringify(frame), stream, how);
 	}
 
 	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
@@ -344,8 +346,8 @@ export class HubClient {
 		return this.#stream.idle();
 	}
 
-	#sendText(text: string, stream: string, merge?: Merge): boolean {
-		this.#flowing = this.#send(text, stream, merge);
+	#sendText(text: string, stream: string, how?: How): boolean {
+		this.#flowing = this.#send(text, stream, how);
 		return this.#flowing;
 	}
 
