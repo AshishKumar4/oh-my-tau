@@ -12,9 +12,11 @@
 //!   (`omp_shell::sys::cgroup`), made once; `group_per_spawn`: a group made and
 //!   removed around each spawn, the cost of a command of one external.
 //!
-//! Run: `cango bench -p omp-shell --bench sys_spawn`. With `-- --own-scope`
-//! in a scope delegated to this run, which it arranges as a session does:
-//! `systemd-run --user --scope -p Delegate=yes cango bench … -- --own-scope`.
+//! Run: `cango bench -p omp-shell --bench sys_spawn`. With `--own-scope`, the
+//! built bench binary run alone in a scope delegated to it, which it arranges
+//! as a session does before it measures anything, so every path spawns where
+//! a session's do: `systemd-run --user --scope -p Delegate=yes
+//! target/…/sys_spawn-… --own-scope`.
 //! Reports median and p99 after untimed warmup, like the engine benches.
 
 #[cfg(unix)]
@@ -144,6 +146,10 @@ mod unix {
 		let env = EnvView::default();
 		let host = process_umask();
 		let s = NativeSpawner::default();
+		let own_scope = std::env::args().any(|arg| arg == "--own-scope");
+		if own_scope {
+			arrange_scope();
+		}
 		measure("std_command", || Command::new("/usr/bin/true").status().unwrap());
 		measure("posix_spawn", || wait(s.spawn(spec(&argv, &env, host, StdioSpec::Null)).unwrap()));
 		measure("fork_exec", || {
@@ -156,8 +162,7 @@ mod unix {
 			let out = StdioSpec::File(Box::new(Sink));
 			wait(s.spawn(spec(&argv, &env, host, out)).unwrap())
 		});
-		if std::env::args().any(|arg| arg == "--own-scope") {
-			own_scope();
+		if own_scope {
 			let group = cgroup::Group::new("cmd").expect("groups in this scope");
 			let born = |umask: u32| {
 				wait(
@@ -179,7 +184,7 @@ mod unix {
 
 	/// Arrange the scope this bench runs in, delegated to it, as a session's:
 	/// this process in a leaf, the memory controller on for the groups.
-	fn own_scope() {
+	fn arrange_scope() {
 		let membership = std::fs::read_to_string("/proc/self/cgroup").expect("read own cgroup");
 		let own = membership
 			.lines()
