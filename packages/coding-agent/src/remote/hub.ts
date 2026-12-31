@@ -31,7 +31,7 @@ import { createConnection, type Socket } from "node:net";
 import * as os from "node:os";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
-import { getLogsDir, isRecord, logger, toError } from "@oh-my-pi/pi-utils";
+import { getLogsDir, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
@@ -66,7 +66,7 @@ import type * as AccountsModule from "./accounts";
 import type * as Pc from "./pc";
 import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
-import { RunningReply, type SessionLink, type Told } from "./link";
+import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { OpenSession, runningReply } from "./open-session";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
@@ -348,11 +348,6 @@ export class HubClient {
 		for (const session of this.#open.values()) session.peerChanged();
 	}
 
-	/** The session `pid` serves its socket now. */
-	socketUp(pid: number): void {
-		this.#open.get(pid)?.socketUp();
-	}
-
 	/** A view of a pane, by the client's name for it; one of the same name that is open closes first. */
 	#openView(request: Record<string, unknown>): void {
 		const { v } = request;
@@ -451,7 +446,6 @@ export class SessionWatch implements SessionLink {
 	readonly #pid: number;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
-	readonly #up: () => void;
 	#socket: Socket;
 	/** Open requests, oldest first. */
 	readonly #dialogs = new Map<string, Dialog>();
@@ -479,20 +473,24 @@ export class SessionWatch implements SessionLink {
 	/** Its last `get_status` answer: where the conversation it names keeps its transcript, and where it works. */
 	#where: Partial<Pick<RpcSessionStatus, "sessionId" | "sessionFile" | "cwd">> = {};
 	/** What it told on its socket that a follow would answer: its newest entries, and the last of its branch. */
-	#branch: { entries: Json[]; hasMore: boolean; leaf: string | null } = { entries: [], hasMore: false, leaf: null };
+	#branch: Pick<Told, "entries" | "hasMore" | "leaf" | "isAppended"> = {
+		entries: [],
+		hasMore: false,
+		leaf: null,
+		isAppended: false,
+	};
 	readonly #reply = new RunningReply();
 	#greeting: Json | undefined;
 	/** The number of the last frame the phones heard. */
 	#seq = 0;
-	readonly #listeners = new Set<(frame: Json | undefined, seq: number) => void>();
+	readonly #listeners = new Set<LinkListener>();
 	/** Settle once the socket of this attempt connected, and once its follow was answered; both, once it closed. */
 	#attempt = { connected: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() };
 
-	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void, up: () => void) {
+	constructor(pid: number, changed: (delay?: number) => void, closed: (wasReady: boolean) => void) {
 		this.#pid = pid;
 		this.#changed = changed;
 		this.#closed = closed;
-		this.#up = up;
 		this.#socket = this.#connect();
 	}
 
@@ -527,7 +525,7 @@ export class SessionWatch implements SessionLink {
 			this.#dialogs.clear();
 			this.#greeting = undefined;
 			// What it held of the session goes with the socket: a phone that had it open hears so.
-			if (wasReady) for (const heard of this.#listeners) heard(undefined, this.#seq);
+			if (wasReady) for (const listener of this.#listeners) listener.down();
 			this.#changed();
 			this.#closed(wasReady);
 		});
@@ -592,17 +590,16 @@ export class SessionWatch implements SessionLink {
 		};
 	}
 
-	listen(heard: (frame: Json | undefined, seq: number) => void): () => void {
-		this.#listeners.add(heard);
-		return () => this.#listeners.delete(heard);
+	listen(listener: LinkListener): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
 	}
 
 	send(frame: Json): boolean {
 		if (!this.isConnected) return false;
-		// The first answer settles a dialog everywhere: the session tells no other client of the one it answered.
-		if (frame.type === "extension_ui_response" && typeof frame.id === "string" && this.#dialogs.delete(frame.id))
-			this.#changed();
 		this.#send(frame);
+		// The first answer settles a dialog everywhere.
+		if (frame.type === "extension_ui_response" && typeof frame.id === "string") this.#settle(frame.id);
 		return true;
 	}
 
@@ -610,12 +607,33 @@ export class SessionWatch implements SessionLink {
 	#heard(frame: Json): void {
 		const wasReady = this.#ready;
 		this.#onFrame(frame);
+		// The session answered its follow: what it told is whole from here on, before anything it tells after.
+		if (!wasReady && this.#ready) {
+			const told = this.told();
+			for (const listener of this.#listeners) listener.live(told);
+			return;
+		}
 		// Before its follow answered, a new client hears what the session does, not what changed of it; and the answers
 		// to the watch's own questions, which have no id, are its alone.
 		const isOwn = frame.type === "response" && frame.id === undefined;
 		if (!wasReady || !this.#ready || isOwn || frame.type === "ready") return;
+		this.#tellPhones(frame);
+	}
+
+	#tellPhones(frame: Json): void {
 		this.#seq++;
-		for (const heard of this.#listeners) heard(frame, this.#seq);
+		for (const listener of this.#listeners) listener.heard(frame, this.#seq);
+	}
+
+	/**
+	 * A dialog answered through the PC is over for every client of the PC: the session tells no cancel to the client
+	 * that answered it, which is all of them.
+	 */
+	#settle(id: string): void {
+		if (!this.#dialogs.delete(id)) return;
+		this.#changed();
+		if (this.#ready)
+			this.#tellPhones({ type: "extension_ui_request", id: Snowflake.next(), method: "cancel", targetId: id });
 	}
 
 	/**
@@ -712,8 +730,7 @@ export class SessionWatch implements SessionLink {
 	answer(response: Record<string, unknown>): boolean {
 		if (typeof response.id !== "string" || !this.#dialogs.has(response.id)) return false;
 		this.#send({ ...response, type: "extension_ui_response" });
-		this.#dialogs.delete(response.id);
-		this.#changed();
+		this.#settle(response.id);
 		return true;
 	}
 
@@ -738,7 +755,7 @@ export class SessionWatch implements SessionLink {
 
 	/** What was known until now is of another conversation, or comes again. */
 	#forget(): void {
-		this.#branch = { entries: [], hasMore: false, leaf: null };
+		this.#branch = { entries: [], hasMore: false, leaf: null, isAppended: false };
 		this.#reply.reset(undefined);
 		this.#status = {};
 		this.#said = "";
@@ -760,6 +777,7 @@ export class SessionWatch implements SessionLink {
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
 		this.#branch.hasMore ||= snapshot.hasMore;
+		this.#branch.isAppended = false;
 		const running = runningReply(snapshot);
 		const reply = running ?? [];
 		if (reply.some(({ text }) => text)) this.#said = "";
@@ -824,6 +842,7 @@ export class SessionWatch implements SessionLink {
 			branch.hasMore = true;
 		}
 		branch.leaf = typeof entry.id === "string" ? entry.id : null;
+		branch.isAppended = true;
 		if (isRecord(entry.message) && entry.message.role === "assistant") this.#reply.reset(undefined);
 	}
 
@@ -852,7 +871,6 @@ export class SessionWatch implements SessionLink {
 				this.#closeTranscript();
 				this.#show(frame.data as unknown as RpcFollowSnapshot);
 				this.#told = this.#status.sessionId;
-				this.#up();
 				break;
 			case "snapshot":
 				this.#show((frame as { snapshot: RpcFollowSnapshot }).snapshot);
@@ -1179,9 +1197,6 @@ export class Hub {
 				if (wasReady) waitsSince = Date.now();
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
 				setTimeout(() => watch.retry(), SOCKET_RETRY_MS).unref();
-			},
-			() => {
-				for (const client of this.#clients) client.socketUp(pid);
 			},
 		);
 		this.#watches.set(pid, watch);

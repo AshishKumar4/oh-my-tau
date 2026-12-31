@@ -13,16 +13,12 @@ import { ServerWatch } from "../home/server-watch";
 
 export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
 
-/**
- * The hub's link to the session of `pid`, as the hub keeps one for each session: tried again until the session serves
- * its socket. `up` hears each time the session answered on it, as the phones that have it open do through the hub.
- */
-export function linkTo(pid: number, up: () => void = () => {}): SessionWatch {
+/** The hub's link to the session of `pid`, as the hub keeps one for each session: tried again until it serves its socket. */
+export function linkTo(pid: number): SessionWatch {
 	const link: SessionWatch = new SessionWatch(
 		pid,
 		() => {},
 		() => void setTimeout(() => link.retry(), 20).unref(),
-		up,
 	);
 	return link;
 }

@@ -236,10 +236,11 @@ class Phone {
 	/** The hub's link to the session. */
 	readonly link: SessionWatch;
 
-	constructor(live: LiveSession) {
-		this.link = linkTo(live.pid, () => this.session.socketUp());
+	/** `room`: what the room tells of the session, by default what `live` tells. */
+	constructor(live: LiveSession, room: () => MeshPeer = live.room) {
+		this.link = linkTo(live.pid);
 		this.session = new OpenSession(
-			live.room,
+			room,
 			() => this.link,
 			json => (this.frames.push({ ...JSON.parse(json), at: performance.now() }), true),
 			() => {},
@@ -532,6 +533,73 @@ describe.skipIf(process.platform === "win32")("a follow that waits for nothing (
 		expect(ids(follow.data)).toEqual(live.hello);
 		await Bun.sleep(200);
 		expect(phone.snapshots()).toEqual([]);
+		phone.close();
+	}, 30_000);
+	it("tells a numbered message the session took while it first answered the link, all in one burst, in its order", async () => {
+		const sessionHome = home.join("session");
+		fs.mkdirSync(sessionHome);
+		await using live = await LiveSession.start(sessionHome);
+		homedir.mockReturnValue(sessionHome);
+		const socket = sessionEndpoint(live.pid);
+		homedir.mockReturnValue(home.path());
+		await using relay = await Relay.open(sessionEndpoint(live.pid), socket);
+		// All the session says to the hub waits, its answer to the link's follow first.
+		relay.hold();
+		const phone = new Phone(live);
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
+		phone.session.receive({ type: "prompt", id: "prompt", message: "Taken in the burst", submission: "b1" });
+		// The session takes it, answers, writes it and its answer, and lets it go: all of it held.
+		await until(
+			() => /"command":"prompt"/.test(relay.heard) && relay.heard.includes("Answer to"),
+			"the turn",
+			20_000,
+		);
+		await Bun.sleep(300);
+		relay.release();
+
+		await until(() => phone.entries().length === 4, "the message and its answer");
+		expect(heardOf(phone.frames, "b1")).toMatchObject({ isTakenBefore: true, isEnteredBefore: true });
+		expect(phone.entries()).toEqual(messagesOf(live.file));
+		phone.close();
+	}, 30_000);
+
+	it("keeps asking while the room tells of another conversation, and shows that one anew once asking ends", async () => {
+		await using live = await LiveSession.start(home.path());
+		const room = { ...live.room() };
+		const phone = new Phone(live, () => room);
+		process.kill(live.pid, "SIGSTOP");
+		phone.session.receive({ type: "follow", id: "follow", early: true });
+		expect((await phone.answer("follow")).data?.status).toMatchObject({ asking: true });
+
+		// The terminal went on with a conversation not written yet, as the room tells.
+		Object.assign(room, { sessionId: "conversation-b", sessionFile: home.join("conversation-b.jsonl") });
+		phone.session.peerChanged();
+		await Bun.sleep(300);
+		expect(phone.snapshots()).toEqual([]);
+
+		// The session ends before it answered: asking ends with the room's conversation, anew.
+		process.kill(live.pid, "SIGKILL");
+		const now = await until(() => phone.snapshots()[0], "the end of asking");
+		expect(now).toMatchObject({ entries: [], reset: true, status: { sessionId: "conversation-b" } });
+		expect(now.status.asking).toBeUndefined();
+		expect(phone.entries()).toEqual([]);
+		phone.close();
+	}, 30_000);
+
+	it("without early, answers once the session answered what the phone sent before", async () => {
+		await using live = await LiveSession.start(home.path());
+		const phone = new Phone(live);
+		await phone.linked();
+		live.tell({ do: "busy", ms: 1_000, text: "Meanwhile" });
+		expect(await live.next()).toEqual({ busy: true });
+		phone.session.receive({ type: "prompt", id: "prompt", message: "Before the follow", submission: "w1" });
+		phone.session.receive({ type: "follow", id: "follow" });
+		const follow = await phone.answer("follow");
+		const taken = (follow.data?.status.taken as { submission: string }[] | undefined) ?? [];
+		const isEntered = follow.data?.entries.some(entry => (entry as Frame["entry"])?.message?.submission === "w1");
+		expect(taken.some(item => item.submission === "w1") || isEntered).toBe(true);
+		await live.ids();
 		phone.close();
 	}, 30_000);
 });

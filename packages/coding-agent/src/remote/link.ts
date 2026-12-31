@@ -18,6 +18,11 @@ export interface Told {
 	reply: LiveFrame[] | undefined;
 	/** The last entry of the branch it is on; null for none. */
 	leaf: string | null;
+	/**
+	 * The leaf is an entry it wrote after the conversation it told last, not one of that conversation: it may tell of it
+	 * a moment before its file has it.
+	 */
+	isAppended: boolean;
 	/** Its newest entries, compact: a phone gets these where the session's file does not tell them. */
 	entries: Json[];
 	hasMore: boolean;
@@ -37,13 +42,19 @@ export interface SessionLink {
 	/** Settles once the session answered its follow on the link, or the link is down. */
 	settled(): Promise<void>;
 	told(): Told;
-	/**
-	 * Hears the session's frames from now on, each with its number, and `undefined` when the link went down after the
-	 * session had answered on it. Answers the way to stop hearing.
-	 */
-	listen(heard: (frame: Json | undefined, seq: number) => void): () => void;
+	/** Hears the link from now on; answers the way to stop hearing. */
+	listen(listener: LinkListener): () => void;
 	/** Writes a phone's frame to the session; false while the link is not connected. */
 	send(frame: Json): boolean;
+}
+
+export interface LinkListener {
+	/** A frame of the session, numbered, in the order it sent them. */
+	heard(frame: Json, seq: number): void;
+	/** The session answered its follow on the link: what it told so far, before any frame after it. */
+	live(told: Told): void;
+	/** The link went down after the session had answered on it. */
+	down(): void;
 }
 
 /** Blocks of a reply a phone that comes to it gets: the newest, as the session tells them. */
