@@ -4,6 +4,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { withReadProject } from "./helpers/Ucodingagen24";
+import { isolateAwsCredentialSources } from "./helpers/aws-isolation";
 
 // 1x1 PNG so the read tool's image loader accepts the file.
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -34,6 +35,8 @@ const MODELS_YML = `providers:
 
 it("omp read resolves a vision model for image questions", async () => {
 	await withReadProject(async ({ projectDir, agentDir, read }) => {
+		// Only the custom model is there: on a host that looks like EC2, as some CI runners are, Bedrock's would be too.
+		using _aws = { [Symbol.dispose]: isolateAwsCredentialSources(agentDir) };
 		await Bun.write(path.join(projectDir, ".omp", "config.yml"), "images:\n  questionTimeoutMs: 200\n");
 		await Bun.write(path.join(agentDir, "models.yml"), MODELS_YML);
 		const png = path.join(projectDir, "test.png");
