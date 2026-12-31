@@ -20,8 +20,10 @@ uniffi::setup_scaffolding!();
 
 mod look;
 mod notes;
+mod questions;
 mod reading;
 mod terminal;
+mod usage;
 
 use reading::{ReadRow, ReadTurn, TurnWork};
 

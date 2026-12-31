@@ -210,6 +210,11 @@ impl Question {
 		}
 	}
 
+	/// Checkboxes: the session asks again after each choice, until one says that it is enough.
+	pub fn is_checklist(&self) -> bool {
+		self.is_checklist
+	}
+
 	/// A question with only one choice to make, of at most nine options, that one key can answer: the field's own
 	/// question when it has one beside the title, its choices, and whether an answer of one's own may be written.
 	pub fn quick(&self) -> Option<Quick<'_>> {
