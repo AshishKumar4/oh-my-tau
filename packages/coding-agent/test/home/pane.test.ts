@@ -468,10 +468,10 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 				pty.type("\r");
 				await Bun.sleep(300);
 				// What Home wrote for tmux to read, which tmux reads only once it goes on: unreadable by then.
-				const written = await until(
-					() => fs.existsSync(typed) && fs.readdirSync(typed).length > 0 && fs.readdirSync(typed),
-					"what Home wrote for tmux",
-				);
+				const written = await until(() => {
+					const names = fs.existsSync(typed) ? fs.readdirSync(typed) : [];
+					return names.length > 0 ? names : undefined;
+				}, "what Home wrote for tmux");
 				for (const name of written) fs.chmodSync(path.join(typed, name), 0);
 			} finally {
 				process.kill(server, "SIGCONT");
