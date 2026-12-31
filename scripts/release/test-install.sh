@@ -123,9 +123,11 @@ run_installer >"$work/log" 2>&1 && fail "a changed manifest was taken"
 [ "$(current)" = 0.0.2 ] || fail "changed manifest"
 pass "a manifest changed after signing: refused, nothing changed"
 
-# A download that does not match its checksum.
+# A download that does not match its checksum: one byte of it changed, to whatever it was not.
 release 0.0.3 "$archive"
-printf 'x' | dd of="$work/releases/0.0.3/$name" bs=1 seek=100 count=1 conv=notrunc 2>/dev/null
+byte=$(od -An -tu1 -j100 -N1 "$work/releases/0.0.3/$name" | tr -d ' ')
+printf "\\$(printf %o $(((byte + 1) % 256)))" | dd of="$work/releases/0.0.3/$name" bs=1 seek=100 count=1 conv=notrunc 2>/dev/null
+[ "$(od -An -tu1 -j100 -N1 "$work/releases/0.0.3/$name" | tr -d ' ')" != "$byte" ] || fail "the download could not be changed"
 run_installer >"$work/log" 2>&1 && fail "a damaged download was installed"
 grep -q "does not match the checksum" "$work/log" && [ "$(current)" = 0.0.2 ] && ! [ -e "$data/versions/0.0.3" ] || fail "damaged download"
 ! leftovers || fail "a damaged download left files"
