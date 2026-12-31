@@ -6,7 +6,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
-import { keysTest } from "./tmux-at";
+import { keysTest, windowsTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 /** A program that says each line it reads. */
@@ -71,7 +71,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"marks a paste as its program asked, follows Home's size, and gives the window its size back as Home ends",
 		async () => {
 			await using lab = new Lab();
@@ -114,7 +114,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes text, a paste and Enter in the order typed, also with the key that opens it, and leaves none of it in tmux's message log",
 		async () => {
 			await using lab = new Lab();
@@ -137,7 +137,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"goes in and back in one read, and gives Home what follows the back key in the same read, none of it to the pane",
 		async () => {
 			await using lab = new Lab();
@@ -176,7 +176,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives a window its size back only as Home left it: the owner's own size stays, and a window split meanwhile is sized no more",
 		async () => {
 			await using lab = new Lab();
@@ -240,7 +240,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"scrolls through the pane's history with the wheel, and gives the wheel to a program that asked for the mouse",
 		async () => {
 			await using lab = new Lab();
@@ -281,7 +281,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"comes back when the program ends while the user types, and what is typed reaches no other pane and does nothing in Home",
 		async () => {
 			await using lab = new Lab();
@@ -327,6 +327,32 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	it(
+		"opens no window on a tmux older than 3.3, and says in one line what it needs",
+		async () => {
+			await using lab = new Lab();
+			const real = Bun.which("tmux")!;
+			const bin = lab.path("bin");
+			fs.mkdirSync(bin);
+			// The tmux of the computer says it is 3.2a; it is the one on the PATH in every other way.
+			fs.writeFileSync(
+				`${bin}/tmux`,
+				`#!/bin/sh\nif [ "$1" = "-V" ]; then echo "tmux 3.2a"; exit 0; fi\nexec '${real}' "$@"\n`,
+				{ mode: 0o755 },
+			);
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "older", "--", "cat"]);
+			await using pty = new Pty(120, 30);
+			await using home = new Home(lab, pty, undefined, { PATH: `${bin}:${lab.env.PATH}` });
+			await home.listing("older");
+			pty.type("\r");
+			await until(() => pty.sees("needs tmux 3.3 or newer"), "what opening a window needs");
+			expect(home.inSidebar()).toBe(true);
+			// No client of Home's attached to the user's server, which tmux 3.2 could end.
+			expect((await lab.tmux(["list-clients", "-F", "#{client_control_mode}"])).trim()).toBe("");
+		},
+		TEST_MS,
+	);
+
+	windowsTest(
 		"comes back when the program ends in a pane that remain-on-exit keeps",
 		async () => {
 			await using lab = new Lab();
@@ -343,7 +369,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"runs the line when Enter and the back key come in one read, passes on text typed right before the back key, and goes in again at once with Enter after it",
 		async () => {
 			await using lab = new Lab();
@@ -369,7 +395,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives a click made while it opens to a program that asked for the mouse",
 		async () => {
 			await using lab = new Lab();
@@ -391,7 +417,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes the pane out of copy mode another client put it in, as typing q would, before what is typed",
 		async () => {
 			await using lab = new Lab();
@@ -416,7 +442,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps what is typed in a folder of its own, makes it again when it went, and comes back saying why once the runtime directory is gone",
 		async () => {
 			await using lab = new Lab();
@@ -447,7 +473,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"passes on nothing after typing that tmux could not read, which could run half a line",
 		async () => {
 			await using lab = new Lab();
@@ -487,7 +513,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"comes back at once from a stopped server, puts the pane away within the time tmux has to answer, and goes in again once the server goes on",
 		async () => {
 			await using lab = new Lab();
@@ -527,7 +553,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it.each(["another session stays", "the server stays without one"])(
+	windowsTest.each(["another session stays", "the server stays without one"])(
 		"leaves the server running when the session of an open pane ends while Home is held up, and %s",
 		async rest => {
 			await using lab = new Lab();
@@ -561,7 +587,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"leaves a policy its owner gives a window once a second Home gave the size back, while the first is still open",
 		async () => {
 			await using lab = new Lab();
@@ -592,7 +618,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"comes back when the server is killed",
 		async () => {
 			await using lab = new Lab();
@@ -608,7 +634,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lets two Homes show one window, each come back on its own, and gives the window its size back as the last to size it ends",
 		async () => {
 			await using lab = new Lab();
@@ -646,7 +672,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"leaves the window and focus of the user's own client as they were, and gives a split window back its size and layout",
 		async () => {
 			await using lab = new Lab();
@@ -719,7 +745,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps up on a terminal that takes 100 KB a second: ctrl+c reaches yes soon, and no backlog piles up",
 		async () => {
 			await using lab = new Lab();
@@ -754,7 +780,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives a window a Home sized its size before back once that Home is gone, and leaves one of a running Home",
 		async () => {
 			await using lab = new Lab();
@@ -778,7 +804,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes no window's size for a view of a program that is not there any more, from one that holds it",
 		async () => {
 			await using lab = new Lab();

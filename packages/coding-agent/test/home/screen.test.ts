@@ -2,7 +2,7 @@
  * What Home shows of an open pane against what tmux holds: for real programs and for generated output, after each
  * step, every cell of the screen (character, width, rendition) and the cursor, compared with `capture-pane -e`.
  */
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
@@ -16,7 +16,7 @@ import type { PaneRef } from "../../src/home/workspace";
 import { typedOf } from "../../src/ui/apps/home/window-screen";
 import { labEnv } from "./lab-env";
 import { ServerWatch } from "./server-watch";
-import { asCaptured } from "./tmux-at";
+import { windowsTest } from "./tmux-at";
 
 const COLUMNS = 100;
 const ROWS = 30;
@@ -162,7 +162,7 @@ interface Difference {
 
 function described(cell: CellData | undefined): string {
 	if (!cell) return "none";
-	const attrs = Object.entries(asCaptured(cell.attrs))
+	const attrs = Object.entries(cell.attrs)
 		.filter(([key, value]) => value && !(key.endsWith("Mode") && value === 0))
 		.map(([key, value]) => (value === true ? key : `${key}=${value}`))
 		.join(",");
@@ -310,7 +310,7 @@ async function program(name: string, command: readonly string[], steps: readonly
 const SEQUENCES = path.join(import.meta.dir, "fixtures", "sequences.ts");
 
 describe("an open pane shows what tmux shows", () => {
-	it(
+	windowsTest(
 		"for generated output",
 		async () => {
 			for (const seed of [1, 2, 3, 4]) {
@@ -324,7 +324,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for output that comes right behind pictures, as the room changes size again and again",
 		async () => {
 			const steps: Step[] = Array.from({ length: 6 }, (_, at) => [
@@ -344,7 +344,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for a shell whose long prompt is edited",
 		async () => {
 			const prompt = `\\[\\e[1;32m\\]${"long-prompt-".repeat(4)}\\[\\e[0m\\] \\w \\$ `;
@@ -388,7 +388,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for yes, ended with ctrl+c",
 		async () => {
 			await program(
@@ -410,7 +410,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for less, vi, nano, whiptail and watch",
 		async () => {
 			const lab = new Lab();
@@ -491,7 +491,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for htop",
 		async () => {
 			await program(
@@ -507,7 +507,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it.skipIf(!Bun.which("claude"))(
+	windowsTest.skipIf(!Bun.which("claude"))(
 		"for Claude Code without an account",
 		async () => {
 			await program("claude", ["claude"], [["wait", () => Bun.sleep(2_000)]], 5_000);
@@ -515,7 +515,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it.skipIf(!Bun.which("omp"))(
+	windowsTest.skipIf(!Bun.which("omp"))(
 		"for omp",
 		async () => {
 			await program("omp", ["omp"], [["wait", () => Bun.sleep(2_000)]], 5_000);
@@ -523,7 +523,7 @@ describe("an open pane shows what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it("adds up", () => {
+	windowsTest("adds up", () => {
 		expect(found.reduce((sum, one) => sum + one.differing, 0)).toBe(0);
 	});
 });

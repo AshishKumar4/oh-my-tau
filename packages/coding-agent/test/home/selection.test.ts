@@ -12,6 +12,7 @@ import type { OpenWindow, PaneRef, ShownPane, WindowLayout } from "../../src/hom
 import { PaneScreen, Selections } from "../../src/ui/apps/home/pane-screen";
 import { WindowScreen } from "../../src/ui/apps/home/window-screen";
 import { Home, Lab, Pty, showing, until } from "./lab";
+import { windowsTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 
@@ -125,7 +126,7 @@ async function opened(lab: Lab, program: string, cols = 60, rows = 20, rate?: nu
 }
 
 describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () => {
-	it(
+	windowsTest(
 		"copies a drag over a line wider than the pane as one line, and a wide character whole",
 		async () => {
 			await using lab = new Lab();
@@ -149,7 +150,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"selects a word with two clicks and its line with three, without the blanks after it",
 		async () => {
 			await using lab = new Lab();
@@ -168,7 +169,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"goes on into the history while the drag stays past the top edge",
 		async () => {
 			await using lab = new Lab();
@@ -192,7 +193,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"stays on its text while output moves it up the screen, and goes once its text changes",
 		async () => {
 			await using lab = new Lab();
@@ -221,7 +222,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives a program that asked for clicks its clicks, and selects with a drag, which it cannot use",
 		async () => {
 			await using lab = new Lab();
@@ -250,7 +251,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives a program that asked for drags the drag, and selects a block with Alt",
 		async () => {
 			await using lab = new Lab();
@@ -278,7 +279,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"gives a program that did not ask for the mouse nothing of it, and what is typed lets go of the selection",
 		async () => {
 			await using lab = new Lab();
@@ -298,7 +299,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"passes on what a program puts on the clipboard as tmux does: in its passthrough with allow-passthrough on",
 		async () => {
 			await using lab = new Lab();
@@ -440,7 +441,7 @@ describe.skipIf(!Bun.which("tmux"))("selecting in a terminal within Home", () =>
 		expect(copies).toEqual(["rm one.txt"]);
 	});
 
-	it(
+	windowsTest(
 		"draws a drag smoothly on a terminal that takes 100 KB a second",
 		async () => {
 			await using lab = new Lab();

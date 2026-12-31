@@ -7,7 +7,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { layoutText, parseLayout, tmuxResize } from "../../src/home/tmux-layout";
 import { Home, Lab, Pty, showing, until, windowState } from "./lab";
-import { keysTest } from "./tmux-at";
+import { keysTest, windowsTest } from "./tmux-at";
 
 const TEST_MS = 60_000;
 /** The prefix key of tmux, as the lab's server has it. */
@@ -48,7 +48,7 @@ const layoutOf = async (lab: Lab, target: string) =>
 	(await lab.tmux(["display-message", "-p", "-t", target, "#{window_layout}"])).trim();
 
 describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
-	it(
+	windowsTest(
 		"runs a key's script for the pane in view with the owner's client left on its window, all the while",
 		async () => {
 			await using lab = new Lab();
@@ -249,7 +249,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the layout the owner gave the panes elsewhere, across a click of the user's in Home, as Home leaves",
 		async () => {
 			await using lab = new Lab();
@@ -277,7 +277,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lays the owner's panes out as before again after an older Home gave back only the size of one that was killed",
 		async () => {
 			await using lab = new Lab();
@@ -313,7 +313,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes no picture after picture of a pane one column wide, nor of panes under a border line",
 		async () => {
 			await using lab = new Lab();
@@ -338,7 +338,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"takes no new picture of panes whose cells a change of the layout kept, as one zooms and back",
 		async () => {
 			await using lab = new Lab();
@@ -367,7 +367,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"stays in a window that another session lets go of, linked into its own",
 		async () => {
 			await using lab = new Lab();
@@ -387,7 +387,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the window's view of a program that hides its cursor where that program is, on its right",
 		async () => {
 			await using lab = new Lab();
@@ -460,7 +460,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"pastes right after the prefix while the keys are read, and Enter behind the paste goes after it",
 		async () => {
 			await using lab = new Lab();
@@ -572,7 +572,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the layout the owner gave the panes while a key's script ran, as Home leaves",
 		async () => {
 			await using lab = new Lab();
@@ -597,7 +597,7 @@ describe.skipIf(!Bun.which("tmux"))("the user's tmux keys within Home", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps the zoom as it lays the owner's panes out as before after an older Home gave back only the size",
 		async () => {
 			await using lab = new Lab();

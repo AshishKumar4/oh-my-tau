@@ -6,7 +6,7 @@
  */
 
 import type { ReadableStreamDefaultReader } from "node:stream/web";
-import { TIMEOUT_MS } from "./tmux-server";
+import { checkVersion, TIMEOUT_MS } from "./tmux-server";
 
 /** tmux's answer to one command. */
 export interface Reply {
@@ -93,8 +93,20 @@ export class TmuxControl {
 	#waiting: Timer | undefined;
 	#rest = new Uint8Array(0);
 
-	/** Starts `command`, a `tmux … -C attach-session …` with `env`. */
-	constructor(command: readonly string[], env: Record<string, string | undefined>, handlers: ControlHandlers) {
+	/**
+	 * Starts `command`, a `tmux … -C attach-session …` with `env`, once its tmux is one whose control mode cannot end
+	 * the server ({@link checkVersion}): every control client of ours begins here.
+	 */
+	static async start(
+		command: readonly string[],
+		env: Record<string, string | undefined>,
+		handlers: ControlHandlers,
+	): Promise<TmuxControl> {
+		await checkVersion(command[0]!);
+		return new TmuxControl(command, env, handlers);
+	}
+
+	private constructor(command: readonly string[], env: Record<string, string | undefined>, handlers: ControlHandlers) {
 		this.#handlers = handlers;
 		this.#child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		this.#reader = this.#child.stdout.getReader();

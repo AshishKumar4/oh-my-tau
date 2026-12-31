@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { BACK, Home, Lab, Pty, showing, until, windowState } from "./lab";
-import { keysTest } from "./tmux-at";
+import { keysTest, windowsTest } from "./tmux-at";
 
 /** The Home installed before this one, as it may still run in another terminal of the same PC. */
 const OLDER = [path.join(os.homedir(), ".bun", "bin", "omp")];
@@ -79,7 +79,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it.each(["SIGHUP", "SIGTERM"] as const)(
+	windowsTest.each(["SIGHUP", "SIGTERM"] as const)(
 		"gives a window its size back when the terminal goes away or Home is told to end: %s",
 		async signal => {
 			await using lab = new Lab();
@@ -96,7 +96,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lets the latest to go in size a window: an earlier Home only looks until it goes in again, and only the last gives the size back",
 		async () => {
 			await using lab = new Lab();
@@ -149,7 +149,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it.skipIf(!hasOlder)(
+	windowsTest.skipIf(!hasOlder)(
 		"shares a window with an older Home in either order: each keeps the size before both, and the window ends as it was",
 		async () => {
 			for (const olderFirst of [false, true]) {
@@ -226,7 +226,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		2 * TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"lets go of a window when the selection moves to what has none, or a search finds nothing",
 		async () => {
 			await using lab = new Lab();
@@ -244,7 +244,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"keeps a drag that leaves the pane on its edge for the program, and goes on",
 		async () => {
 			await using lab = new Lab();
@@ -289,7 +289,7 @@ describe.skipIf(!Bun.which("tmux"))("Home as a desktop app", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"shows all panes of a window, sizes it whole, and gives back its size and how its panes were laid out",
 		async () => {
 			await using lab = new Lab();

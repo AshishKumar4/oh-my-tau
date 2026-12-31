@@ -8,8 +8,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type CellAttributes, type CellData, Terminal } from "@oh-my-pi/pi-utils/vterm";
 import { columnsOf, tabsOf, writeCapture } from "../../src/home/tmux-picture";
-import { asCaptured } from "../home/tmux-at";
 import { ScreenEncoder, STYLES_AT_MOST } from "../../src/remote/screen";
+import { windowsTest } from "../home/tmux-at";
 import { type Cell, type Line, ScreenClient } from "./screen-client";
 import { CLI, type Frame, Frames, Home, Wire } from "./wire";
 
@@ -29,7 +29,7 @@ const SEQUENCES = path.join(import.meta.dir, "..", "home", "fixtures", "sequence
 
 /** The same cell to the eye and to a program reading it back: a blank is a blank, written or not. */
 function described(chars: string, width: number, attrs: Readonly<CellAttributes>): string {
-	const shown = Object.entries(asCaptured(attrs))
+	const shown = Object.entries(attrs)
 		.filter(([key, value]) => value && !(key.endsWith("Mode") && value === 0))
 		.map(([key, value]) => (value === true ? key : `${key}=${value}`))
 		.join(",");
@@ -217,7 +217,7 @@ const entered =
 		client.send([text(value), key("Enter")]);
 
 describe("a screen over the wire is what tmux shows", () => {
-	it(
+	windowsTest(
 		"for generated output, also with acknowledgements that come late",
 		async () => {
 			for (const [seed, ackMs] of [
@@ -236,7 +236,7 @@ describe("a screen over the wire is what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for a shell whose long prompt is edited, ls, wide characters and emoji",
 		async () => {
 			const prompt = `\\[\\e[1;32m\\]${"long-prompt-".repeat(4)}\\[\\e[0m\\] \\w \\$ `;
@@ -261,7 +261,7 @@ describe("a screen over the wire is what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for yes, also past the end of history, ended with ctrl+c",
 		async () => {
 			for (const ackMs of [0, 250])
@@ -284,7 +284,7 @@ describe("a screen over the wire is what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for clearing and resetting the screen as scroll-on-clear says, and scrolling a region past its height",
 		async () => {
 			const clear = entered("printf '\\033[H\\033[2J'");
@@ -391,7 +391,7 @@ describe("a screen over the wire is what tmux shows", () => {
 		expect(step.rows?.map(([y]) => y)).toEqual([0]);
 	});
 
-	it(
+	windowsTest(
 		"for less, vi, nano, whiptail and watch",
 		async () => {
 			const lines = Array.from(
@@ -444,7 +444,7 @@ describe("a screen over the wire is what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it(
+	windowsTest(
 		"for htop",
 		async () => {
 			await program(
@@ -460,7 +460,7 @@ describe("a screen over the wire is what tmux shows", () => {
 		TEST_MS,
 	);
 
-	it("adds up", () => {
+	windowsTest("adds up", () => {
 		expect(found.length).toBeGreaterThan(0);
 		expect(found.filter(one => one.differing > 0 || !one.cursor).map(one => `${one.program} ${one.step}`)).toEqual(
 			[],

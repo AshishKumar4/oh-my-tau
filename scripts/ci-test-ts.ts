@@ -672,7 +672,7 @@ async function runTestCommandsSequentially(
 async function runTestCommand(testCommand: TestCommand, junitPath: string, runs: CommandRun[]): Promise<void> {
 	const cwd = path.join(repoRoot, testCommand.cwd);
 	const renderedCommand = printCommandHeader(testCommand);
-	const env = buildChildEnv();
+	const env = buildChildEnv(path.dirname(junitPath));
 	const startedAt = performance.now();
 	try {
 		for (let attempt = 1; ; attempt++) {
@@ -739,9 +739,10 @@ async function runTestCommand(testCommand: TestCommand, junitPath: string, runs:
 // `JSAbortSignal::visitAdditionalChildrenInGCThread` reading a dead `reason`
 // cell), where no marker/concurrency knob applies. That residual crash is
 // handled by retrying crashed chunks in a fresh process (MAX_CHUNK_ATTEMPTS).
-function buildChildEnv(): Record<string, string | undefined> {
+function buildChildEnv(junitDir: string): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {
 		...Bun.env,
+		OMP_TEST_SKIPPED: skippedFileIn(junitDir),
 		GITHUB_ACTIONS: "",
 		...(Bun.env.GITHUB_ACTIONS === "true" ? { OMP_FORCE_RUST_TASKS: "1" } : {}),
 		PI_TEST_RUNTIME: "1",
@@ -1037,6 +1038,33 @@ function formatSlowTests(runs: CommandRun[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
+// Where the run's children tell of tests they skipped for what this machine
+// lacks (OMP_TEST_SKIPPED), one JSON line `{"why", "tests"}` per process; a
+// test helper writes it, such as the tmux one of the Home tests.
+function skippedFileIn(junitDir: string): string {
+	return path.join(junitDir, "skipped.jsonl");
+}
+
+// The tests the children skipped, summed by why: a warning at the end, and on
+// GitHub one on the run's page, so a green run says what it did not test. ""
+// when none was skipped.
+async function formatSkippedTests(junitDir: string): Promise<string> {
+	const file = Bun.file(skippedFileIn(junitDir));
+	if (!(await file.exists())) return "";
+	const tests = new Map<string, number>();
+	for (const line of (await file.text()).split("\n")) {
+		if (!line) continue;
+		const { why, tests: count } = JSON.parse(line) as { why: string; tests: number };
+		tests.set(why, (tests.get(why) ?? 0) + count);
+	}
+	const lines = [""];
+	for (const [why, count] of tests) {
+		lines.push(style.yellow(`⚠ ${count} test(s) skipped. ${why}`));
+		if (Bun.env.GITHUB_ACTIONS === "true") lines.push(`::warning title=${count} test(s) skipped::${why}`);
+	}
+	return `${lines.join("\n")}\n`;
+}
+
 // A single failing test pulled from a chunk's captured bun output: its
 // `file > test` identifier and the verbatim failure block bun printed for it
 // (source frame, `error:` line, received/expected) — the detail a developer
@@ -1131,7 +1159,7 @@ async function runTestCommandsInParallel(
 	junitDir: string,
 	runs: CommandRun[],
 ): Promise<void> {
-	const env = buildChildEnv();
+	const env = buildChildEnv(junitDir);
 	const queue = [...commands];
 	const failures: ChunkOutcome[] = [];
 	let completed = 0;
@@ -1370,6 +1398,7 @@ if (isDryRun) {
 		}
 	} finally {
 		await recordTimingHistory(runs);
+		process.stdout.write(await formatSkippedTests(junitDir));
 		await fs.rm(junitDir, { recursive: true, force: true });
 	}
 }

@@ -27,7 +27,6 @@ import { SIZED_BY, SIZER, WindowSize } from "./tmux-size";
 import {
 	ChangedError,
 	checkFolder,
-	checkVersion,
 	EndedError,
 	commandLine,
 	commandText,
@@ -524,7 +523,7 @@ export class TmuxWindow {
 		if (!binary) throw new Error(MISSING);
 		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
 		await checkFolder(this.target.server);
-		const runner = new TmuxControl(
+		const runner = await TmuxControl.start(
 			[
 				binary,
 				"-u",
@@ -646,7 +645,6 @@ export class TmuxWindow {
 	async #run(): Promise<void> {
 		const binary = $which("tmux");
 		if (!binary) throw new Error(MISSING);
-		await checkVersion(binary);
 		const { text: running, at: version } = await versionOf(binary);
 		// What the user's keys need that this tmux has not: typing goes on, and the prefix says so.
 		const missing = isFrom(version, KEYS_FROM)
@@ -693,7 +691,7 @@ export class TmuxWindow {
 		this.#layoutFrom(known, ownPanes);
 		// The folder of its socket, as tmux checks it by label, before Home attaches by the socket.
 		await checkFolder(target.server);
-		const control = new TmuxControl(
+		const control = await TmuxControl.start(
 			[
 				binary,
 				"-u",
