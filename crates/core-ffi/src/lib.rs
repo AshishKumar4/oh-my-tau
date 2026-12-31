@@ -21,6 +21,8 @@ uniffi::setup_scaffolding!();
 mod reading;
 mod terminal;
 
+use reading::{ReadRow, ReadTurn};
+
 // MARK: What the core keeps, as it crosses
 
 /// The arguments of a tool call: any JSON object, which crosses as its text.
@@ -553,25 +555,8 @@ impl From<conversation::State> for ConversationState {
 	}
 }
 
-/// Where a turn stands among the entries: its own, `count` of them from `first`, and later entries that are the
-/// results of its calls. The app builds a turn's work from these.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct TurnBounds {
-	/// The id of its first entry.
-	pub id: String,
-	pub first: u64,
-	pub count: u64,
-	pub results: Vec<u64>,
-}
-
 fn index(at: usize) -> u64 {
 	u64::try_from(at).expect("an index fits 64 bits")
-}
-
-impl From<omoi_core::turn::TurnBounds> for TurnBounds {
-	fn from(bounds: omoi_core::turn::TurnBounds) -> Self {
-		Self { id: bounds.id, first: index(bounds.first), count: index(bounds.count), results: bounds.results.into_iter().map(index).collect() }
-	}
 }
 
 /// What changed for the views, by kind.
@@ -607,14 +592,17 @@ pub enum Change {
 	Notices { notices: Vec<Notice> },
 	State { state: ConversationState },
 	NotTaken { changes: Vec<NotTaken> },
-	/// The turns from `from` on, in place of those there were; only these are built again.
-	Turns { from: u64, turns: Vec<TurnBounds> },
+	/// The turns from `from` on, in place of those there were.
+	Turns { from: u64, turns: Vec<ReadTurn> },
+	/// The rows of the list from `from` on, in place of those there were: from the first that is not as it was.
+	Rows { from: u64, rows: Vec<ReadRow> },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
 
-impl From<conversation::Change> for Change {
-	fn from(change: conversation::Change) -> Self {
+impl Change {
+	/// A change of the core as it crosses; turns cross as the core has them now.
+	fn of(change: conversation::Change, core: &conversation::Conversation) -> Self {
 		use conversation::Change as Core;
 		match change {
 			Core::Entries(entries) => Self::Entries { entries },
@@ -633,7 +621,8 @@ impl From<conversation::Change> for Change {
 			Core::Notices(notices) => Self::Notices { notices },
 			Core::State(state) => Self::State { state: state.into() },
 			Core::NotTaken(changes) => Self::NotTaken { changes: changes.into_iter().map(NotTaken::from).collect() },
-			Core::Turns { from, turns } => Self::Turns { from: index(from), turns: turns.into_iter().map(TurnBounds::from).collect() },
+			Core::Turns { from, .. } => Self::Turns { from: index(from), turns: core.turns()[from.min(core.turns().len())..].iter().map(ReadTurn::from).collect() },
+			Core::Rows { from, rows } => Self::Rows { from: index(from), rows: rows.iter().map(ReadRow::from).collect() },
 			Core::Answered { request, outcome } => Self::Answered { request, outcome },
 		}
 	}
@@ -697,7 +686,8 @@ pub struct Update {
 pub struct Opened {
 	pub state: ConversationState,
 	pub entries: Vec<Entry>,
-	pub turns: Vec<TurnBounds>,
+	pub turns: Vec<ReadTurn>,
+	pub rows: Vec<ReadRow>,
 	pub reply: Option<Reply>,
 	pub status: FollowStatus,
 	/// Every message of ours the conversation does not show yet.
@@ -744,7 +734,8 @@ impl Core {
 		let mut core = self.core();
 		act(&mut core);
 		let effects = core.effects().into_iter().map(Effect::from).collect();
-		Update { changes: core.changes().into_iter().map(Change::from).collect(), effects }
+		let changes = core.changes();
+		Update { changes: changes.into_iter().map(|change| Change::of(change, &core)).collect(), effects }
 	}
 }
 
@@ -761,7 +752,8 @@ impl Core {
 		Opened {
 			state: core.state().into(),
 			entries: core.entries().to_vec(),
-			turns: core.turn_bounds().iter().cloned().map(TurnBounds::from).collect(),
+			turns: core.turns().iter().map(ReadTurn::from).collect(),
+			rows: core.rows().iter().map(ReadRow::from).collect(),
 			reply: core.reply().cloned(),
 			status: core.status().clone(),
 			outbox: core.ours().into_iter().map(Pending::from).collect(),
