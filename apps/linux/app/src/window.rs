@@ -415,6 +415,8 @@ impl Window {
 	fn act(self: &Rc<Self>, entry: &Entry, act: Act) {
 		match act {
 			Act::Open => self.open(entry),
+			// One view of a conversation: two would write over each other's drafts.
+			Act::Beside | Act::Below if self.deck.shows(entry) => self.open(entry),
 			Act::Beside | Act::Below => {
 				let part = self.deck.split(if act == Act::Beside { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical });
 				self.deck.open_in(&part, entry);
@@ -429,7 +431,7 @@ impl Window {
 				let Some(session) = &entry.row.session else { return };
 				let (weak, computer, pid) = (Rc::downgrade(self), entry.computer.clone(), session.pid);
 				glib::spawn_future_local(async move {
-					if let (Err(failure), Some(window)) = (computer.call(pid, &omp_rpc::AbortCommand {}, false).await, weak.upgrade()) {
+					if let (Err(failure), Some(window)) = (computer.interrupt(pid).await, weak.upgrade()) {
 						window.toast(&failure.to_string());
 					}
 				});
@@ -465,6 +467,10 @@ impl Window {
 
 	/// The panel of what is new; it opens in the part that had the keys when it was asked for.
 	fn show_new(self: &Rc<Self>, kind: Kind) {
+		if self.computers.borrow().is_empty() {
+			self.toast("Add a computer in the preferences first.");
+			return self.show_preferences();
+		}
 		let part = self.deck.focused();
 		let showed = part.key();
 		let first = self.focused_computer();
@@ -600,11 +606,6 @@ impl Window {
 				computer.stop_listening(&listening);
 			}
 		});
-	}
-
-	fn toaster(&self) -> Rc<dyn Fn(String)> {
-		let toasts = self.toasts.clone();
-		Rc::new(move |text: String| toasts.add_toast(adw::Toast::builder().title(glib::markup_escape_text(&text)).timeout(6).build()))
 	}
 
 	fn find(self: &Rc<Self>) {

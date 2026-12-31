@@ -40,6 +40,8 @@ pub struct Chat {
 	changed: Observers<ChatChange>,
 	/// How many views show it.
 	on_screen: Cell<i32>,
+	/// Nothing was on its way after what it was told last.
+	was_settled: Cell<bool>,
 	/// Whether it worked when the views were last told: it decides which steps run and which turns fold.
 	working: Cell<bool>,
 	/// Who waits for the answer to the follow on its way.
@@ -52,7 +54,7 @@ impl Chat {
 	pub fn new(computer: Weak<Computer>, pid: i64, session_id: Option<String>, copy: LocalCopy) -> Rc<Chat> {
 		let found = session_id.as_deref().map_or(omoi_core::copy::Found::Nothing, |id| copy.conversation(id));
 		let conversation = RefCell::new(Conversation::new(pid, session_id, found));
-		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default() })
+		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), was_settled: Cell::new(true), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default() })
 	}
 
 	pub fn listen(&self, listener: impl Fn(&ChatChange) -> ControlFlow + 'static) {
@@ -81,6 +83,10 @@ impl Chat {
 
 	pub fn is_sending(&self) -> bool {
 		self.conversation.borrow().is_sending()
+	}
+
+	pub fn is_settled(&self) -> bool {
+		self.conversation.borrow().is_settled()
 	}
 
 	pub fn has_ended(&self) -> bool {
@@ -242,11 +248,8 @@ impl Chat {
 		self.emit(ChatChange::Draft);
 	}
 
-	/// What waits goes out, one message after another, each written down before it goes; unless the session is only
-	/// read, which would refuse them for good: they wait until it takes them.
+	/// What waits goes out, one message after another, each written down before it goes.
 	pub(crate) fn deliver(self: &Rc<Self>) {
-		let takes = self.computer().is_some_and(|computer| computer.session_info(self.pid()).is_some_and(|session| session.controllable));
-		self.conversation.borrow_mut().set_takes_messages(takes);
 		self.pump();
 	}
 
@@ -254,7 +257,9 @@ impl Chat {
 	/// answer in the order it is read among the frames, wakes it after a while; then tells the views what changed. A chat
 	/// that has sent all it had is let go, unless a view shows it.
 	fn pump(self: &Rc<Self>) {
-		let was_settled = self.conversation.borrow().is_settled();
+		// Unless the session is only read, which would refuse messages for good: they wait until it takes them.
+		let takes = self.computer().is_some_and(|computer| computer.takes_messages(self.pid()));
+		self.conversation.borrow_mut().set_takes_messages(takes);
 		loop {
 			let effects = self.conversation.borrow_mut().effects();
 			if effects.is_empty() {
@@ -312,12 +317,14 @@ impl Chat {
 				let _ = done.send(());
 			}
 		}
-		if !was_settled
-			&& self.conversation.borrow().is_settled()
+		let is_settled = self.conversation.borrow().is_settled();
+		if is_settled
+			&& !self.was_settled.replace(is_settled)
 			&& let Some(computer) = self.computer()
 		{
 			computer.let_go(self);
 		}
+		self.was_settled.set(is_settled);
 	}
 
 	/// Tells the views what changed, as they take it: the rows, what lives around them, where it stands.

@@ -408,6 +408,36 @@ impl AddPage {
 		button
 	}
 
+	/// A field and the button that sends what is in it: a key or a code goes out once, and stays nowhere here, also when
+	/// the page is left before.
+	fn take_text(self: &Rc<Self>, field: &gtk::Editable, label: &str, allow_empty: bool, send: impl Fn(&Rc<Self>, String, &gtk::Button) + 'static) {
+		self.column.append(field);
+		let typed = field.downgrade();
+		let button = self.button(label, move |add, button| {
+			let Some(field) = typed.upgrade() else { return };
+			let text = field.text().trim().to_owned();
+			field.set_text("");
+			button.set_sensitive(false);
+			send(add, text, button);
+		});
+		button.set_sensitive(allow_empty);
+		let sends = button.downgrade();
+		field.connect_changed(move |field| {
+			if let Some(button) = sends.upgrade() {
+				button.set_sensitive(allow_empty || !field.text().trim().is_empty());
+			}
+		});
+		let sends = button.downgrade();
+		field.connect_local("activate", false, move |_| {
+			if let Some(button) = sends.upgrade().filter(|button| button.is_sensitive()) {
+				button.emit_clicked();
+			}
+			None
+		});
+		field.connect_unmap(|field| field.set_text(""));
+		field.grab_focus();
+	}
+
 	/// How it is added, and what it puts at risk.
 	fn show_start(self: &Rc<Self>, problem: Option<&str>) {
 		self.clear();
@@ -431,20 +461,8 @@ impl AddPage {
 			self.column.append(&ways);
 		}
 		if self.by_key.get() {
-			let field = gtk::PasswordEntry::builder().placeholder_text("Paste the key").show_peek_icon(true).build();
-			self.column.append(&field);
-			let button = self.button("Add the key", {
-				let field = field.clone();
-				move |add, button| {
-					let key = field.text().trim().to_owned();
-					// A key is sent once, and kept nowhere here.
-					field.set_text("");
-					add.begin(Some(key), button);
-				}
-			});
-			button.set_sensitive(false);
-			field.connect_changed(move |field| button.set_sensitive(!field.text().trim().is_empty()));
-			field.grab_focus();
+			let field = gtk::PasswordEntry::builder().placeholder_text("Paste the key").show_peek_icon(true).build().upcast();
+			self.take_text(&field, "Add the key", false, |add, key, button| add.begin(Some(key), button));
 		} else if let Some(warning) = &self.provider.warning {
 			self.text("At your own risk", &["warning", "heading"]);
 			self.text(warning, &[]);
@@ -543,22 +561,12 @@ impl AddPage {
 			return;
 		}
 		let placeholder = step.placeholder.as_deref().unwrap_or("Code or address");
-		let field: gtk::Editable = if step.secret {
-			gtk::PasswordEntry::builder().placeholder_text(placeholder).build().upcast()
+		// A code signs in as the user while it is fresh: hidden as a key is.
+		let field: gtk::Editable = if step.secret || step.kind == StepKind::Paste {
+			gtk::PasswordEntry::builder().placeholder_text(placeholder).show_peek_icon(true).build().upcast()
 		} else {
 			gtk::Entry::builder().placeholder_text(placeholder).build().upcast()
 		};
-		self.column.append(&field);
-		let button = self.button("Go on", {
-			let field = field.clone();
-			move |_, button| {
-				button.set_sensitive(false);
-				reply(field.text().trim().to_owned());
-			}
-		});
-		let allow_empty = step.allow_empty;
-		button.set_sensitive(allow_empty);
-		field.connect_changed(move |field| button.set_sensitive(allow_empty || !field.text().trim().is_empty()));
-		field.grab_focus();
+		self.take_text(&field, "Go on", step.allow_empty, move |_, text, _| reply(text));
 	}
 }

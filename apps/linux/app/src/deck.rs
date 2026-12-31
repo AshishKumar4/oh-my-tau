@@ -221,8 +221,10 @@ impl Part {
 		let drop = gtk::DropTarget::new(Dragged::static_type(), gdk::DragAction::COPY);
 		// Before what the part shows: a message field or a terminal takes other drops, not these.
 		drop.set_propagation_phase(gtk::PropagationPhase::Capture);
-		let (shown, room) = (hint.clone(), over.clone());
+		// Held weakly: what hears the drop belongs to the part's own room.
+		let (shown, room) = (hint.clone(), over.downgrade());
 		drop.connect_motion(move |_, x, y| {
+			let Some(room) = room.upgrade() else { return gdk::DragAction::empty() };
 			let (width, height) = (f64::from(room.width()), f64::from(room.height()));
 			let (across, down) = (room.width() / 2, room.height() / 2);
 			let [start, end, top, bottom] = match Side::of(x, y, width, height) {
@@ -241,10 +243,10 @@ impl Part {
 		});
 		let shown = hint.clone();
 		drop.connect_leave(move |_| shown.set_visible(false));
-		let (weak_deck, weak_part, room) = (Rc::downgrade(deck), Rc::downgrade(&part), over.clone());
+		let (weak_deck, weak_part, room) = (Rc::downgrade(deck), Rc::downgrade(&part), over.downgrade());
 		drop.connect_drop(move |_, value, x, y| {
 			hint.set_visible(false);
-			let (Some(deck), Some(part), Ok(Dragged(key))) = (weak_deck.upgrade(), weak_part.upgrade(), value.get::<Dragged>()) else { return false };
+			let (Some(deck), Some(part), Some(room), Ok(Dragged(key))) = (weak_deck.upgrade(), weak_part.upgrade(), room.upgrade(), value.get::<Dragged>()) else { return false };
 			let side = Side::of(x, y, f64::from(room.width()), f64::from(room.height()));
 			// Once the drop is over: the part it came from can go with it.
 			glib::idle_add_local_once(move || deck.drop(&part, side, &key));
@@ -691,9 +693,17 @@ impl Deck {
 		}
 	}
 
+	fn part_of(&self, entry: &Entry) -> Option<Rc<Part>> {
+		self.parts().into_iter().find(|part| part.key().as_deref() == Some(entry.key().as_str()))
+	}
+
+	pub fn shows(&self, entry: &Entry) -> bool {
+		self.part_of(entry).is_some()
+	}
+
 	/// Shows the entry in the focused part, or focuses the part that shows it already.
 	pub fn open(self: &Rc<Self>, entry: &Entry) {
-		if let Some(part) = self.parts().into_iter().find(|part| part.key().as_deref() == Some(entry.key().as_str())) {
+		if let Some(part) = self.part_of(entry) {
 			self.focus(&part, true);
 			return;
 		}
@@ -704,8 +714,11 @@ impl Deck {
 		part.focus_content();
 	}
 
-	/// Shows the entry in this part, which may not be the one with the keys.
+	/// Shows the entry in this part, which may not be the one with the keys, unless another one shows it already.
 	pub fn open_in(self: &Rc<Self>, part: &Rc<Part>, entry: &Entry) {
+		if self.shows(entry) {
+			return self.open(entry);
+		}
 		part.show(entry, false, Arrival::default(), self);
 		self.heads();
 		if Rc::ptr_eq(part, &self.focused()) {

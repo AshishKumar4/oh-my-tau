@@ -734,6 +734,12 @@ impl ConversationView {
 		}
 		let (chat, weak) = (self.chat.clone(), Rc::downgrade(self));
 		glib::spawn_future_local(async move {
+			// The agent took it already: nothing goes, and the words are the user's to send.
+			let is_late = !chat.conversation.borrow().can_edit(&id);
+			if let Some(view) = weak.upgrade().filter(|_| is_late) {
+				view.changing.take();
+				return view.too_late(&text);
+			}
 			let outcome = chat.edit(&id, text).await;
 			let Some(view) = weak.upgrade() else { return };
 			// The conversation holds a change that went, and gives back what did not take; one refused before it went is still
@@ -768,10 +774,16 @@ impl ConversationView {
 		}
 		let Some(change) = self.changing.take() else { return };
 		let text = change.text();
-		if !text.is_empty() && text != change.before.trim() {
-			self.chat.put_in_field(&text, Vec::new());
-			(self.toast)("Too late: your change is in the message field.".into());
+		if text.is_empty() || text == change.before.trim() {
+			self.given_back.set(Some(Instant::now()));
+			return self.close_change();
 		}
+		self.too_late(&text);
+	}
+
+	fn too_late(self: &Rc<Self>, text: &str) {
+		self.chat.put_in_field(text, Vec::new());
+		(self.toast)("Too late: your change is in the message field.".into());
 		self.given_back.set(Some(Instant::now()));
 		self.close_change();
 	}
@@ -1124,9 +1136,9 @@ impl ConversationView {
 		// The comment is on this conversation, whichever one the view shows when it is added.
 		let key = self.draft_key.borrow().clone();
 		let write = {
-			let (weak, field, popover) = (Rc::downgrade(self), field.clone(), popover.downgrade());
+			let (weak, field, popover) = (Rc::downgrade(self), field.downgrade(), popover.downgrade());
 			Rc::new(move || {
-				let text = field.text().to_string();
+				let text = field.upgrade().map(|field| field.text().to_string()).unwrap_or_default();
 				let (Some(view), Some(popover), false) = (weak.upgrade(), popover.upgrade(), text.trim().is_empty()) else { return };
 				let passage = Passage { kind: kind.to_owned(), text: shown.clone() };
 				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(glib::uuid_string_random().into(), range.clone(), &shown, text));

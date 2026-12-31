@@ -115,8 +115,9 @@ pub struct Computer {
 	told: RefCell<HashMap<String, f64>>,
 	started: f64,
 	chats: RefCell<HashMap<i64, Rc<Chat>>>,
-	/// Where a session went on that was resumed in another process.
-	successors: RefCell<HashMap<i64, i64>>,
+	/// Where a session went on that was resumed in another process, and its conversation: only while no other conversation
+	/// runs under the old number.
+	successors: RefCell<HashMap<i64, (i64, String)>>,
 	/// The conversation whose copy is brought up to date right now.
 	warmed: RefCell<Option<Rc<Chat>>>,
 	/// What the user wrote and has not sent, by conversation.
@@ -233,6 +234,21 @@ impl Computer {
 		let mut list: Vec<HubSession> = self.sessions.borrow().values().cloned().collect();
 		list.sort_by(|a, b| b.since.total_cmp(&a.since).then(b.pid.cmp(&a.pid)));
 		list
+	}
+
+	/// Whether a session takes messages; one that is only read would refuse them for good.
+	pub fn takes_messages(&self, pid: i64) -> bool {
+		self.sessions.borrow().get(&pid).is_some_and(|session| session.controllable)
+	}
+
+	/// Stops what a session does, also one that nothing shows: a command goes only to an open session.
+	pub async fn interrupt(&self, pid: i64) -> Result<(), Failure> {
+		let is_open = |computer: &Computer| computer.chats.borrow().contains_key(&pid);
+		let stopped = self.call(pid, &omp_rpc::AbortCommand {}, !is_open(self)).await;
+		if !is_open(self) {
+			self.send(wire::close(pid));
+		}
+		stopped
 	}
 
 	pub fn session_info(&self, pid: i64) -> Option<HubSession> {
@@ -724,6 +740,8 @@ impl Computer {
 			return;
 		}
 		change.apply(&mut self.sessions.borrow_mut());
+		// A number used again by another conversation is that one's.
+		self.successors.borrow_mut().retain(|pid, (_, conversation)| self.sessions.borrow().get(pid).is_none_or(|session| session.session_id.as_ref() == Some(conversation)));
 		if !self.is_current.get() {
 			self.is_current.set(true);
 			self.warm();
@@ -833,7 +851,7 @@ impl Computer {
 	fn current(&self, pid: i64) -> i64 {
 		let successors = self.successors.borrow();
 		let mut pid = pid;
-		while let Some(next) = successors.get(&pid) {
+		while let Some((next, _)) = successors.get(&pid) {
 			pid = *next;
 		}
 		pid
@@ -862,7 +880,7 @@ impl Computer {
 		chat
 	}
 
-	/// A view of it closed. It is followed until what waits to be sent has gone out.
+	/// A view of it closed. It is followed until all it asked for is answered and all that waits to be sent has gone out.
 	pub fn put_away(&self, chat: &Rc<Chat>) {
 		chat.shown(-1);
 		self.let_go(chat);
@@ -870,7 +888,7 @@ impl Computer {
 
 	pub fn let_go(&self, chat: &Rc<Chat>) {
 		let pid = chat.pid();
-		if chat.is_on_screen() || chat.is_sending() || !self.chats.borrow().get(&pid).is_some_and(|open| Rc::ptr_eq(open, chat)) {
+		if chat.is_on_screen() || !chat.is_settled() || !self.chats.borrow().get(&pid).is_some_and(|open| Rc::ptr_eq(open, chat)) {
 			return;
 		}
 		chat.save();
@@ -931,12 +949,12 @@ impl Computer {
 			}
 			return;
 		}
-		let next = chat.session_id().and_then(|id| self.sessions.borrow().values().find(|session| session.session_id.as_deref() == Some(id.as_str())).map(|session| session.pid));
+		let next = chat.session_id().and_then(|id| self.sessions.borrow().values().find(|session| session.session_id.as_ref() == Some(&id)).map(|session| (session.pid, id.clone())));
 		match next {
-			Some(next) if !self.chats.borrow().contains_key(&next) => {
+			Some((next, id)) if !self.chats.borrow().contains_key(&next) => {
 				self.chats.borrow_mut().remove(&pid);
 				self.chats.borrow_mut().insert(next, chat.clone());
-				self.successors.borrow_mut().insert(pid, next);
+				self.successors.borrow_mut().insert(pid, (next, id));
 				self.successors.borrow_mut().remove(&next);
 				chat.moved_to(next);
 				self.follow(chat, 0);
@@ -1032,7 +1050,7 @@ impl Computer {
 				if computer.chats.borrow().contains_key(&session.pid) {
 					continue;
 				}
-				if kept.is_sending() && kept.is_current() {
+				if !kept.is_settled() && kept.is_current() {
 					computer.chats.borrow_mut().insert(session.pid, kept);
 				} else {
 					computer.settle(session.pid);

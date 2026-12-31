@@ -46,11 +46,16 @@ impl What {
 		}
 	}
 
-	/// Whether the computer still lists exactly that.
+	/// Whether the computer still lists exactly that. A session that began in the shell of a terminal meanwhile leaves its
+	/// panes and their processes as they were: the window is that session's now.
 	fn lives_on(&self, entry: &Entry) -> bool {
 		match self {
 			What::Session { pid, session_id } => entry.computer.sessions().iter().any(|session| session.pid == *pid && session.session_id.as_ref() == Some(session_id)),
-			What::Terminal { id, panes: closed } => entry.computer.terminals().iter().any(|terminal| terminal.id == *id && panes(terminal) == *closed),
+			What::Terminal { id, panes: closed } => {
+				let sessions = entry.computer.sessions();
+				let is_a_session = |terminal: &Terminal| terminal.panes.iter().any(|pane| sessions.iter().any(|session| session.tty.as_ref() == Some(&pane.tty)));
+				entry.computer.terminals().iter().any(|terminal| terminal.id == *id && panes(terminal) == *closed && !is_a_session(terminal))
+			}
 		}
 	}
 }

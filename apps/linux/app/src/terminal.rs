@@ -857,9 +857,7 @@ impl TerminalView {
 				(self.around.say)(format!("{key}: This pane is the only one."));
 				return;
 			}
-			// One command on the pane that stays: the computer runs it only while that pane runs what was shown, so the
-			// others are never closed for a pane that is gone.
-			Closing::Others => ("Close the other panes?", "What runs in them ends. This pane stays.", vec![Request::Terminal(TerminalAct::Command { pane, command: "kill-pane -a".into() })]),
+			Closing::Others => ("Close the other panes?", "What runs in them ends. This pane stays.", vec![Request::Terminal(TerminalAct::CloseOthers { terminal: id, panes: shown, keep: pane.id })]),
 			Closing::Respawn(command) => ("Start this pane again?", "What runs in it now ends.", vec![Request::Terminal(TerminalAct::Command { pane, command })]),
 			Closing::AsWritten(command) => {
 				let heading = format!("Run “{command}”?");

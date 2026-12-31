@@ -268,6 +268,8 @@ pub enum TerminalAct {
 	Rename { terminal: String, name: String },
 	/// Only while it has exactly these panes, each still with its process.
 	Close { terminal: String, panes: Vec<PaneRef> },
+	/// All of its panes but `keep`, only while it has exactly these, each still with its process.
+	CloseOthers { terminal: String, panes: Vec<PaneRef>, keep: String },
 	/// One tmux command on that pane, through the view open on it; the computer puts in the target.
 	Command { pane: PaneRef, command: String },
 	/// The prefix and key table of the tmux server of `terminal`.
