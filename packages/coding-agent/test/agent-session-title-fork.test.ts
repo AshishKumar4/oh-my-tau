@@ -336,9 +336,10 @@ describe("AgentSession auto-titling", () => {
 		expect(setSessionName).not.toHaveBeenCalled();
 		expect(target.sessionName).toBeUndefined();
 
+		const titled = nextTitle(target);
 		replies[1]!.resolve(assistantMessage("<title>replacement session</title>"));
 		expect(await generateTitle.mock.results[1]?.value).toBe("replacement session");
-		await setSessionName.mock.results[0]?.value;
+		await titled;
 		expect(target.sessionName).toBe("replacement session");
 	});
 

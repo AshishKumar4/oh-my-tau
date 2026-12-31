@@ -163,7 +163,7 @@ try {
 	// that followed it into its leaf moves into a group of its own with its tree (the worker it started); one that runs
 	// anywhere else (a session that moved into a scope of its own) is left there.
 	let again: object | undefined;
-	if (call === "enter") {
+	if (entry === "entered") {
 		const scopeDir = `/sys/fs/cgroup${cgroup.slice(0, cgroup.lastIndexOf("/"))}`;
 		fs.mkdirSync(`${scopeDir}/elsewhere`);
 		fs.writeFileSync(`${scopeDir}/elsewhere/cgroup.procs`, String(away.pid));
