@@ -1688,3 +1688,52 @@ fn what_is_written_goes_only_where_it_was_written_for() {
 	assert!(conversation.send_for("b", id(), "for b".into(), vec![], false).is_ok());
 	assert_eq!(texts(&conversation), ["for b"]);
 }
+
+// MARK: Rows
+
+/// The rows the apps show are the Mac's rule over the turns, whatever came how: a snapshot, entries one by one, an entry
+/// written again, the work starting and stopping, a page above. Each change of them is told from the first row that is
+/// not as it was: the rows above it are those there were, and the app that puts the told rows in place has the rows.
+#[test]
+fn the_rows_are_told_from_the_first_that_changed() {
+	let all: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/reading/conversation.json")).expect("the fixture")).expect("entries");
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let mut shown: Vec<Row> = Vec::new();
+	let mut check = |conversation: &mut Conversation, working: bool| {
+		for change in conversation.changes() {
+			if let Change::Rows { from, rows } = change {
+				assert!(shown[..from.min(shown.len())] == conversation.rows()[..from.min(shown.len())], "a row above {from} changed");
+				shown.truncate(from);
+				shown.extend(rows);
+			}
+		}
+		let entries: Vec<Entry> = conversation.entries().to_vec();
+		assert_eq!(conversation.rows(), Row::phases(&Turn::turns(&entries), working).as_slice());
+		assert_eq!(shown, conversation.rows());
+	};
+	// A page of the later half first, then the earlier half above it.
+	let half = all.len() / 2;
+	app.receive(&mut conversation, snapshot(all[half..half + 4].to_vec(), true, true, json!({"sessionId": "a"})));
+	check(&mut conversation, false);
+	for entry_json in &all[half + 4..] {
+		app.receive(&mut conversation, entry(entry_json.clone()));
+		check(&mut conversation, false);
+	}
+	// It works: the last turn's thoughts are the newest, and all it says shows; then it stops.
+	app.receive(&mut conversation, status(json!({"working": true})));
+	check(&mut conversation, true);
+	app.receive(&mut conversation, status(json!({"working": false})));
+	check(&mut conversation, false);
+	// An entry written again, in place.
+	let mut again = all[all.len() - 2].clone();
+	again["message"]["content"] = json!([{"type": "text", "text": "Said otherwise."}]);
+	app.receive(&mut conversation, entry(again));
+	check(&mut conversation, false);
+	let page = json!({"entries": all[..half].to_vec(), "hasMore": false, "leafId": null});
+	conversation.load_older(Some("page".into()));
+	app.run(&mut conversation);
+	app.answer(&mut conversation, Ok(page));
+	check(&mut conversation, false);
+	assert_eq!(conversation.entries().len(), all.len(), "the page above came");
+}

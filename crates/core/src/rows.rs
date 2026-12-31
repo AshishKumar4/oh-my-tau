@@ -32,14 +32,12 @@ impl Row {
 	/// - `is_working`: a step without a result is running, if it is one of the last turn.
 	pub fn phases(turns: &[Turn], is_working: bool) -> Vec<Row> {
 		let last = turns.last().map(|turn| turn.id.as_str());
-		let mut rows = Vec::new();
-		for turn in turns {
-			if let Some(prompt) = &turn.prompt {
-				rows.push(Row::Prompt { id: turn.id.clone(), prompt: prompt.clone() });
-			}
-			rows.extend(phases(&turn.work, is_working && Some(turn.id.as_str()) == last));
-		}
-		rows
+		turns.iter().flat_map(|turn| Row::of_turn(turn, is_working && Some(turn.id.as_str()) == last)).collect()
+	}
+
+	/// The rows of one turn: its prompt, then its work in phases; `is_running` while it is the last and works.
+	pub fn of_turn(turn: &Turn, is_running: bool) -> Vec<Row> {
+		turn.prompt.iter().map(|prompt| Row::Prompt { id: turn.id.clone(), prompt: prompt.clone() }).chain(phases(&turn.work, is_running)).collect()
 	}
 
 	/// The rows of every turn with the earlier ones folded down to their answers, as the Linux app shows them: a folded
@@ -125,7 +123,7 @@ fn passing(work: &[Work]) -> HashSet<&str> {
 		return HashSet::new();
 	}
 	let mut earlier = said[..said.len() - 1].to_vec();
-	earlier.sort_by(|a, b| b.1.cmp(&a.1));
+	earlier.sort_by_key(|(_, length)| std::cmp::Reverse(*length));
 	earlier.into_iter().skip(said.len().div_ceil(5)).filter(|(_, length)| *length < 400).map(|(id, _)| id).collect()
 }
 

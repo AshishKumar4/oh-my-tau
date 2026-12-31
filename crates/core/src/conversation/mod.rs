@@ -7,7 +7,6 @@ mod sending;
 #[cfg(test)]
 mod tests;
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use omp_rpc::{
@@ -21,6 +20,7 @@ use serde_json::{Map, Value};
 pub use self::sending::{EditError, InLine, Ours};
 use crate::copy::{ENTRIES, Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled};
 use crate::entry::Entry;
+use crate::rows::Row;
 use crate::turn::{Turn, TurnBounds, Turns};
 
 /// Why a command did not run.
@@ -220,6 +220,8 @@ pub enum Change {
 	/// The turns from `from` on, in place of those there were: after each change of the entries, from the first turn
 	/// that changed. An app that builds turns itself builds these again, and no others.
 	Turns { from: usize, turns: Vec<TurnBounds> },
+	/// The rows of the list from `from` on, in place of those there were: from the first row that is not as it was.
+	Rows { from: usize, rows: Vec<Row> },
 	/// What the app asked for under `request` ended so: told once for each request.
 	Answered { request: String, outcome: Outcome },
 }
@@ -358,8 +360,11 @@ pub struct Conversation {
 	/// conversation.
 	pub folder: Option<String>,
 	entries: Vec<Entry>,
-	/// Built when asked, once for each version of the entries.
-	turns: OnceCell<Vec<Turn>>,
+	/// The turns, each built again only when it changed.
+	turns: Vec<Turn>,
+	/// The rows of the list, as the apps show them, and where the rows of each turn begin.
+	rows: Vec<Row>,
+	row_starts: Vec<usize>,
 	/// Where each turn stands among the entries.
 	turn_bounds: Turns,
 	has_more: bool,
@@ -472,7 +477,9 @@ impl Conversation {
 		Conversation {
 			pid,
 			folder: None,
-			turns: OnceCell::new(),
+			turns: Vec::new(),
+			rows: Vec::new(),
+			row_starts: Vec::new(),
 			turn_bounds: Turns::of(&kept.entries),
 			entries: kept.entries,
 			has_more: kept.has_more,
@@ -543,7 +550,12 @@ impl Conversation {
 
 	/// What the conversation shows. The running reply is not in it, so a new word redraws only that.
 	pub fn turns(&self) -> &[Turn] {
-		self.turns.get_or_init(|| Turn::turns(&self.entries))
+		&self.turns
+	}
+
+	/// The rows of the list, as the apps show them (Mac's rule: `Row::phases`).
+	pub fn rows(&self) -> &[Row] {
+		&self.rows
 	}
 
 	pub fn reply(&self) -> Option<&Reply> {
@@ -1079,13 +1091,38 @@ impl Conversation {
 	/// The entries, of which those from `changed` on are new or other than they were.
 	fn set_entries(&mut self, entries: Vec<Entry>, changed: usize) {
 		self.entries = entries;
-		self.turns = OnceCell::new();
 		// The turns lose what changed, take it again, and those that changed on the way are told.
 		let taken_back = self.turn_bounds.take_back(changed);
 		let added = self.entries[changed..].iter().map(|entry| self.turn_bounds.add(entry)).min();
 		if let Some(from) = taken_back.into_iter().chain(added).min() {
-			self.changes.push(Change::Turns { from, turns: self.turn_bounds.bounds()[from..].to_vec() });
+			let bounds = &self.turn_bounds.bounds()[from..];
+			self.turns.truncate(from);
+			self.turns.extend(bounds.iter().map(|bounds| Turn::at(bounds, &self.entries)));
+			self.changes.push(Change::Turns { from, turns: bounds.to_vec() });
+			self.relist(from);
 		}
+	}
+
+	/// The rows of the turns from `from` on are made again; what differs from them is told, from the first row that
+	/// differs: a row above it is never made anew, and one made again the same is not told.
+	fn relist(&mut self, from: usize) {
+		let first = self.row_starts.get(from).copied().unwrap_or(self.rows.len());
+		let working = self.is_working();
+		let last = self.turns.len().checked_sub(1);
+		let mut rows = Vec::new();
+		self.row_starts.truncate(from);
+		for (at, turn) in self.turns.iter().enumerate().skip(from) {
+			self.row_starts.push(first + rows.len());
+			rows.extend(Row::of_turn(turn, working && Some(at) == last));
+		}
+		let same = self.rows[first..].iter().zip(&rows).take_while(|(was, now)| was == now).count();
+		if same == rows.len() && first + same == self.rows.len() {
+			return;
+		}
+		let told: Vec<Row> = rows.split_off(same);
+		self.rows.truncate(first + same);
+		self.rows.extend(told.iter().cloned());
+		self.changes.push(Change::Rows { from: first + same, rows: told });
 	}
 
 	pub fn turn_bounds(&self) -> &[TurnBounds] {
@@ -1177,7 +1214,14 @@ impl Conversation {
 		match serde_json::from_value::<FollowStatus>(Value::Object(self.fields.clone())) {
 			Ok(status) if status != self.status => {
 				self.changes.push(Change::Status(Box::new(status.clone())));
+				let was_working = self.is_working();
 				self.status = status;
+				// While a turn runs all it says shows: its rows are made again when that changes.
+				if self.is_working() != was_working
+					&& let Some(last) = self.turns.len().checked_sub(1)
+				{
+					self.relist(last);
+				}
 			}
 			_ => {}
 		}

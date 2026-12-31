@@ -187,6 +187,20 @@ impl Turn {
 		self.work.iter().filter_map(|item| if let Work::Step(step) = item { Some(step) } else { None })
 	}
 
+	/// The turn that stands at `bounds`: its own entries, and the results of its calls that came in later turns. The
+	/// same as `turns` makes of all of them, for this one alone.
+	pub fn at(bounds: &TurnBounds, entries: &[Entry]) -> Turn {
+		let mut turn = Turn::turns(&entries[bounds.first..bounds.first + bounds.count]).into_iter().next().expect("a turn has its first entry");
+		for &at in &bounds.results {
+			let result = &entries[at];
+			let Some(call) = result.message.as_ref().and_then(|message| message.tool_call_id.as_deref()) else { continue };
+			if let Some(Work::Step(step)) = turn.work.iter_mut().rev().find(|item| matches!(item, Work::Step(step) if step.call == call)) {
+				step.end(result);
+			}
+		}
+		turn
+	}
+
 	pub fn turns(entries: &[Entry]) -> Vec<Turn> {
 		// Where the last call of each number stands: a result belongs to the call before it.
 		let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
