@@ -44,8 +44,11 @@ interface PageSize {
 const NEWEST: PageSize = { messages: 12, words: 12, chars: 160_000, steps: 12, whole: 12, farthest: 3_000 };
 /** Read ahead of a reader on their way up. */
 const OLDER: PageSize = { messages: 24, words: 24, chars: 160_000, steps: 0, whole: 0, farthest: 3_000 };
-/** What came since a client looked last: what does not fit takes the place of all it has, and of where they read. */
-const SINCE: PageSize = { messages: 200, words: 0, chars: 240_000, steps: 12, whole: 12, farthest: 6_000 };
+/**
+ * What came since a client looked last. Where it does not fit, the client has been away for long: the newest page takes
+ * the place of all it has, as when it opens the conversation anew, and no more than that travels.
+ */
+const SINCE: PageSize = { messages: 60, words: 0, chars: 120_000, steps: 12, whole: 12, farthest: 6_000 };
 /** The steps of a stretch, as their lines: the last of them where there are many, the rest again a stretch. */
 const STEPS: PageSize = {
 	messages: Number.POSITIVE_INFINITY,
@@ -177,10 +180,12 @@ export class Transcript {
 		});
 	}
 
-	#newest({ after, tallies }: { after?: string; tallies?: boolean }): Promise<TranscriptPage> {
-		return after === undefined
-			? this.#pageFrom(this.#leaf, NEWEST, { tallies })
-			: this.#pageFrom(this.#leaf, SINCE, { tallies, after: keyOf(after) });
+	async #newest({ after, tallies }: { after?: string; tallies?: boolean }): Promise<TranscriptPage> {
+		if (after !== undefined) {
+			const since = await this.#pageFrom(this.#leaf, SINCE, { tallies, after: keyOf(after) });
+			if (since.metAfter || !since.hasMore) return since;
+		}
+		return this.#pageFrom(this.#leaf, NEWEST, { tallies });
 	}
 
 	/**
