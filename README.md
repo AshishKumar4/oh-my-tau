@@ -25,7 +25,7 @@ For macOS (Apple silicon and Intel) and Linux (x64 and arm64, with glibc 2.35 or
 2. Starts it once to see that it works, keeps it in `~/.local/share/omoi`, and puts `omoi` and `omp` into `~/.local/bin`. They are the same program. If `omp` is already Oh My Pi's own, that one keeps its name and Omoi is `omoi`. The installer never writes over a program it did not install.
 3. Records the Claude Code, Codex and Gemini CLI prompts for the clients it finds (see [profiles](#profiles-and-forks)), and offers to set up [Antigravity CLI](#gemini-through-antigravity-cli-agy).
 
-What you need: [tmux](https://github.com/tmux/tmux) 3.2 or newer for Home (`brew install tmux`, `sudo apt install tmux`), an account with a model provider (Claude, ChatGPT, Gemini, or an API key), and OpenSSH's `ssh-keygen`, which checks the signature (every Mac has it; on Linux it is in `openssh-client`).
+What you need: [tmux](https://github.com/tmux/tmux) 3.3 or newer for Home (`brew install tmux`, `sudo apt install tmux`; Ubuntu 22.04 has 3.2, where Home lists your sessions but opens no window), an account with a model provider (Claude, ChatGPT, Gemini, or an API key), and OpenSSH's `ssh-keygen`, which checks the signature (every Mac has it; on Linux it is in `openssh-client`).
 
 ### First steps
 
