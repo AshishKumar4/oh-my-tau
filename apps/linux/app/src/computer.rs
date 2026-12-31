@@ -264,23 +264,30 @@ impl Computer {
 	/// again; outside tmux it cannot be named.
 	pub async fn name_row(&self, row: &omoi_core::list::ListRow, name: &str) -> Result<(), Failure> {
 		let name = name.trim().to_owned();
-		let session = row.session.as_ref();
-		if let Some(session) = session
-			&& self.sessions.borrow().get(&session.pid).map(|now| &now.session_id) != Some(&session.session_id)
-		{
-			return Err(Failure::Refused("It shows another conversation now. Rename it again if you want to.".into()));
-		}
-		let live = session.filter(|session| session.can_name).map(|session| session.pid);
-		if row.terminal.is_none() && live.is_none() {
+		let rename = |window: &Terminal| self.ask::<Value>(&Request::Terminal(TerminalAct::Rename { terminal: window.id.clone(), name: name.clone() }));
+		let Some(asked) = &row.session else {
+			return match &row.terminal {
+				Some(window) => rename(window).await.map(drop),
+				None => Ok(()),
+			};
+		};
+		// The session as it is now, while it shows the conversation it was asked about.
+		let shown = || {
+			let now = self.sessions.borrow().get(&asked.pid).filter(|now| now.session_id == asked.session_id).cloned();
+			now.ok_or_else(|| Failure::Refused("It shows another conversation now. Rename it again if you want to.".into()))
+		};
+		if shown()?.window_in(&self.terminals()).is_none() && !asked.can_name {
 			return Err(Failure::Refused("It runs outside tmux, in an older omp: update omp and start it again to rename it.".into()));
 		}
-		if let Some(pid) = live {
-			self.run(pid, &omp_rpc::NameSessionCommand { name: name.clone(), session_id: session.and_then(|session| session.session_id.clone()) }).await?;
+		if asked.can_name {
+			self.run(asked.pid, &omp_rpc::NameSessionCommand { name: name.clone(), session_id: asked.session_id.clone() }).await?;
 		}
-		if let Some(window) = &row.terminal {
-			self.ask::<Value>(&Request::Terminal(TerminalAct::Rename { terminal: window.id.clone(), name })).await?;
+		// Where it runs now: naming it may have taken a while.
+		let window = shown()?.window_in(&self.terminals()).cloned();
+		match window {
+			Some(window) => rename(&window).await.map(drop),
+			None => Ok(()),
 		}
-		Ok(())
 	}
 
 	pub fn session_info(&self, pid: i64) -> Option<HubSession> {

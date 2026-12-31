@@ -102,6 +102,12 @@ impl HubSession {
 		self.project.rsplit('/').find(|part| !part.is_empty()).unwrap_or(&self.project)
 	}
 
+	/// The tmux window it runs in: the one with a pane on its terminal.
+	pub fn window_in<'a>(&self, terminals: &'a [Terminal]) -> Option<&'a Terminal> {
+		let tty = self.tty.as_ref()?;
+		terminals.iter().find(|terminal| terminal.panes.iter().any(|pane| &pane.tty == tty))
+	}
+
 	pub fn label(&self) -> Title {
 		Title::new(self.title.as_deref(), self.name.as_deref(), self.folder())
 	}

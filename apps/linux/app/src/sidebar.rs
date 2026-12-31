@@ -564,9 +564,11 @@ impl RowWidgets {
 		self.naming.select_region(0, -1);
 	}
 
+	/// The row as it was when naming began, once: hiding the field takes the keys away, which ends it again.
 	fn end_naming(&self) -> Option<Entry> {
+		let named = self.named.take();
 		self.names.set_visible_child_name("name");
-		self.named.take()
+		named
 	}
 }
 

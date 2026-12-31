@@ -136,7 +136,7 @@ pub fn rows<'a>(sessions: impl IntoIterator<Item = &'a HubSession>, terminals: &
 	// Sessions whose topic is only their folder, by key.
 	let mut only_folder: Vec<String> = Vec::new();
 	for session in sessions {
-		let window = session.tty.as_ref().and_then(|tty| terminals.iter().find(|terminal| terminal.panes.iter().any(|pane| &pane.tty == tty)));
+		let window = session.window_in(terminals);
 		if let Some(window) = window {
 			taken.push(&window.id);
 		}
