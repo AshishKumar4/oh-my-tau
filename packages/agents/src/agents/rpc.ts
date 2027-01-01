@@ -76,6 +76,11 @@ export interface RpcAccounts {
 	readonly providers: readonly string[];
 	/** What runs the program on `tokens` (provider → access token), until `close`. */
 	prepare(tokens: ReadonlyMap<string, string>): Promise<RpcAccountRun>;
+	/**
+	 * The models the accounts of `provider` serve, the provider's first choice first; undefined where that is not known.
+	 * A model the program took by itself that they do not serve gives way to the first of them it offers.
+	 */
+	served(provider: string): readonly string[] | undefined;
 }
 
 export interface RpcAccountRun {
@@ -366,8 +371,20 @@ class RpcAgent implements Agent {
 		const now = decode(piState, await client.request({ type: "get_state" }), "state");
 		// A model it has no sign-in or key for is none: pi names such a one "unknown".
 		const { models } = decode(piModels, await client.request({ type: "get_available_models" }), "models");
-		const model = now.model;
-		const usable = model && models.some(offered => offered.provider === model.provider && offered.id === model.id);
+		const offers = (provider: string, id: string) =>
+			models.some(offered => offered.provider === provider && offered.id === id);
+		let model = now.model;
+		const served = model && this.#account?.tokens.has(model.provider) && this.#spec.accounts?.served(model.provider);
+		// Its own default, or its settings', that the account does not serve: every turn would fail on it.
+		if (model && served && settings.model === undefined && !served.includes(model.id)) {
+			const { provider } = model;
+			const first = served.find(id => offers(provider, id));
+			if (first) {
+				await client.request({ type: "set_model", provider, modelId: first });
+				model = { provider, id: first };
+			}
+		}
+		const usable = model && offers(model.provider, model.id);
 		return {
 			id: now.sessionId,
 			...(model && usable && { model: `${model.provider}/${model.id}` }),

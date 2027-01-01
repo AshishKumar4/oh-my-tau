@@ -6,7 +6,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
+import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
+import { getAgentDir, getModelDbPath, isRecord } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
 import { branchOf, jsonRecords, type TimedEvent } from "../history";
 import { findPi, piAgentDir } from "../wire/pi/program";
@@ -67,13 +69,27 @@ export interface PiFolders {
 	readonly own: string;
 	/** The folders pi runs in on Omoi Agent's accounts, one per process: `home-<pid>-…`. */
 	readonly homes: string;
+	/** Omoi Agent's models database: what its accounts serve, as it last asked the providers. */
+	readonly models: string;
 }
 
 function piFolders(cwd: string): PiFolders {
 	return {
 		own: piAgentDir(cwd),
 		homes: path.join(getAgentDir(), "agents", "pi"),
+		models: getModelDbPath(),
 	};
+}
+
+/**
+ * The models Omoi Agent's accounts of `provider` serve, the provider's first choice first, as it last asked the
+ * provider; undefined when it never asked (its list is then its own).
+ */
+function servedModels(db: string, provider: string): readonly string[] | undefined {
+	const cache = readModelCache(resolveModelCacheProviderId(provider), Number.POSITIVE_INFINITY, Date.now, db);
+	if (!cache?.payloadAuthoritative) return undefined;
+	const rank = (priority: number | undefined) => priority ?? Number.MAX_SAFE_INTEGER;
+	return cache.models.toSorted((left, right) => rank(left.priority) - rank(right.priority)).map(model => model.id);
 }
 
 /** The folders this process's programs run in now. */
@@ -168,7 +184,11 @@ const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	},
 	reasoningLevels: ["minimal", "low", "medium", "high"],
 	subagents: false,
-	accounts: { providers: ["anthropic", "openai-codex"], prepare: tokens => piOnTokens(folders, tokens) },
+	accounts: {
+		providers: ["anthropic", "openai-codex"],
+		prepare: tokens => piOnTokens(folders, tokens),
+		served: provider => servedModels(folders.models, provider),
+	},
 });
 
 export const startPi: StartAgent = async start => {

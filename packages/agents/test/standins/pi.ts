@@ -329,10 +329,21 @@ process.stdin.on("data", chunk => {
 					models: [
 						{ provider: "standin", id: "model-a", name: "Model A", reasoning: true, input: ["text", "image"] },
 						{ provider: "standin", id: "model-b", name: "Model B", reasoning: false, input: ["text"] },
-						// pi lists the models it has a sign-in or a key for.
+						// pi lists the models it has a sign-in or a key for: of Codex, its default and a newer one.
 						...(defaultModel().provider === "unknown" || defaultModel().provider === "standin"
 							? []
 							: [{ ...defaultModel(), name: defaultModel().id, reasoning: true, input: ["text"] }]),
+						...(hasAuth("openai-codex")
+							? [
+									{
+										provider: "openai-codex",
+										id: "gpt-6.1-sol",
+										name: "GPT-6.1 Sol",
+										reasoning: true,
+										input: ["text"],
+									},
+								]
+							: []),
 					],
 				});
 				break;
