@@ -21,9 +21,12 @@
  *                                                    opens it, and sends what Google shows there with
  *          {id, op:"signInCode", signIn, code}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
+ *   hub    {t:"ping", n}                             over stdio, once the client sent {op:"pong", n:0}: it answers
+ *   phone  {op:"pong", n}                            each as it reads it, and the line is shared as `outbox.ts` says
  *
  *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session; its conversation is read from its
  *                                                    transcript, the rest goes over its socket
+ *   phone  {id, op:"list" | "read" | "stop" | "stat" | "watch" | "unwatch", ...}   the computer's files (`files.ts`)
  *   both   {s: pid, f: frame}                        its frames
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
@@ -74,6 +77,7 @@ import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
+import { Files } from "./files";
 import { OpenSession, runningReply } from "./open-session";
 import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
@@ -92,6 +96,7 @@ const FEATURES: readonly string[] = [
 	"accounts",
 	"replies",
 	"agents",
+	"files",
 ];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
@@ -200,9 +205,15 @@ function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: st
  */
 export type Send = (text: string, stream: string, how?: How) => boolean;
 
-/** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
+/**
+ * What a transport that orders frames is told besides them: the streams the phone follows ahead of need; when a
+ * stream that sends much has nothing waiting there, so that it sends the next of its pieces at the line's pace; and the
+ * pongs a client sends as frames, where the transport has no pings of its own (`outbox.ts`).
+ */
 export interface Ahead {
 	later(stream: string, later: boolean): void;
+	whenSent(stream: string, then: () => void): void;
+	pong(mark: number): void;
 }
 
 const mergeSessions = mergeChanges("pid");
@@ -211,6 +222,8 @@ const mergeTerminals = mergeChanges("id");
 /** The stream a frame of the hub keeps its order within, and how it goes besides. */
 function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
 	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
+	// A list or a file goes in pieces of its own: nothing else waits behind them.
+	if (frame.t === "list" || frame.t === "read") return { stream: `f:${String(frame.id)}` };
 	// A session's end goes before anything after it: the list that follows may tell where it went on.
 	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
 	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
@@ -261,11 +274,17 @@ export class HubClient {
 	#closed: Promise<void> | undefined;
 	#flowing = true;
 	readonly #ahead: Ahead | undefined;
+	readonly #files: Files;
 
 	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
 		this.#send = send;
 		this.#ahead = ahead;
+		this.#files = new Files({
+			send: frame => this.send(frame),
+			flowing: () => this.#flowing,
+			whenSent: (stream, then) => (ahead ? ahead.whenSent(stream, then) : queueMicrotask(then)),
+		});
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),
 			view => view.dropped(),
@@ -376,12 +395,13 @@ export class HubClient {
 		else if (request.op === "view") this.#openView(request);
 		// At once, behind all that came before it: the client learns that its connection is read.
 		else if (request.op === "ping") this.send({ t: "result", id: request.id, data: {} });
+		else if (request.op === "pong") this.#ahead?.pong(Number(request.n));
 		else if (request.op === "lines") this.#readLines(request);
 		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid, request.later === true);
 		else if (request.op === "close") this.#closeSession(pid);
-		else void this.#hub.answer(request, this);
+		else if (!this.#files.receive(request)) void this.#hub.answer(request, this);
 	}
 
 	/** The network caught up: answer what waits, and step on. */
@@ -389,12 +409,15 @@ export class HubClient {
 		this.#flowing = true;
 		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
 		for (const view of this.#views.values()) view.drained();
+		// Last: the pieces of files take what the screens and lines left.
+		this.#files.drained();
 	}
 
 	/** The client is gone; settles once the panes it looked at gave back what they changed. */
 	close(): Promise<void> {
 		this.#closed ??= (async () => {
 			this.#hub.disconnect(this);
+			this.#files.close();
 			// A Map goes on past the entries deleted as it is walked: each session closes once.
 			for (const session of this.#open.values()) session.close();
 			const views = [...this.#views.values()];

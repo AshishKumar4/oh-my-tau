@@ -200,6 +200,8 @@ export class PhoneLink extends Frames {
 /** One end of a connection through the {@link Network}: the other end, and what waits to be written to this one. */
 interface End {
 	peer?: Bun.Socket<End>;
+	/** The phone's end: what is written to it crosses a slow line at its rate. */
+	isPhone?: boolean;
 	/** Bytes for this end, in order, that it could not take yet. */
 	out: Buffer[];
 	/** Bytes from this end that came before the other end was there. */
@@ -210,6 +212,7 @@ interface End {
  * The network between a phone and the PC, on the loopback: it passes bytes as they come, until the phone falls
  * asleep. Then nothing passes either way, and neither end learns of it, as with a phone whose app iOS suspended; once
  * it wakes, what waited goes on. `cut` ends every connection at once, as iOS does when it takes the sockets back.
+ * `slow` makes it a slow line, as an airplane's: each way takes its time, and the PC's bytes reach the phone at a rate.
  */
 export class Network {
 	readonly port: number;
@@ -217,6 +220,9 @@ export class Network {
 	readonly #ends = new Set<Bun.Socket<End>>();
 	#asleep = false;
 	readonly #waiting: (() => void)[] = [];
+	#slow: { bytesPerMs: number; ms: number } | undefined;
+	/** When the slow line to the phone has sent all it was given. */
+	#freeAt = 0;
 
 	constructor(target: number) {
 		const handlers = {
@@ -239,7 +245,7 @@ export class Network {
 			socket: {
 				...handlers,
 				open: phone => {
-					phone.data = { out: [], early: [] };
+					phone.data = { out: [], early: [], isPhone: true };
 					this.#ends.add(phone);
 					void Bun.connect<End>({
 						hostname: "127.0.0.1",
@@ -267,10 +273,24 @@ export class Network {
 		else to.end();
 	}
 
-	/** Bytes go on in order: while asleep, they wait for the phone to wake. */
+	/** Bytes go on in order: while asleep, they wait for the phone to wake; on a slow line, they take its time. */
 	#pass(bytes: Buffer, to: Bun.Socket<End>): void {
-		if (this.#asleep) this.#waiting.push(() => this.#write(bytes, to));
-		else this.#write(bytes, to);
+		if (this.#asleep) return void this.#waiting.push(() => this.#write(bytes, to));
+		const slow = this.#slow;
+		if (!slow) return this.#write(bytes, to);
+		const now = performance.now();
+		let at = now + slow.ms;
+		if (to.data.isPhone) {
+			this.#freeAt = Math.max(now, this.#freeAt) + bytes.length / slow.bytesPerMs;
+			at = this.#freeAt + slow.ms;
+		}
+		// Each way, later bytes are due no earlier than those before them: timers keep their order.
+		setTimeout(() => this.#write(bytes, to), at - now);
+	}
+
+	/** A line of `bytesPerSecond` to the phone, which takes `ms` each way. */
+	slow(bytesPerSecond: number, ms: number): void {
+		this.#slow = { bytesPerMs: bytesPerSecond / 1000, ms };
 	}
 
 	#write(bytes: Buffer, to: Bun.Socket<End>): void {

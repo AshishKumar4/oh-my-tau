@@ -187,28 +187,69 @@ export abstract class Frames {
 	}
 }
 
+/**
+ * A slow line between a client and its hub, as ssh over an airplane's network: each way takes `ms`, and what the hub
+ * sends reaches the client at `bytesPerSecond`, however much waits in ssh's buffers. A client on it answers the
+ * hub's pings, as the apps do.
+ */
+export interface Line {
+	bytesPerSecond: number;
+	ms: number;
+}
+
 /** One connection to a hub over a child's stdin and stdout, and the bytes that went each way. */
 export class Wire extends Frames implements AsyncDisposable {
 	readonly child: Bun.Subprocess<"pipe", "pipe", "pipe">;
 	bytesIn = 0;
 	bytesOut = 0;
+	readonly #line: Line | undefined;
+	/** When the slow line has delivered all the hub gave it. */
+	#freeAt = 0;
 
-	constructor(command: readonly string[], env?: Record<string, string>, keep = false) {
+	constructor(command: readonly string[], env?: Record<string, string>, keep = false, line?: Line) {
 		super(keep);
+		this.#line = line;
 		this.child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		if (line) this.send({ op: "pong", n: 0 });
 		void this.#read();
 	}
 
 	async #read(): Promise<void> {
 		const decoder = new TextDecoder();
 		let rest = "";
-		for await (const chunk of this.child.stdout) {
+		const take = (chunk: Uint8Array) => {
 			this.bytesIn += chunk.length;
 			rest += decoder.decode(chunk, { stream: true });
 			const lines = rest.split("\n");
 			rest = lines.pop() ?? "";
-			for (const line of lines) if (line) this.heard(JSON.parse(line));
+			for (const line of lines) {
+				if (!line) continue;
+				const frame = JSON.parse(line) as Frame;
+				if (this.#line && frame.t === "ping") this.send({ op: "pong", n: frame.n });
+				else this.heard(frame);
+			}
+		};
+		const line = this.#line;
+		let last = Promise.resolve();
+		for await (const chunk of this.child.stdout) {
+			if (!line) {
+				take(chunk);
+				continue;
+			}
+			// Each chunk arrives once the line carried it, in order: timers due later fire later.
+			const now = performance.now();
+			this.#freeAt = Math.max(now, this.#freeAt) + chunk.length / (line.bytesPerSecond / 1000);
+			const arrived = Promise.withResolvers<void>();
+			setTimeout(
+				() => {
+					take(chunk);
+					arrived.resolve();
+				},
+				this.#freeAt + line.ms - now,
+			);
+			last = arrived.promise;
 		}
+		await last;
 		this.ended();
 	}
 
@@ -220,8 +261,12 @@ export class Wire extends Frames implements AsyncDisposable {
 		this.sent(frame);
 		const text = `${JSON.stringify(frame)}\n`;
 		this.bytesOut += Buffer.byteLength(text);
-		this.child.stdin.write(text);
-		this.child.stdin.flush();
+		const write = () => {
+			this.child.stdin.write(text);
+			this.child.stdin.flush();
+		};
+		if (this.#line) setTimeout(write, this.#line.ms);
+		else write();
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {

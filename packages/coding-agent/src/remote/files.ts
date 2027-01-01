@@ -1,0 +1,348 @@
+/**
+ * The files of this computer, for a client that shows them: what a folder holds, a file's bytes, whether the paths a
+ * conversation names are there, and a word when what a client shows changes. Read only. A client may type in the
+ * user's terminals already, so reading as the user grants nothing new; a path is still resolved here, once, and what
+ * goes wrong is told in plain words.
+ *
+ *   client {id, op:"list", path, base?}        hub {t:"list", id, path, entries, more?}, in pieces, the last without
+ *                                              `more`; an entry is {name, kind, size, mtime, link?}
+ *   client {id, op:"read", path, base?, have?} hub {t:"read", id, path, kind, size, mtime, same?, end?}, then the bytes
+ *                                              as {t:"read", id, at, data, end?}, base64, in order; `have` is the
+ *                                              {size, mtime} a client keeps, and `same` says they still hold: no bytes
+ *                                              follow. A folder is answered {t:"read", id, path, kind:"folder", end}.
+ *   client {id, op:"stop", read}               gives up the list or read of that id
+ *   client {id, op:"stat", paths, base?}       {files: [{path, kind, size, mtime} | null]}, null where nothing is
+ *   client {id, op:"watch", path, base?}       {path, kind, size, mtime}; then {t:"changed", path, kind?, size?,
+ *                                              mtime?} as it changes, without `kind` once it is gone, until
+ *   client {id, op:"unwatch", path}            with the `path` the watch answered
+ *   hub    {t:"list" | "read", id, error}      instead, at any point
+ *
+ * `path` is absolute, `~/…`, or relative to the absolute `base`; what is answered is the path it resolved to. `kind` is
+ * `file`, `folder`, or `other` (a device, a socket, a link that leads nowhere); `mtime` is epoch milliseconds, with
+ * their fractions. A list and a read go in pieces of their own stream, one at a time at the pace of the line: a word,
+ * a keystroke's screen or a message never waits behind a file (`outbox.ts`).
+ */
+import type { Stats } from "node:fs";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { expandTilde, isEacces, isEnoent, isEnotdir, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { PIECE } from "./outbox";
+
+type Json = Record<string, unknown>;
+
+export type Kind = "file" | "folder" | "other";
+
+export interface Facts {
+	kind: Kind;
+	size: number;
+	mtime: number;
+}
+
+export interface Entry extends Facts {
+	name: string;
+	/** A symbolic link, with the facts of where it leads. */
+	link?: true;
+}
+
+/** Bytes of a piece: their base64 and the frame around it stay within a {@link PIECE}. */
+export const PIECE_BYTES = Math.floor((PIECE - 256) / 4) * 3;
+
+/** Entries looked at together: a folder of thousands starts to arrive before all of them are read. */
+const STAT_AT_ONCE = 256;
+
+/** A change is told once it settled this long: a file written in many writes is told once. */
+const SETTLE_MS = 150;
+
+/** The transport the files go out on, as a client of the hub has it. */
+export interface FilesLink {
+	send(frame: Json): void;
+	/** Whether the transport takes more now. */
+	flowing(): boolean;
+	/** Calls `then` once nothing of `stream` waits in the transport's own order; at once where it keeps none. */
+	whenSent(stream: string, then: () => void): void;
+}
+
+function factsOf(stat: Stats): Facts {
+	return {
+		kind: stat.isDirectory() ? "folder" : stat.isFile() ? "file" : "other",
+		size: stat.size,
+		mtime: stat.mtimeMs,
+	};
+}
+
+/** What went wrong with a path, as the user reads it. */
+function plain(error: unknown): string {
+	if (isEnoent(error) || isEnotdir(error)) return "Nothing is at this path";
+	if (isEacces(error)) return "You may not read it";
+	if (error instanceof Error) return error.message;
+	return String(error);
+}
+
+/** The path a client names, resolved once: `~/…` in this user's home, a relative one in `base`, links followed. */
+export async function resolvePath(named: unknown, base: unknown): Promise<string> {
+	if (typeof named !== "string" || !named) throw new Error("Name a path");
+	const expanded = expandTilde(named);
+	if (!path.isAbsolute(expanded) && (typeof base !== "string" || !path.isAbsolute(expandTilde(base))))
+		throw new Error("Name the folder it is in");
+	const whole = path.isAbsolute(expanded) ? expanded : path.resolve(expandTilde(base as string), expanded);
+	return fs.promises.realpath(whole);
+}
+
+/** A file or folder a client shows: it hears when it changes, or goes. */
+class Watch {
+	readonly #path: string;
+	readonly #told: (facts: Facts | undefined) => void;
+	readonly #watcher: fs.FSWatcher;
+	#facts: Facts | undefined;
+	#timer: NodeJS.Timeout | undefined;
+	#closed = false;
+	/** Clients watch a path once for each thing that shows it. */
+	count = 1;
+
+	constructor(where: string, facts: Facts, told: (facts: Facts | undefined) => void) {
+		this.#path = where;
+		this.#facts = facts;
+		this.#told = told;
+		// A file is watched in its folder: a program that saves by writing anew and renaming leaves the old one's watch
+		// on nothing.
+		const name = facts.kind === "folder" ? undefined : path.basename(where);
+		this.#watcher = fs.watch(name ? path.dirname(where) : where, { persistent: false }, (_event, changed) => {
+			if (name === undefined || changed === null || changed === name) this.#soon();
+		});
+		this.#watcher.on("error", () => this.#soon());
+	}
+
+	#soon(): void {
+		if (this.#closed) return;
+		clearTimeout(this.#timer);
+		this.#timer = setTimeout(() => void this.#look(), SETTLE_MS);
+	}
+
+	async #look(): Promise<void> {
+		const facts = await fs.promises.stat(this.#path).then(factsOf, () => undefined);
+		if (this.#closed) return;
+		// What a folder holds changes without its own facts changing: it is told at every change.
+		const before = this.#facts;
+		if (
+			facts?.kind !== "folder" &&
+			facts?.kind === before?.kind &&
+			facts?.size === before?.size &&
+			facts?.mtime === before?.mtime
+		)
+			return;
+		this.#facts = facts;
+		this.#told(facts);
+	}
+
+	close(): void {
+		this.#closed = true;
+		clearTimeout(this.#timer);
+		this.#watcher.close();
+	}
+}
+
+/** The files one client of the hub reads and watches. */
+export class Files {
+	readonly #link: FilesLink;
+	/** Lists and reads that go on, by the id of their request. */
+	readonly #jobs = new Map<string, AbortController>();
+	readonly #watches = new Map<string, Watch>();
+	#drained = Promise.withResolvers<void>();
+	#closed = false;
+
+	constructor(link: FilesLink) {
+		this.#link = link;
+	}
+
+	/** Whether this is a request of the files; it is answered. */
+	receive(request: Json): boolean {
+		switch (request.op) {
+			case "list":
+				void this.#job(request, (id, signal) => this.#list(id, request, signal));
+				return true;
+			case "read":
+				void this.#job(request, (id, signal) => this.#read(id, request, signal));
+				return true;
+			case "stop":
+				this.#jobs.get(String(request.read))?.abort();
+				this.#answer(request, async () => ({}));
+				return true;
+			case "stat":
+				this.#answer(request, () => this.#stat(request));
+				return true;
+			case "watch":
+				this.#answer(request, () => this.#watch(request));
+				return true;
+			case "unwatch":
+				this.#answer(request, async () => this.#unwatch(request));
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	/** The transport takes more: pieces that waited go on. */
+	drained(): void {
+		this.#drained.resolve();
+		this.#drained = Promise.withResolvers<void>();
+	}
+
+	close(): void {
+		this.#closed = true;
+		for (const job of this.#jobs.values()) job.abort();
+		this.#jobs.clear();
+		for (const watch of this.#watches.values()) watch.close();
+		this.#watches.clear();
+	}
+
+	#answer(request: Json, run: () => Promise<unknown>): void {
+		const { id } = request;
+		run().then(
+			data => this.#link.send({ t: "result", id, data }),
+			error => this.#link.send({ t: "result", id, error: plain(error) }),
+		);
+	}
+
+	/** A list or read, which `stop` gives up; a second one of the same id takes the place of the first. */
+	async #job(request: Json, run: (id: unknown, signal: AbortSignal) => Promise<void>): Promise<void> {
+		const { id } = request;
+		const key = String(id);
+		this.#jobs.get(key)?.abort();
+		const job = new AbortController();
+		this.#jobs.set(key, job);
+		try {
+			await run(id, job.signal);
+		} catch (error) {
+			if (!job.signal.aborted) this.#link.send({ t: request.op, id, error: plain(error) });
+		} finally {
+			if (this.#jobs.get(key) === job) this.#jobs.delete(key);
+		}
+	}
+
+	/**
+	 * Sends a piece of the stream of `id`, and settles once the next may go: this one left the transport's order, and
+	 * the transport takes more. So a stream has one piece waiting at most, and all else goes before the rest of it.
+	 */
+	async #piece(frame: Json, id: unknown, signal: AbortSignal): Promise<void> {
+		if (signal.aborted || this.#closed) throw new Error("Given up");
+		this.#link.send(frame);
+		const sent = Promise.withResolvers<void>();
+		this.#link.whenSent(`f:${String(id)}`, sent.resolve);
+		await untilAborted(signal, sent.promise);
+		while (!this.#link.flowing()) await untilAborted(signal, this.#drained.promise);
+	}
+
+	async #list(id: unknown, request: Json, signal: AbortSignal): Promise<void> {
+		const where = await resolvePath(request.path, request.base);
+		const names = await fs.promises.readdir(where);
+		let entries: Entry[] = [];
+		let chars = 0;
+		let first = true;
+		const flush = async (more: boolean) => {
+			await this.#piece(
+				{ t: "list", id, ...(first ? { path: where } : {}), entries, ...(more ? { more } : {}) },
+				id,
+				signal,
+			);
+			first = false;
+			entries = [];
+			chars = 0;
+		};
+		for (let at = 0; at < names.length; at += STAT_AT_ONCE) {
+			const some = await Promise.all(names.slice(at, at + STAT_AT_ONCE).map(name => entryOf(where, name)));
+			for (const entry of some) {
+				if (!entry) continue;
+				const length = JSON.stringify(entry).length + 1;
+				if (chars + length > PIECE - 256 && entries.length > 0) await flush(true);
+				entries.push(entry);
+				chars += length;
+			}
+		}
+		await flush(false);
+	}
+
+	async #read(id: unknown, request: Json, signal: AbortSignal): Promise<void> {
+		const where = await resolvePath(request.path, request.base);
+		// Looked at before it is opened: opening a pipe would wait for whoever writes to it.
+		const facts = factsOf(await fs.promises.stat(where));
+		if (facts.kind === "folder")
+			return this.#piece({ t: "read", id, path: where, kind: "folder", end: true }, id, signal);
+		if (facts.kind !== "file") throw new Error("It is not a file");
+		const handle = await fs.promises.open(where, "r");
+		try {
+			const { size, mtime } = factsOf(await handle.stat());
+			const have = isRecord(request.have) ? request.have : undefined;
+			const same = have?.size === size && have?.mtime === mtime;
+			const head = { t: "read", id, path: where, kind: "file", size, mtime };
+			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, id, signal);
+			await this.#piece(head, id, signal);
+			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
+			// Up to the size the head told: what is written meanwhile is told by a watch, and read again.
+			for (let at = 0; at < size;) {
+				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
+				const end = bytesRead === 0 || at + bytesRead >= size;
+				const data = buffer.toString("base64", 0, bytesRead);
+				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, id, signal);
+				if (end) break;
+				at += bytesRead;
+			}
+		} finally {
+			await handle.close();
+		}
+	}
+
+	async #stat(request: Json): Promise<{ files: ((Facts & { path: string }) | null)[] }> {
+		if (!Array.isArray(request.paths)) throw new Error("Name the paths");
+		const files = await Promise.all(
+			request.paths.map(async named => {
+				try {
+					const where = await resolvePath(named, request.base);
+					return { path: where, ...factsOf(await fs.promises.stat(where)) };
+				} catch (error) {
+					if (isEnoent(error) || isEnotdir(error) || isEacces(error)) return null;
+					throw error;
+				}
+			}),
+		);
+		return { files };
+	}
+
+	async #watch(request: Json): Promise<Facts & { path: string }> {
+		const where = await resolvePath(request.path, request.base);
+		const facts = factsOf(await fs.promises.stat(where));
+		const watching = this.#watches.get(where);
+		if (watching) watching.count++;
+		else
+			this.#watches.set(
+				where,
+				new Watch(where, facts, now => this.#link.send({ t: "changed", path: where, ...now })),
+			);
+		return { path: where, ...facts };
+	}
+
+	#unwatch(request: Json): Json {
+		const where = String(request.path);
+		const watch = this.#watches.get(where);
+		if (watch && --watch.count <= 0) {
+			watch.close();
+			this.#watches.delete(where);
+		}
+		return {};
+	}
+}
+
+/** What a folder tells of one of its entries: of where a link leads, or a link that leads nowhere. */
+async function entryOf(folder: string, name: string): Promise<Entry | undefined> {
+	const at = path.join(folder, name);
+	try {
+		const own = await fs.promises.lstat(at);
+		if (!own.isSymbolicLink()) return { name, ...factsOf(own) };
+		const target = await fs.promises.stat(at).then(factsOf, () => ({ ...factsOf(own), kind: "other" as const }));
+		return { name, ...target, link: true };
+	} catch (error) {
+		// Gone between reading the folder and looking at it.
+		if (isEnoent(error)) return undefined;
+		logger.debug("Could not look at an entry of a folder", { error: String(error) });
+		return undefined;
+	}
+}
