@@ -280,7 +280,7 @@ describe("a Codex session", () => {
 			],
 		});
 		const status = running.session.status();
-		expect(status.can).toEqual(["compact", "fork", "mode"]);
+		expect(status.can).toEqual(["compact", "mode"]);
 	});
 
 	it("shows Codex's own agents as subagents, and its plan as todos", async () => {
