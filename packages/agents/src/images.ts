@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 
 const imagePart = type({ type: "'image'", data: "string", mimeType: "string" });
 
@@ -20,6 +21,12 @@ export function imageParts(content: unknown): ImageContent[] {
  * the events around it.
  */
 export function imageFile(file: string): ImageContent | undefined {
-	if (!fs.existsSync(file)) return undefined;
-	return { type: "image", data: fs.readFileSync(file).toString("base64"), mimeType: Bun.file(file).type };
+	let bytes: Buffer;
+	try {
+		bytes = fs.readFileSync(file);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	return { type: "image", data: bytes.toString("base64"), mimeType: Bun.file(file).type };
 }
