@@ -1,6 +1,8 @@
 /**
  * A program started for one conversation, spoken to over its stdin and stdout. Nothing it prints goes into a log, an
- * error or a state as it printed it: what it may print is its own, secrets too. Its stderr is left unread.
+ * error or a state as it printed it: what it may print is its own, secrets too. Of its stderr only the last line is
+ * kept, for a program that ends before it speaks: that line is all it said of why (the session cuts the secrets it
+ * handed over out of whatever it tells).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -101,12 +103,14 @@ export class AgentProgram {
 	#writes: Promise<void> = Promise.resolve();
 	/** Resolves with the exit code once the program ended. */
 	readonly exited: Promise<number>;
+	readonly #errorsRead: Promise<void>;
+	#lastWords: string | undefined;
 
 	constructor(options: ProgramOptions) {
 		const child = Bun.spawn([...options.command], {
 			cwd: options.cwd,
 			env: withOwnFolderFirst(options.command[0], options.env),
-			stdio: ["pipe", "pipe", "ignore", options.secret === undefined ? "ignore" : "pipe"],
+			stdio: ["pipe", "pipe", "pipe", options.secret === undefined ? "ignore" : "pipe"],
 		});
 		if (!child.stdin || typeof child.stdin === "number" || !child.stdout || typeof child.stdout === "number") {
 			throw new Error("The agent program started without pipes");
@@ -120,6 +124,24 @@ export class AgentProgram {
 			fs.closeSync(secretFd);
 		}
 		this.exited = this.#child.exited;
+		const stderr = child.stderr;
+		if (!stderr || typeof stderr === "number") throw new Error("The agent program started without pipes");
+		this.#errorsRead = this.#readErrors(stderr);
+	}
+
+	/** Each line the program prints on stderr is read, so that it never waits on a full pipe; the last one is kept. */
+	async #readErrors(stderr: ReadableStream<Uint8Array>): Promise<void> {
+		for await (const bytes of readLines(stderr)) {
+			const line = this.#decoder.decode(bytes).trim();
+			if (line) this.#lastWords = line;
+		}
+	}
+
+	/** The last line the program printed on stderr, once it ended: what it said as it ended. */
+	async lastWords(): Promise<string | undefined> {
+		await this.exited;
+		await this.#errorsRead;
+		return this.#lastWords;
 	}
 
 	get pid(): number {

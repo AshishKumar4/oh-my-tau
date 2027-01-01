@@ -10,6 +10,7 @@ import {
 	type InitializeResponse,
 	ndJsonStream,
 	type RequestPermissionRequest,
+	RequestError,
 	type RequestPermissionResponse,
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
@@ -79,11 +80,15 @@ export class AcpClient {
 			client.#info = first.info;
 			return client;
 		}
-		await client.close();
-		if ("code" in first) {
-			throw new Error(`The agent exited with code ${first.code} as it started`);
+		// Its answer to `initialize`, an error, says what is wrong; anything else is its end (its output closed as it
+		// ended), and what it printed last says why.
+		if ("error" in first && first.error instanceof RequestError) {
+			await client.close();
+			throw first.error;
 		}
-		throw first.error;
+		const code = await client.close();
+		const said = await client.#program.lastWords();
+		throw new Error(`The agent exited with code ${code} as it started${said ? `: ${said}` : ""}`);
 	}
 
 	/** What the agent said of itself at start: its capabilities, how it signs in. */
@@ -96,10 +101,11 @@ export class AcpClient {
 		return this.#program.pid;
 	}
 
-	/** Stops the program; no exit is told for it. */
-	async close(): Promise<void> {
+	/** Stops the program; no exit is told for it. Resolves with its exit code. */
+	async close(): Promise<number> {
 		this.#closing = true;
 		const code = await this.#program.close();
 		logger.debug("ACP agent closed", { pid: this.pid, code });
+		return code;
 	}
 }

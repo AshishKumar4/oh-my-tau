@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { type Agent, type AgentEvent, type AgentSettings, Refused } from "../src/agent";
+import { type Agent, type AgentCredentials, type AgentEvent, type AgentSettings, Refused } from "../src/agent";
 import { agentName, agentOffers, knownAgent } from "../src/known";
 
 const ASK: AgentSettings = { mode: { approval: "ask", plan: false } };
@@ -16,11 +16,12 @@ async function acpStandin(dir: string, name: string, ...args: string[]): Promise
 	return program;
 }
 
-/** Starts the agent `kind` as the session process would, from the list read with `places`. */
+/** Starts the agent `kind` as the session process would, from the list read with `places`, on `credentials`. */
 async function started(
 	kind: string,
 	cwd: string,
 	places: { acpFile: string; env: Record<string, string> },
+	credentials?: AgentCredentials,
 ): Promise<{ agent: Agent; events: AgentEvent[]; turnEnd(): Promise<AgentEvent[]> }> {
 	const events: AgentEvent[] = [];
 	let wake: (() => void) | undefined;
@@ -31,6 +32,7 @@ async function started(
 			events.push(event);
 			wake?.();
 		},
+		...(credentials && { credentials }),
 	});
 	let from = 0;
 	return {
@@ -255,6 +257,128 @@ describe("agents that speak ACP", () => {
 		await drops.agent.prompt({ id: "2", text: "two" });
 		expect(inputs(await drops.turnEnd())).toEqual([{ type: "input", id: "2", position: 0 }]);
 		await drops.agent.close();
+	});
+
+	it("starts Gemini CLI as its version takes ACP, and tells one too old, and what one that ends as it starts said", async () => {
+		await using dir = await TempDir.create("@acp-programs-");
+		const bin = dir.join("bin");
+		await fs.mkdir(bin);
+		const standin = await acpStandin(dir.path(), "standin", "--gemini-dir", dir.join("home"));
+		// As Gemini CLI of `version`: `--acp` came in 0.33.0; an older one prints its usage and ends on it.
+		const gemini = async (version: string) => {
+			const program = path.join(bin, "gemini");
+			await Bun.write(
+				program,
+				[
+					"#!/bin/sh",
+					`[ "$1" = --version ] && { echo ${version}; exit 0; }`,
+					`[ "$1" = --acp ] && [ "$(printf '%s\\n' ${version} 0.33.0 | sort -V | head -1)" != 0.33.0 ] && { echo "Usage: gemini [options]" >&2; echo "Unknown argument: acp" >&2; exit 1; }`,
+					`exec "${standin}" "$@"`,
+					"",
+				].join("\n"),
+			);
+			await fs.chmod(program, 0o755);
+		};
+		const places = { acpFile: dir.join("agents", "acp.json"), env: { PATH: bin } };
+
+		for (const version of ["0.18.4", "0.33.0"]) {
+			await gemini(version);
+			const run = await started("gemini", dir.path(), places);
+			await run.agent.open(undefined, ASK);
+			await run.agent.prompt({ id: "1", text: "hello" });
+			expect((await run.turnEnd()).at(-1)).toMatchObject({ type: "turn_end", reason: "done" });
+			await run.agent.close();
+		}
+
+		await gemini("0.1.20");
+		expect((await agentOffers(places)).find(offer => offer.id === "gemini")?.problem).toBe(
+			"Gemini CLI 0.1.20 is too old for Omoi, which needs 0.1.21 or newer: update it with `npm install -g @google/gemini-cli@latest`, or `brew upgrade gemini-cli` where Homebrew installed it.",
+		);
+
+		// One that ends before it speaks ACP: what it printed last says why.
+		const ends = path.join(bin, "ends");
+		await Bun.write(ends, '#!/bin/sh\necho "Usage: ends [options]" >&2\necho "Unknown argument: acp" >&2\nexit 1\n');
+		await fs.chmod(ends, 0o755);
+		await Bun.write(places.acpFile, JSON.stringify({ ends: { name: "Ends", command: [ends] } }));
+		await expect(started("ends", dir.path(), places)).rejects.toThrow(
+			"The agent exited with code 1 as it started: Unknown argument: acp",
+		);
+	});
+
+	it("runs OpenCode and Gemini CLI on the store's key of the model's provider, and on their own sign-in without", async () => {
+		await using dir = await TempDir.create("@acp-programs-");
+		const bin = dir.join("bin");
+		await fs.mkdir(bin);
+		const standin = await acpStandin(dir.path(), "standin", "--gemini-dir", dir.join("home"));
+		for (const [name, version] of [
+			["opencode", "2.3.2"],
+			["gemini", "0.40.0"],
+		]) {
+			await Bun.write(
+				path.join(bin, name),
+				`#!/bin/sh\n[ "$1" = --version ] && { echo ${version}; exit 0; }\nexec "${standin}" "$@"\n`,
+			);
+			await fs.chmod(path.join(bin, name), 0o755);
+		}
+		const places = { acpFile: dir.join("agents", "acp.json"), env: { PATH: bin } };
+		// The store keeps a key of OpenCode Go and of Google; of OpenCode Zen, one it serves none of now.
+		const asked: string[] = [];
+		const credentials: AgentCredentials = {
+			oauthToken: async () => undefined,
+			apiKey: async provider => {
+				asked.push(provider);
+				if (provider === "opencode-zen") throw new Error("No account of Omoi Agent serves opencode-zen now");
+				return { "opencode-go": "go-key", google: "google-key" }[provider];
+			},
+		};
+		const said = async (run: Awaited<ReturnType<typeof started>>, id: string) => {
+			await run.agent.prompt({ id, text: "key" });
+			return (await run.turnEnd()).flatMap(event => (event.type === "text" ? [event.delta] : [])).join("");
+		};
+
+		const opencode = await started("opencode", dir.path(), places, credentials);
+		const { id } = await opencode.agent.open(undefined, { ...ASK, model: "opencode-go/kimi-k3" });
+		expect(await said(opencode, "1")).toBe("Key: go-key");
+		// A model of a provider it takes no key of runs on its own sign-in: started again, on the same conversation.
+		await opencode.agent.configure({ ...ASK, model: "anthropic/claude-sonnet-5" });
+		expect(await said(opencode, "2")).toBe("Key: own");
+		// One the store keeps keys of and serves none of now: nothing runs.
+		await expect(opencode.agent.configure({ ...ASK, model: "opencode/big-pickle" })).rejects.toThrow(
+			"No account of Omoi Agent serves opencode-zen now",
+		);
+		await opencode.agent.close();
+		expect(asked).toEqual(["opencode-go", "opencode-zen"]);
+		const again = await started("opencode", dir.path(), places, credentials);
+		expect((await again.agent.open(id, { ...ASK, model: "opencode-go/kimi-k3" })).inputs).toHaveLength(2);
+		await again.agent.close();
+
+		// Gemini CLI takes Google's key with its settings' choice of it, from a file of Omoi's beside acp.json that
+		// holds what the system's settings hold beside it; no file of the user's or the system's changes.
+		const system = dir.join("system", "settings.json");
+		const systemText =
+			'{\n\t// The machine\'s own.\n\t"general": { "vimMode": true },\n\t"security": { "auth": { "selectedType": "oauth-personal" } }\n}\n';
+		await Bun.write(system, systemText);
+		const before = Bun.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+		Bun.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = system;
+		try {
+			const gemini = await started("gemini", dir.path(), places, credentials);
+			await gemini.agent.open(undefined, { ...ASK, model: "gemini-standin-pro" });
+			expect(await said(gemini, "1")).toBe("Key: google-key, gemini-api-key");
+			await gemini.agent.close();
+		} finally {
+			if (before === undefined) delete Bun.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+			else Bun.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = before;
+		}
+		expect(await Bun.file(dir.join("agents", "gemini", "system-settings.json")).json()).toEqual({
+			general: { vimMode: true },
+			security: { auth: { selectedType: "gemini-api-key" } },
+		});
+		expect(await Bun.file(system).text()).toBe(systemText);
+		// Without an account of Omoi Agent, its own sign-in.
+		const own = await started("gemini", dir.path(), places);
+		await own.agent.open(undefined, ASK);
+		expect(await said(own, "1")).toBe("Key: own");
+		await own.agent.close();
 	});
 
 	it("keeps a message's chunks together, told again with its id, whatever the agent tells between them", async () => {

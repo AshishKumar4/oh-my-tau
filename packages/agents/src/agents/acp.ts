@@ -71,6 +71,16 @@ export interface AcpAgentSpec {
 	turnNotice(lastLine: string): AcpTurnNotice | undefined;
 	/** Every account's home sees the same conversations. */
 	readonly movesAccounts: boolean;
+	/** The keys of Omoi Agent's store it takes in place of its own sign-in; none where it takes none. */
+	readonly keys?: AcpKeys;
+}
+
+/** How an agent that speaks ACP takes a key of Omoi Agent's store. */
+export interface AcpKeys {
+	/** The provider whose key runs the agent's model `model`, where it takes one of it. */
+	provider(model: string): string | undefined;
+	/** The environment the agent starts in to run on `key`. */
+	env(key: string): Promise<Record<string, string>>;
 }
 
 interface Tracked {
@@ -235,6 +245,8 @@ class AcpAgent implements Agent {
 	#prompts = 0;
 	/** The user's messages of the conversation loading now, as the agent tells them again. */
 	#replay: Replay | undefined;
+	/** The key of Omoi Agent's store it runs on; none on its own sign-in. */
+	#key: string | undefined;
 	/** The conversation loads again only to count its inputs. */
 	#recounting = false;
 	readonly #calls = new Map<string, Tracked>();
@@ -276,10 +288,16 @@ class AcpAgent implements Agent {
 	}
 
 	async begin(): Promise<void> {
+		await this.#spawn(undefined);
+	}
+
+	/** Starts the program, on `key` where one is given, else on its own sign-in. */
+	async #spawn(key: string | undefined): Promise<void> {
+		const keys = this.#spec.keys;
 		this.#client = await AcpClient.start({
 			command: this.#spec.command,
 			cwd: this.#start.cwd,
-			env: this.#spec.env,
+			env: { ...this.#spec.env, ...(keys && key !== undefined && (await keys.env(key))) },
 			onUpdate: notification => this.#queue(() => this.#update(notification)),
 			onPermission: (request, signal) => this.#permission(request, signal),
 			onElicitation: (request, signal) => this.#elicitation(request, signal),
@@ -291,6 +309,7 @@ class AcpAgent implements Agent {
 					this.#emit({ type: "exit", ...(error && { error }) });
 				}),
 		});
+		this.#key = key;
 		const info = this.#client.info.agentCapabilities ?? {};
 		const sessions = isRecord(info.sessionCapabilities) ? info.sessionCapabilities : {};
 		const prompts = isRecord(info.promptCapabilities) ? info.promptCapabilities : {};
@@ -310,6 +329,8 @@ class AcpAgent implements Agent {
 	}
 
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
+		// On the key of the session's model, where it takes one; of its own model, once it tells it, where none is set.
+		await this.#onKey(settings.model);
 		const { connection } = this.#open();
 		this.#settings = settings;
 		const setup = { cwd: this.#start.cwd, mcpServers: [] };
@@ -336,6 +357,9 @@ class AcpAgent implements Agent {
 		this.#held = conversation ? inputs?.length : 0;
 		await this.#configure(settings);
 		const model = this.#option("model");
+		if (settings.model === undefined && model?.type === "select" && (await this.#onKey(model.currentValue))) {
+			return this.open(this.#session, settings);
+		}
 		const effort = this.#option("thought_level");
 		return {
 			id: this.#session,
@@ -412,7 +436,36 @@ class AcpAgent implements Agent {
 
 	async configure(settings: AgentSettings): Promise<void> {
 		this.#settings = settings;
+		const conversation = this.#session;
+		if (conversation !== undefined && (await this.#onKey(settings.model))) {
+			// Started again on the key of the model's provider: the conversation is opened again in it.
+			await this.open(conversation, settings);
+			return;
+		}
 		await this.#configure(settings);
+	}
+
+	/**
+	 * Runs the program on the key of `model`'s provider, where it takes one and Omoi Agent's store keeps one, else on
+	 * its own sign-in: started again when that is another than it runs on. True when it started again. The store's
+	 * picking holds (its holds of the model's family too); where it keeps keys of the provider and serves none, this
+	 * throws.
+	 */
+	async #onKey(model: string | undefined): Promise<boolean> {
+		const provider = model === undefined ? undefined : this.#spec.keys?.provider(model);
+		const credentials = this.#start.credentials;
+		const key = provider === undefined || !credentials ? undefined : await credentials.apiKey(provider);
+		if (key === this.#key) return false;
+		if (this.#session !== undefined && !this.capabilities.resume) {
+			throw new Error(
+				`${this.#spec.name} cannot go on with its conversation on another account: it loads none again.`,
+			);
+		}
+		const client = this.#client;
+		this.#client = undefined;
+		await client?.close();
+		await this.#spawn(key);
+		return true;
 	}
 
 	async models(): Promise<readonly AgentModel[]> {

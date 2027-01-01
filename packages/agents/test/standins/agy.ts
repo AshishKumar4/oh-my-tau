@@ -3,7 +3,7 @@
  * another process on the same home loads them. Each prompt's first word picks what the turn does: `work` (thinking,
  * text, a command asked for, an edit with its diff, the plan, usage), `ask` (a form), `wait` (holds until cancelled or
  * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), `refuse` (answers the prompt
- * with an error, keeping the message with `--keeps-refused`), `hush` (ends the turn
+ * with an error, keeping the message with `--keeps-refused`), `key` (tells the key it runs on), `hush` (ends the turn
  * saying nothing), anything else (one line of text). As it loads a conversation it tells each message again, a
  * picture or text a chunk, each with its message's id but with `--no-message-ids`, and with `--between` something
  * else after each picture.
@@ -336,6 +336,17 @@ new AgentSideConnection(
 							}
 							saved.said.push({ role: "user", text: outcome });
 							await say(sessionId, saved, `Heard: ${outcome}`);
+							finish({ stopReason: "end_turn" });
+							return;
+						}
+						case "key": {
+							// The key it runs on, as OpenCode and Gemini CLI take one, and the sign-in Gemini's settings choose.
+							const key = process.env.OPENCODE_API_KEY ?? process.env.GEMINI_API_KEY ?? "own";
+							const file = process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+							const chosen = file
+								? JSON.parse(fs.readFileSync(file, "utf8")).security?.auth?.selectedType
+								: undefined;
+							await say(sessionId, saved, `Key: ${key}${chosen ? `, ${chosen}` : ""}`);
 							finish({ stopReason: "end_turn" });
 							return;
 						}

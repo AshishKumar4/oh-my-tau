@@ -2,10 +2,12 @@
  * The agents Omoi runs as sessions beside Omoi Agent. The one list of them: what the apps offer, what the service
  * starts and what the session process runs all come from here.
  */
+import * as path from "node:path";
 import type { AgentKind, StartAgent } from "./agent";
 import {
 	ACP_PROGRAMS,
 	type AcpProgram,
+	acpFile,
 	findAcpProgram,
 	type NamedAcpAgent,
 	namedAcpAgents,
@@ -57,9 +59,10 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 	},
 ];
 
-/** An agent that speaks ACP as it is, Omoi's or the user's. */
-function acpAgent(program: AcpProgram, env: Record<string, string | undefined> | undefined): KnownAgent {
-	const find = () => findAcpProgram(program, env);
+/** An agent that speaks ACP as it is, Omoi's or the user's; Omoi keeps what it needs for it beside `acp.json`. */
+function acpAgent(program: AcpProgram, places: AgentPlaces): KnownAgent {
+	const find = () => findAcpProgram(program, places.env);
+	const folder = path.join(path.dirname(places.acpFile ?? acpFile()), program.id);
 	return {
 		kind: program.id,
 		name: program.name,
@@ -67,7 +70,7 @@ function acpAgent(program: AcpProgram, env: Record<string, string | undefined> |
 		load: async () => async start => {
 			const found = await find();
 			if (!found.found) throw new Error(found.message);
-			return startAcpProgram(program, found.path)(start);
+			return startAcpProgram(program, found, folder)(start);
 		},
 	};
 }
@@ -83,10 +86,9 @@ export interface AgentPlaces {
 
 /** Every agent Omoi runs, read now: its own, the ACP agents it knows, and those of the user's `acp.json`. */
 function allAgents(places: AgentPlaces = {}): { agents: KnownAgent[]; named: NamedAcpAgent[] } {
-	const { env } = places;
-	const own = [...KNOWN_AGENTS, ...ACP_PROGRAMS.map(program => acpAgent(program, env))];
+	const own = [...KNOWN_AGENTS, ...ACP_PROGRAMS.map(program => acpAgent(program, places))];
 	const named = namedAcpAgents(new Set(own.map(agent => agent.kind)), places.acpFile);
-	const theirs = named.flatMap(agent => (agent.program ? [acpAgent(agent.program, env)] : []));
+	const theirs = named.flatMap(agent => (agent.program ? [acpAgent(agent.program, places)] : []));
 	return { agents: [...own, ...theirs], named };
 }
 
@@ -122,7 +124,9 @@ export async function agentOffers(places?: AgentPlaces): Promise<AgentOffer[]> {
 		agents.map(async ({ kind, name, find }): Promise<AgentOffer | undefined> => {
 			const program = await find();
 			if (program.found) return { id: kind, name };
-			return ACP_PROGRAMS.some(acp => acp.id === kind) ? undefined : { id: kind, name, problem: program.message };
+			// One Omoi knows that is not installed is not offered; one that is, too old or broken, says so.
+			const absent = program.reason === "missing" && ACP_PROGRAMS.some(acp => acp.id === kind);
+			return absent ? undefined : { id: kind, name, problem: program.message };
 		}),
 	);
 	return [...offers.flatMap(offer => (offer ? [offer] : [])), ...wrong];
