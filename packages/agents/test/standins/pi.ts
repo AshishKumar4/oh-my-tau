@@ -212,9 +212,9 @@ async function runPrompt(text: string, images: number, request: string | undefin
 	run = { steers: [], aborted: false };
 	let result: { status: string; error?: { message: string; httpStatus?: number } } = { status: "completed" };
 	write({ type: "agent_start" });
-	// `vanish`: pi keeps the message as it does any (in its file once the conversation has an answer), then ends
-	// before it tells anything of it.
-	if (text.trim().split(/\s+/)[0] === "vanish") {
+	// `vanish` (plain words for a process started with STANDIN_VANISH=0): pi keeps the message as it does any (in its
+	// file once the conversation has an answer), then ends before it tells anything of it.
+	if (text.trim().split(/\s+/)[0] === "vanish" && process.env.STANDIN_VANISH !== "0") {
 		if (written()) {
 			const entryId = crypto.randomUUID().slice(0, 8);
 			session.users.push({ entryId, text, images });

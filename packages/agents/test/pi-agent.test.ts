@@ -311,6 +311,26 @@ describe("pi as an agent over its RPC", () => {
 			"vanish",
 		]);
 		expect(told.filter(({ event }) => event.type === "turn_end")).toHaveLength(1);
+
+		// A pi started with STANDIN_VANISH=0 takes the same words as any.
+		const previous = Bun.env.STANDIN_VANISH;
+		Bun.env.STANDIN_VANISH = "0";
+		try {
+			const third = await start(dir);
+			await third.agent.open(id, SETTINGS);
+			await third.agent.prompt({ id: "3", text: "vanish" });
+			expect(text(await third.turn())).toBe("Echo: vanish");
+			await third.agent.close();
+		} finally {
+			if (previous === undefined) delete Bun.env.STANDIN_VANISH;
+			else Bun.env.STANDIN_VANISH = previous;
+		}
+		const again = await Array.fromAsync(piSaved(sessions).history(id, dir.path()));
+		expect(again.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : []))).toEqual([
+			"hello",
+			"vanish",
+			"vanish",
+		]);
 	});
 
 	it("copies a conversation on the account of its model's provider before anything else, and none when none serves", async () => {
