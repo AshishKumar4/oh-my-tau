@@ -158,9 +158,13 @@ async function play(thread: string, turn: string, text: string) {
 			return end(thread, turn, "completed");
 		}
 		case "edit": {
-			const file = rest[0] ?? "a.txt";
-			const change = { path: file, kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-old\n+new" };
-			item(thread, turn, { type: "fileChange", id: `patch-${crypto.randomUUID().slice(0, 8)}`, changes: [change], status: "completed" });
+			// Codex names files by their full paths; a new file comes as its whole text.
+			const file = path.join(process.cwd(), rest[0] ?? "a.txt");
+			const changes = [
+				{ path: file, kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+				{ path: path.join(process.cwd(), "new.txt"), kind: { type: "add" }, diff: "hello\n" },
+			];
+			item(thread, turn, { type: "fileChange", id: `patch-${crypto.randomUUID().slice(0, 8)}`, changes, status: "completed" });
 			say(thread, turn, "Edited.");
 			return end(thread, turn, "completed");
 		}

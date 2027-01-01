@@ -11,6 +11,7 @@ import type { ToldAgentSession } from "@oh-my-pi/pi-coding-agent/remote/agent-se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentMode } from "../src/agent";
+import type { AccountsInUse } from "../src/accounts/handover";
 import { SessionServer } from "../src/session/server";
 import { Session } from "../src/session/session";
 import { StandIn, type StandInOptions, StandInStore } from "./stand-in";
@@ -106,6 +107,18 @@ export interface Running {
 }
 
 export let home: TempDir;
+
+/**
+ * The environment a process a test starts runs in: this one's, without the session variables of whatever runs the
+ * tests, in the test's own home.
+ */
+export function childEnvironment(extra: Record<string, string> = {}): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const [name, value] of Object.entries(Bun.env)) {
+		if (value !== undefined && !/^(PI|OMP)_/.test(name) && !/^XDG_(DATA|STATE|CACHE|CONFIG)_HOME$/.test(name)) env[name] = value;
+	}
+	return { ...env, HOME: home.path(), ...extra };
+}
 export const stops: (() => Promise<void>)[] = [];
 
 /** Each test of the file runs in a home of its own, and what it started stops after it. */
@@ -132,6 +145,8 @@ export async function run(
 		kind?: string;
 		/** Starts the agent the session runs on; a stand-in without it. */
 		start?: (onEvent: (event: AgentEvent) => void, cwd: string) => Promise<Agent>;
+		/** The accounts the agent runs on. */
+		accounts?: AccountsInUse;
 	} = {},
 ): Promise<Running> {
 	const cwd = home.join("project");
@@ -162,6 +177,7 @@ export async function run(
 		sessionManager,
 		settings: { mode: options.mode ?? ASK },
 		dialogs: server,
+		accounts: options.accounts,
 		start: async (onEvent: (event: AgentEvent) => void) => {
 			const failure = options.failures?.shift();
 			if (failure !== undefined) throw new Error(failure);

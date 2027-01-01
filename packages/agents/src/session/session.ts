@@ -5,7 +5,7 @@
  * Every message is known by its number, never by its words: the client's, or one of the session's own.
  */
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import type { RpcModelPickerResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type { RpcFollowAgent, RpcFollowStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { FollowedSession } from "@oh-my-pi/pi-coding-agent/remote/follower";
@@ -35,6 +35,7 @@ import type {
 	TurnEndReason,
 } from "../agent";
 import { LINE_ENTRY, type LineMessage, type LineRecord, outstanding } from "./line";
+import { cutArgs, cutMessage, cutText } from "./secrets";
 import { type StepEnd, Steps } from "./steps";
 
 /** The custom entry that names the agent and its conversation; the last one holds. */
@@ -66,6 +67,11 @@ export interface Dialogs {
 	/** The answers by question id; undefined when the user does not answer. */
 	question(questions: readonly Question[], signal: AbortSignal): Promise<Record<string, string[]> | undefined>;
 	permission(ask: PermissionAsk, signal: AbortSignal): Promise<"allow" | "always" | "deny" | undefined>;
+	/**
+	 * Whether the message `label` names arrived, which nothing else tells since the program stopped while it was on its
+	 * way: `again` to send it again, `arrived` when the agent has it; undefined while nobody answers.
+	 */
+	doubt(label: string, signal: AbortSignal): Promise<"again" | "arrived" | undefined>;
 }
 
 export interface SessionOptions {
@@ -126,17 +132,20 @@ export class Session implements FollowedSession {
 	readonly #sending = new Map<string, { waiting: Waiting; release: () => void }>();
 	/** Messages a crash left on their way: whether they arrived is read from the conversation when it opens again. */
 	#inDoubt: { waiting: Waiting; release: () => void }[] = [];
+	/**
+	 * Messages nothing tells of whether they arrived: the user is asked, and until they answer the line waits and each
+	 * keeps its place in `taken`, so that no client sends it again by itself.
+	 */
+	readonly #doubts = new Map<string, { waiting: Waiting; release: () => void; asking?: AbortController }>();
 	/** What was outstanding when the session started is settled: until then it serves nobody and sends nothing. */
 	#recovered = false;
-	/** Waiting messages being changed: the line holds still meanwhile. */
-	#changes = 0;
+	/** Every taking, change, removal, stop and send, whole, one after another: see {@link #serial}. */
+	#queue: Promise<unknown> = Promise.resolve();
 	readonly #ready = Promise.withResolvers<void>();
 	/** The running turn; `steers` false once it refused a steer, which then goes as the next turn's. */
 	#turn: { id: string | undefined; steers?: false } | undefined;
-	/** What the running turn was given: the input it began with and those that steered it. */
-	#turnInputs: AgentInput[] = [];
-	/** The accounts that met their limit in the running turn: the session goes around them once. */
-	readonly #limited = new Set<string>();
+	/** The accounts that met their limit in the running turn, by their rows: the session goes around them once. */
+	readonly #limited = new Set<number>();
 	/** The token ran out in the running turn and was renewed: once a turn. */
 	#renewedInTurn = false;
 	/** When the limit the program told of last ends, epoch ms. */
@@ -153,7 +162,7 @@ export class Session implements FollowedSession {
 	/** The try the program is at after it failed to reach its model; undefined while it is not retrying. */
 	#retrying: number | undefined;
 	#pumping = false;
-	/** The user stopped the agent: what waits goes with their next message. */
+	/** The user stopped the agent: what waits goes with their next message. Noted on disk, so a restart keeps it. */
 	#held = false;
 	#compacting = false;
 	#contextTokens: number | undefined;
@@ -183,7 +192,7 @@ export class Session implements FollowedSession {
 		this.sessionManager.onEntryAppended(entry => this.taken.written(entry));
 		this.#steps = new Steps(
 			{
-				append: message => this.sessionManager.appendMessage(message),
+				append: message => this.#append(message),
 				emit: event => this.#emit(event),
 				streaming: message => {
 					this.agent.state.streamMessage = message;
@@ -205,22 +214,57 @@ export class Session implements FollowedSession {
 	 * it starts; the next message starts it again.
 	 */
 	async start(): Promise<void> {
-		for (const { message, sent } of outstanding(this.sessionManager.getBranch())) {
+		const { items, held } = outstanding(this.sessionManager.getBranch());
+		this.#held = held;
+		for (const { message, standing } of items) {
 			const waiting = waitingOf(message);
 			const release = message.submission === undefined ? () => {} : this.taken.take(message.submission, message.text);
-			if (sent) {
-				this.#inDoubt.push({ waiting, release });
-				continue;
+			if (standing === "sent") this.#inDoubt.push({ waiting, release });
+			else if (standing === "doubt") this.#doubts.set(waiting.input.id, { waiting, release });
+			else {
+				this.#line.push(waiting);
+				release();
 			}
-			this.#line.push(waiting);
-			release();
 		}
 		this.#titleFromFirst();
 		await this.#agent().catch(() => undefined);
 		this.#recovered = true;
 		this.#ready.resolve();
 		this.#lineChanged();
+		this.askDoubts();
 		void this.#pump();
+	}
+
+	/**
+	 * Asks the user of each message in doubt that nobody is asked of now: at the start, and whenever a client comes,
+	 * as an answer left open is asked again.
+	 */
+	askDoubts(): void {
+		for (const [id, doubt] of this.#doubts) {
+			if (doubt.asking || this.#closed) continue;
+			const asking = new AbortController();
+			doubt.asking = asking;
+			void this.#options.dialogs
+				.doubt(queueChipText(doubt.waiting.message), asking.signal)
+				.catch(() => undefined)
+				.then(answer =>
+					this.#serial(async () => {
+						doubt.asking = undefined;
+						if (answer === undefined || this.#doubts.get(id) !== doubt) return;
+						this.#doubts.delete(id);
+						if (answer === "arrived") {
+							this.#write(doubt.waiting);
+						} else {
+							await this.#note({ op: "again", id });
+							this.#line.unshift(doubt.waiting);
+							this.#held = false;
+						}
+						doubt.release();
+						this.#lineChanged();
+					}),
+				)
+				.then(() => this.#pump());
+		}
 	}
 
 	/** Settles once what was outstanding at the start is settled: no client is served before. */
@@ -356,59 +400,77 @@ export class Session implements FollowedSession {
 	 * on its way or in the transcript, is not taken again; one without a number gets one of the session's own.
 	 */
 	async submit(submission: Submission): Promise<void> {
-		if (submission.submission !== undefined && this.taken.knows(submission.submission)) return;
-		const message: LineMessage = {
-			id: submission.submission ?? crypto.randomUUID(),
-			text: submission.text,
-			kind: submission.behavior === "steer" ? "steering" : "followUp",
-			...(submission.images && { images: submission.images }),
-			...(submission.submission !== undefined && { submission: submission.submission }),
-			...(submission.sentBy !== undefined && { sentBy: submission.sentBy }),
-		};
-		await this.#note({ op: "take", message });
-		const waiting = waitingOf(message);
-		const release = message.submission === undefined ? () => {} : this.taken.take(message.submission, message.text);
-		this.#line.push(waiting);
-		release();
-		this.#held = false;
-		this.#lineChanged();
+		await this.#serial(async () => {
+			if (submission.submission !== undefined && this.taken.knows(submission.submission)) return;
+			const message: LineMessage = {
+				id: submission.submission ?? crypto.randomUUID(),
+				text: submission.text,
+				kind: submission.behavior === "steer" ? "steering" : "followUp",
+				...(submission.images && { images: submission.images }),
+				...(submission.submission !== undefined && { submission: submission.submission }),
+				...(submission.sentBy !== undefined && { sentBy: submission.sentBy }),
+			};
+			await this.#note({ op: "take", message });
+			const waiting = waitingOf(message);
+			const release = message.submission === undefined ? () => {} : this.taken.take(message.submission, message.text);
+			this.#line.push(waiting);
+			release();
+			this.#held = false;
+			this.#lineChanged();
+		});
 		void this.#pump();
 	}
 
 	/** Changes a waiting numbered message where it stands (CONTRACT 3e); false once the agent has it. */
-	async edit(submission: string, text: string, images: readonly ImageContent[] | undefined): Promise<boolean> {
-		const waiting = this.#line.find(item => item.submission === submission);
-		if (!waiting) return false;
-		const input: AgentInput = { id: waiting.input.id, text, images: images ?? waiting.input.images };
-		await this.#changing(() => this.#note({ op: "edit", id: input.id, text, ...(input.images && { images: input.images }) }));
-		const replaced: Waiting = { ...waiting, input, message: userMessage(input, submission, waiting.sentBy) };
-		this.#line = this.#line.map(item => (item === waiting ? replaced : item));
-		this.taken.relabel(submission, text);
-		this.#lineChanged();
-		void this.#pump();
-		return true;
+	edit(submission: string, text: string, images: readonly ImageContent[] | undefined): Promise<boolean> {
+		return this.#serial(async () => {
+			const waiting = this.#line.find(item => item.submission === submission);
+			if (!waiting) return false;
+			const input: AgentInput = { id: waiting.input.id, text, images: images ?? waiting.input.images };
+			await this.#note({ op: "edit", id: input.id, text, ...(input.images && { images: input.images }) });
+			const replaced: Waiting = { ...waiting, input, message: userMessage(input, input.id, waiting.sentBy) };
+			this.#line = this.#line.map(item => (item === waiting ? replaced : item));
+			this.taken.relabel(submission, text);
+			this.#lineChanged();
+			return true;
+		});
 	}
 
 	/** Takes a waiting numbered message out of the line (CONTRACT 3e): its words, or undefined once the agent has it. */
-	async remove(submission: string): Promise<{ text: string; images?: ImageContent[] } | undefined> {
-		const waiting = this.#line.find(item => item.submission === submission);
-		if (!waiting) return undefined;
-		await this.#changing(() => this.#note({ op: "remove", id: waiting.input.id }));
-		this.#line = this.#line.filter(item => item !== waiting);
-		this.taken.check();
-		this.#lineChanged();
-		void this.#pump();
-		return { text: waiting.input.text, images: waiting.input.images ? [...waiting.input.images] : undefined };
+	remove(submission: string): Promise<{ text: string; images?: ImageContent[] } | undefined> {
+		return this.#serial(async () => {
+			const waiting = this.#line.find(item => item.submission === submission);
+			if (!waiting) return undefined;
+			await this.#note({ op: "remove", id: waiting.input.id });
+			this.#line = this.#line.filter(item => item !== waiting);
+			this.taken.check();
+			this.#lineChanged();
+			return { text: waiting.input.text, images: waiting.input.images ? [...waiting.input.images] : undefined };
+		});
 	}
 
-	/** Runs `change` of a waiting message while nothing of the line goes to the agent, so that it changes in its place. */
-	async #changing(change: () => Promise<void>): Promise<void> {
-		this.#changes++;
-		try {
-			await change();
-		} finally {
-			this.#changes--;
-		}
+	/**
+	 * Stops the running turn. What waits stays in line and goes with the user's next message, across a restart too;
+	 * nothing the session was about to send goes.
+	 */
+	async abort(): Promise<void> {
+		const program = await this.#serial(async () => {
+			await this.#note({ op: "hold" });
+			this.#held = true;
+			this.#statusChanged();
+			return this.#turn ? this.#program : undefined;
+		});
+		await program?.stop();
+	}
+
+	/**
+	 * Runs `operation` after every one queued before it, whole, its record on disk included: what clients ask of the
+	 * line and what the session sends from it happen one after another, in the order they came.
+	 */
+	#serial<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.#queue.then(operation);
+		this.#queue = run.catch(() => undefined);
+		return run;
 	}
 
 	/** Writes a step of a message's way in the transcript, on disk before the caller goes on. */
@@ -421,13 +483,6 @@ export class Session implements FollowedSession {
 	async #durable(): Promise<void> {
 		await this.sessionManager.ensureOnDisk();
 		this.sessionManager.flushSync();
-	}
-
-	/** Stops the running turn. What waits stays in line and goes with the user's next message. */
-	async abort(): Promise<void> {
-		this.#held = true;
-		const program = this.#program;
-		if (program && this.#turn) await program.stop();
 	}
 
 	async setModel(model: string, effort?: string): Promise<void> {
@@ -493,7 +548,7 @@ export class Session implements FollowedSession {
 
 	/** The program does not run: the session tells why, in its status and in the chat, until it runs again. */
 	#fault(problem: string): void {
-		this.#problem = problem;
+		this.#problem = this.#redact(problem);
 		this.#emit({ type: "notice", level: "error", message: problem });
 		this.#statusChanged();
 	}
@@ -522,12 +577,12 @@ export class Session implements FollowedSession {
 		this.#settings = { ...this.#settings, model: opened.model ?? this.#settings.model, effort: opened.effort ?? this.#settings.effort };
 		if (program.capabilities.models) {
 			this.#models = await program.models().catch(error => {
-				logger.warn("The agent did not list its models", { error: String(error) });
+				logger.warn("The agent did not list its models", { error: this.#redact(String(error)) });
 				return this.#models;
 			});
 		}
 		if (isNew) await this.#record();
-		await this.#reconcile(opened);
+		await this.#serial(() => this.#reconcile(opened));
 		this.#emit({ type: "model_changed" });
 		return program;
 	}
@@ -537,7 +592,7 @@ export class Session implements FollowedSession {
 	 * conversation holds. Its inputs after the last one the transcript has, known by number or by place, are written;
 	 * among them, a message that was on its way is known by its number, and by its words only where it was the single
 	 * one on its way and the program keeps no numbers. One the conversation lacks waits in line again; where nothing
-	 * tells, the user decides.
+	 * tells, the user is asked (see {@link askDoubts}).
 	 */
 	async #reconcile(opened: AgentConversation): Promise<void> {
 		const doubts = this.#inDoubt;
@@ -561,34 +616,33 @@ export class Session implements FollowedSession {
 			}
 			// Typed in the agent's own window while the session did not hear it.
 			this.#steps.close();
-			this.sessionManager.appendMessage({ role: "user", content: input.text, timestamp: Date.now() });
+			this.#append({ role: "user", content: input.text, timestamp: Date.now() });
 		}
 		const lacks = fresh !== undefined && (keepsNumbers || doubts.length === 1);
 		for (const doubt of onWay.values()) {
+			const { id } = doubt.waiting.input;
 			if (lacks) {
-				await this.#note({ op: "back", id: doubt.waiting.input.id });
+				await this.#note({ op: "back", id });
 				this.#line.unshift(doubt.waiting);
+				doubt.release();
 			} else {
-				await this.#note({ op: "doubt", id: doubt.waiting.input.id });
-				this.#emit({
-					type: "notice",
-					level: "warning",
-					message: `The agent may have your message "${queueChipText(doubt.waiting.message)}" already, as it ended while it had it: send it again if its answer lacks it.`,
-				});
+				await this.#note({ op: "doubt", id });
+				this.#doubts.set(id, doubt);
 			}
-			doubt.release();
 		}
 		if (doubts.length > 0) this.#lineChanged();
+		if (this.#recovered) this.askDoubts();
 	}
 
 	/** Whether the line may go to the agent now. */
 	#sends(): boolean {
-		return this.#recovered && !this.#moving && !this.#held && this.#changes === 0 && !this.#closed;
+		return this.#recovered && !this.#moving && !this.#held && this.#doubts.size === 0 && !this.#closed;
 	}
 
 	/**
 	 * Sends what waits, one at a time, in the order the status tells it: a turn's first input when none runs, else
-	 * steering where the agent takes it. After the user stopped the agent nothing goes until their next message.
+	 * steering where the agent takes it. After the user stopped the agent nothing goes until their next message, and
+	 * nothing while a message is in doubt.
 	 */
 	async #pump(): Promise<void> {
 		if (this.#pumping || !this.#sends()) return;
@@ -597,14 +651,17 @@ export class Session implements FollowedSession {
 			for (;;) {
 				if (!this.#sends()) return;
 				const needed = this.#line.length > 0 || this.#inDoubt.length > 0;
-				const program = this.#program ?? (needed ? await this.#agent() : undefined);
-				// The user may have stopped the agent, or changed a message, while the program started.
-				if (!program || !this.#sends()) return;
-				const turn = this.#turn;
-				if (turn && (!program.capabilities.steer || turn.steers === false)) return;
-				const waiting = turn ? this.#line.find(item => item.kind === "steering") : this.#ordered()[0];
-				if (!waiting) return;
-				await this.#send(program, waiting, turn !== undefined);
+				let program = this.#program ?? (needed ? await this.#agent() : undefined);
+				if (!program) return;
+				if (!this.#turn && this.#line.length > 0) {
+					// Each turn runs on the account the store serves for it now.
+					const serves = await this.#accountFor(program);
+					if (serves === undefined) return;
+					program = serves;
+				}
+				const sent = await this.#serial(async () => this.#sendNext(program));
+				if (!sent) return;
+				await this.#sent(program, sent);
 			}
 		} catch {
 			// The program did not start: #agent told why. The line waits for the next message.
@@ -614,58 +671,95 @@ export class Session implements FollowedSession {
 	}
 
 	/**
-	 * Sends `waiting`, noted on disk first. The agent took it once it tells `input`: from then on a turn that fails
-	 * keeps it. One it did not take waits again where it stood: refused, with the reason as the session's problem until
-	 * the user's next message; a steer the turn ended before, as the next turn's.
+	 * Before a turn, the store is asked which account serves it now, with its model: the program goes on, starts again
+	 * on the account that serves, or no turn begins and the session tells why.
 	 */
-	async #send(program: Agent, waiting: Waiting, steers: boolean): Promise<void> {
+	async #accountFor(program: Agent): Promise<Agent | undefined> {
+		const accounts = this.#options.accounts;
+		if (!accounts) return program;
+		const serves = await accounts.serves(this.#settings.model);
+		if (serves === "same") return program;
+		if (serves === "none") {
+			this.#problem = `No account of Omoi Agent serves ${program.name} now: the message waits.`;
+			this.#statusChanged();
+			return undefined;
+		}
+		this.#moving = true;
+		try {
+			return await this.#restart(program);
+		} finally {
+			this.#moving = false;
+		}
+	}
+
+	/**
+	 * In the queue: the next message goes, noted on disk first, once nothing holds the line. The call is begun here and
+	 * settled in {@link #sent}.
+	 */
+	async #sendNext(program: Agent): Promise<{ waiting: Waiting; steers: boolean; call: Promise<boolean> } | undefined> {
+		if (!this.#sends() || this.#program !== program) return undefined;
+		const turn = this.#turn;
+		if (turn && (!program.capabilities.steer || turn.steers === false)) return undefined;
+		const waiting = turn ? this.#line.find(item => item.kind === "steering") : this.#ordered()[0];
+		if (!waiting) return undefined;
+		const steers = turn !== undefined;
 		const { id } = waiting.input;
+		await this.#note({ op: "send", id });
 		const release = this.taken.hold(waiting.submission);
 		this.#line = this.#line.filter(item => item !== waiting);
 		this.#sending.set(id, { waiting, release });
 		this.#lineChanged();
 		if (!steers) {
 			this.#turn = { id: undefined };
-			this.#turnInputs = [];
 			this.#limited.clear();
 			this.#renewedInTurn = false;
 		}
+		const call = steers ? program.steer(waiting.input) : program.prompt(waiting.input).then(() => true);
+		return { waiting, steers, call };
+	}
+
+	/**
+	 * The agent took the message once it tells `input`: from then on a turn that fails keeps it. One it did not take
+	 * waits again where it stood: refused, with the reason as the session's problem until the user's next message; a
+	 * steer the turn ended before, as the next turn's. One the program had when it ended is settled when it opens again.
+	 */
+	async #sent(program: Agent, sent: { waiting: Waiting; steers: boolean; call: Promise<boolean> }): Promise<void> {
+		const { waiting, steers } = sent;
+		const { id } = waiting.input;
 		let error: unknown;
-		let steered = true;
+		let taken = true;
 		try {
-			await this.#note({ op: "send", id });
-			if (steers) steered = await program.steer(waiting.input);
-			else await program.prompt(waiting.input);
+			taken = await sent.call;
 		} catch (failure) {
 			error = failure;
 		}
-		const unsent = this.#sending.get(id);
-		if (!unsent) return;
-		this.#sending.delete(id);
-		if (this.#program !== program) {
-			// The program ended while it had the message: whether it arrived is read when the conversation opens again.
-			this.#inDoubt.push(unsent);
-			return;
-		}
-		await this.#note({ op: "back", id }).catch(failure => {
-			logger.warn("The session could not note a message back in its line", { error: String(failure) });
+		await this.#serial(async () => {
+			const unsent = this.#sending.get(id);
+			if (!unsent) return;
+			this.#sending.delete(id);
+			if (this.#program !== program) {
+				this.#inDoubt.push(unsent);
+				return;
+			}
+			await this.#note({ op: "back", id });
+			this.#line.unshift(waiting);
+			unsent.release();
+			if (!steers && this.#turn?.id === undefined) this.#turn = undefined;
+			if (error !== undefined) {
+				this.#problem = this.#redact(`${program.name} did not take the message: ${error instanceof Error ? error.message : String(error)}`);
+				await this.#note({ op: "hold" });
+				this.#held = true;
+			} else if (!taken && this.#turn) {
+				this.#turn.steers = false;
+			}
+			this.#lineChanged();
 		});
-		this.#line.unshift(waiting);
-		unsent.release();
-		if (!steers && this.#turn?.id === undefined) this.#turn = undefined;
-		if (error !== undefined) {
-			this.#problem = `${program.name} did not take the message: ${error instanceof Error ? error.message : String(error)}`;
-			this.#held = true;
-		} else if (!steered && this.#turn) {
-			this.#turn.steers = false;
-		}
-		this.#lineChanged();
 	}
 
 	/** The agent took `waiting`: its entry goes after what the agent wrote before it. */
 	#write(waiting: Waiting): void {
 		this.#steps.close();
-		this.sessionManager.appendMessage({ ...waiting.message, timestamp: Date.now() });
+		this.#append({ ...waiting.message, timestamp: Date.now() });
 		this.#titleFromFirst();
 	}
 
@@ -690,7 +784,7 @@ export class Session implements FollowedSession {
 		try {
 			this.#handle(program, event);
 		} catch (error) {
-			logger.warn("An agent event was not handled", { type: event.type, error: String(error) });
+			logger.warn("An agent event was not handled", { type: event.type, error: this.#redact(String(error)) });
 		}
 	}
 
@@ -714,14 +808,13 @@ export class Session implements FollowedSession {
 				const sent = this.#sending.get(event.id);
 				if (!sent) return;
 				this.#sending.delete(event.id);
-				this.#turnInputs.push(sent.waiting.input);
 				this.#write(sent.waiting);
 				sent.release();
 				return;
 			}
 			case "user_message":
 				this.#steps.close();
-				this.sessionManager.appendMessage({
+				this.#append({
 					role: "user",
 					content: userContent(event.text, event.images),
 					timestamp: Date.now(),
@@ -729,20 +822,25 @@ export class Session implements FollowedSession {
 				this.#titleFromFirst();
 				return;
 			case "text":
-				if (event.subagent === undefined) this.#steps.text(event.delta);
+				if (event.subagent === undefined) this.#steps.text(this.#redact(event.delta));
 				return;
 			case "thinking":
-				if (event.subagent === undefined) this.#steps.thinking(event.delta);
+				if (event.subagent === undefined) this.#steps.thinking(this.#redact(event.delta));
 				return;
 			case "tool_start":
 				if (event.subagent !== undefined) return this.#subagentTool(event.subagent, event.tool);
-				this.#steps.toolStart(event.call, event);
+				this.#steps.toolStart(event.call, { tool: event.tool, args: cutArgs(event.args, this.#secrets()) });
 				return;
 			case "tool_output":
-				if (event.subagent === undefined) this.#steps.toolOutput(event.call, event.delta);
+				if (event.subagent === undefined) this.#steps.toolOutput(event.call, this.#redact(event.delta));
 				return;
 			case "tool_end":
-				if (event.subagent === undefined) this.#steps.toolEnd(event.call, event);
+				if (event.subagent !== undefined) return;
+				this.#steps.toolEnd(event.call, {
+					...event,
+					output: this.#redact(event.output),
+					changes: event.changes?.map(change => ({ ...change, diff: this.#redact(change.diff) })),
+				});
 				return;
 			case "plan":
 				this.#todos = todoPhases(event.todos);
@@ -909,7 +1007,7 @@ export class Session implements FollowedSession {
 	 */
 	async #nextAccount(accounts: AccountsInUse, message: string | undefined): Promise<boolean> {
 		const met = accounts.current;
-		if (met !== undefined) this.#limited.add(met);
+		if (met !== undefined) this.#limited.add(met.id);
 		const move = await accounts.reached(message ?? "", this.#limitUntil);
 		if (move.moved) return true;
 		this.#stopAtLimit(move.until ?? this.#limitUntil);
@@ -918,8 +1016,8 @@ export class Session implements FollowedSession {
 
 	/**
 	 * Moves the turn to a new start of the program, on the account `prepare` makes ready, and goes on where it stopped:
-	 * with "Continue." when the conversation holds what the turn was given, else with what it lacks. Where the program
-	 * does not tell what it holds, the turn ends there and the user decides.
+	 * every input the turn was given is in the conversation, as the agent told when it took each, so the session says
+	 * "Continue." in the user's stead, which the chat shows as its own line. Once around the accounts in a turn.
 	 */
 	async #goOn(program: Agent, accounts: AccountsInUse, prepare: () => Promise<boolean>): Promise<void> {
 		this.#moving = true;
@@ -927,40 +1025,34 @@ export class Session implements FollowedSession {
 			if (!(await prepare())) return;
 			const next = await this.#restart(program);
 			const account = accounts.current;
-			if (account !== undefined && this.#limited.has(account)) return this.#stopAtLimit(this.#limitUntil);
-			const opened = this.#opened;
-			const lacking = opened && lackingInputs(opened, knownInputs(this.sessionManager.getBranch()), this.#turnInputs);
-			if (lacking === undefined) {
-				this.#turnOver();
-				this.#emit({
-					type: "notice",
-					level: "warning",
-					message: `${next.name} went on with ${account ?? "its own sign-in"} and does not tell whether it holds your last message: send it again if its answer lacks it.`,
-				});
-				return;
-			}
+			if (account !== undefined && this.#limited.has(account.id)) return this.#stopAtLimit(this.#limitUntil);
 			const own: AgentInput = { id: crypto.randomUUID(), text: CONTINUE };
-			const [first = own, ...rest] = lacking;
-			this.#steps.close();
-			this.sessionManager.appendCustomMessageEntry(
-				AGENT_ACCOUNT_ENTRY,
-				`Went on with ${account ?? "its own sign-in"}`,
-				true,
-				{ account, ...(first === own && { input: own.id }) },
-				"agent",
-				undefined,
-				true,
-			);
-			await this.#durable();
-			if (first === own) this.#turnInputs.push(own);
-			await next.prompt(first);
-			for (const input of rest) await next.steer(input);
+			const went = await this.#serial(async () => {
+				// The user may have stopped the agent meanwhile: then nothing goes.
+				if (this.#held || this.#program !== next) return false;
+				this.#steps.close();
+				this.sessionManager.appendCustomMessageEntry(
+					AGENT_ACCOUNT_ENTRY,
+					`Went on with ${account?.label ?? "its own sign-in"}`,
+					true,
+					{ account: account?.label, input: own.id },
+					"agent",
+					undefined,
+					true,
+				);
+				await this.#durable();
+				this.#turn = { id: undefined };
+				return true;
+			});
+			if (!went) return this.#turnOver();
+			await next.prompt(own);
 		} catch (error) {
 			this.#turnOver();
-			if (this.#program) this.#emit({ type: "notice", level: "error", message: String(error) });
+			if (this.#program) this.#emit({ type: "notice", level: "error", message: this.#redact(String(error)) });
 		} finally {
 			this.#moving = false;
 		}
+		void this.#pump();
 	}
 
 	/** Every account met its limit in this turn: the session stops, telling when the first one serves again. */
@@ -969,7 +1061,6 @@ export class Session implements FollowedSession {
 		const problem = `Every account met its limit${when}.`;
 		this.#steps.close();
 		this.sessionManager.appendCustomMessageEntry(AGENT_ACCOUNT_ENTRY, problem, true, { until }, "agent", undefined, true);
-		this.#held = true;
 		this.#turnOver();
 		this.#problem = problem;
 		this.#statusChanged();
@@ -1044,7 +1135,22 @@ export class Session implements FollowedSession {
 	}
 
 	#emit(event: AgentSessionEvent): void {
-		for (const listener of this.#listeners) listener(event);
+		const told = event.type === "notice" ? { ...event, message: this.#redact(event.message) } : event;
+		for (const listener of this.#listeners) listener(told);
+	}
+
+	/** The tokens the session handed the program: nothing it writes or tells holds one. */
+	#secrets(): readonly string[] {
+		return this.#options.accounts?.secrets ?? [];
+	}
+
+	#redact(text: string): string {
+		return cutText(text, this.#secrets());
+	}
+
+	/** Writes `message` in the transcript, without the handed tokens. */
+	#append(message: UserMessage | AssistantMessage | ToolResultMessage): void {
+		this.sessionManager.appendMessage(cutMessage(message, this.#secrets()));
 	}
 }
 
@@ -1142,16 +1248,6 @@ function freshInputs(held: readonly HeldInput[], from: number | undefined, known
 	if (last >= 0) return held.slice(last + 1);
 	if (from !== undefined) return held.slice(Math.max(0, known.length - from));
 	return known.length === 0 || held.length === 0 ? held : undefined;
-}
-
-/** Of `mine`, the last inputs the transcript has, those the conversation lacks: by number, else by place; undefined when nothing tells. */
-function lackingInputs(opened: AgentConversation, known: readonly KnownInput[], mine: readonly AgentInput[]): AgentInput[] | undefined {
-	const held = opened.inputs;
-	if (!held) return undefined;
-	if (held.some(input => input.id !== undefined)) return mine.filter(input => !held.some(item => item.id === input.id));
-	if (opened.inputsFrom === undefined) return undefined;
-	const missing = known.length - (opened.inputsFrom + held.length);
-	return missing > 0 ? mine.slice(-missing) : [];
 }
 
 /** Whether a held input without a number has the words and pictures of `input`. */

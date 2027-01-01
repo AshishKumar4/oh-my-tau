@@ -24,10 +24,12 @@ import type {
 	TurnEndReason,
 } from "../agent";
 import { codexLaunch } from "../accounts/codex";
+import { type Hunk, sessionPath, unifiedDiff } from "../diff";
 import { CodexClient, CodexError } from "../wire/codex/client";
 import { frameProblem } from "../wire/process";
 import { findCodex } from "../wire/codex/program";
 import {
+	type CodexFileChange,
 	type CodexItem,
 	type CodexSkill,
 	type CodexPolicy,
@@ -160,6 +162,7 @@ export class CodexAgent implements Agent {
 			home: start.home,
 			env: launch.env,
 			args: launch.args,
+			onAccount: launch.onAccount,
 			onNotification: (method, params) => this.#notified(method, params),
 			onRequest: (method, params, id) => this.#requested(method, params, String(id)),
 			onExit: code => this.#exited(code),
@@ -603,7 +606,7 @@ export class CodexAgent implements Agent {
 			case "collabAgentToolCall":
 				return this.#collab(item, completed);
 		}
-		const call = callOf(item);
+		const call = callOf(item, this.#cwd);
 		if (!call) return;
 		if (!completed) {
 			if (item.type === "fileChange") this.#changes.set(item.id, (item.changes ?? []).map(change => change.path));
@@ -613,7 +616,7 @@ export class CodexAgent implements Agent {
 		const streamed = this.#output.get(item.id) ?? "";
 		this.#output.delete(item.id);
 		this.#changes.delete(item.id);
-		this.#emit({ type: "tool_end", call: item.id, ...callEnd(item, streamed), subagent });
+		this.#emit({ type: "tool_end", call: item.id, ...callEnd(item, streamed, this.#cwd), subagent });
 	}
 
 	/** Codex starts, messages or waits for its own agents: a call, and each agent it names a subagent. */
@@ -812,13 +815,44 @@ function subagentEnd(status: string): "done" | "failed" | "stopped" | undefined 
 	}
 }
 
+/**
+ * A change of Codex's as a unified diff from the session's folder. Codex tells a new or deleted file by its whole text,
+ * and an update by its hunks, followed by where it moved the file.
+ */
+function changeDiff(cwd: string, change: CodexFileChange): string {
+	const file = sessionPath(cwd, change.path);
+	switch (change.kind.type) {
+		case "add":
+			return unifiedDiff(file, [wholeText(change.diff, "+")]);
+		case "delete":
+			return unifiedDiff(file, [wholeText(change.diff, "-")]);
+		default: {
+			const moved = change.kind.move_path ?? undefined;
+			const suffix = moved === undefined ? "" : `\n\nMoved to: ${moved}`;
+			const hunks = suffix && change.diff.endsWith(suffix) ? change.diff.slice(0, -suffix.length) : change.diff;
+			const to = moved === undefined ? file : sessionPath(cwd, moved);
+			return [`--- a/${file}`, `+++ b/${to}`, hunks.replace(/\n$/, "")].join("\n");
+		}
+	}
+}
+
+/** A file's whole text as one hunk: every line added, or every line removed. */
+function wholeText(text: string, sign: "+" | "-"): Hunk {
+	const lines = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+	const count = text ? lines.length : 0;
+	const marked = text ? lines.map(line => `${sign}${line}`) : [];
+	return sign === "+"
+		? { oldStart: 0, oldLines: 0, newStart: count ? 1 : 0, newLines: count, lines: marked }
+		: { oldStart: count ? 1 : 0, oldLines: count, newStart: 0, newLines: 0, lines: marked };
+}
+
 /** The omp tool a Codex item stands for, so that it gets that tool's card. */
-function callOf(item: CodexItem): { tool: string; args: Record<string, unknown> } | undefined {
+function callOf(item: CodexItem, cwd: string): { tool: string; args: Record<string, unknown> } | undefined {
 	switch (item.type) {
 		case "commandExecution":
 			return { tool: "bash", args: { command: item.command ?? "", ...(item.cwd !== undefined && { cwd: item.cwd }) } };
 		case "fileChange": {
-			const paths = (item.changes ?? []).map(change => change.path);
+			const paths = (item.changes ?? []).map(change => sessionPath(cwd, change.path));
 			return { tool: "edit", args: { path: paths.join(", ") } };
 		}
 		case "mcpToolCall":
@@ -841,6 +875,7 @@ function callOf(item: CodexItem): { tool: string; args: Record<string, unknown> 
 function callEnd(
 	item: CodexItem,
 	streamed: string,
+	cwd: string,
 ): { output: string; isError: boolean; exitCode?: number; changes?: FileChange[] } {
 	const failed = item.status === "failed" || item.status === "declined";
 	switch (item.type) {
@@ -851,14 +886,15 @@ function callEnd(
 			return { output: output || declined, isError: failed || (exitCode !== undefined && exitCode !== 0), exitCode };
 		}
 		case "fileChange": {
-			const changes = (item.changes ?? []).map(
-				(change): FileChange => ({
-					path: change.path,
+			const changes = (item.changes ?? []).map((change): FileChange => {
+				const movedTo = change.kind.type === "update" && change.kind.move_path ? sessionPath(cwd, change.kind.move_path) : undefined;
+				return {
+					path: sessionPath(cwd, change.path),
 					kind: change.kind.type,
-					diff: change.diff,
-					...(change.kind.type === "update" && change.kind.move_path ? { movedTo: change.kind.move_path } : {}),
-				}),
-			);
+					diff: changeDiff(cwd, change),
+					...(movedTo !== undefined && { movedTo }),
+				};
+			});
 			const output = failed
 				? `The change was not made${item.status === "declined" ? ": it was not allowed" : ""}.`
 				: changes.map(change => `${change.kind === "add" ? "Added" : change.kind === "delete" ? "Deleted" : "Changed"} ${change.movedTo ?? change.path}`).join("\n");

@@ -20,6 +20,8 @@ export interface SessionPlace {
 
 /** Times one client is asked: again after an answer that does not fit, but not without end. */
 const MAX_ASKS = 3;
+const SEND_AGAIN = "Send it again";
+const ARRIVED = "It arrived";
 /** State changes this close together are written once. */
 const TELL_DELAY_MS = 100;
 
@@ -52,6 +54,8 @@ export class SessionServer implements Dialogs {
 			const client = new SessionClient(session, this.#name, connection, () => this.#clients.delete(client));
 			this.#clients.add(client);
 			for (const present of this.#dialogs) present(client);
+			// An answer nobody gave is asked again of whoever comes.
+			session.askDoubts();
 		});
 		this.#server = server;
 		const later = () => this.#tellLater();
@@ -83,6 +87,17 @@ export class SessionServer implements Dialogs {
 					if (!result || result.timedOut) return undefined;
 					return questionAnswers(questions, result.data);
 				}),
+			signal,
+		);
+	}
+
+	doubt(label: string, signal: AbortSignal): Promise<"again" | "arrived" | undefined> {
+		const title = `${this.#name} stopped while this message was on its way, and cannot tell whether it arrived: "${label}"`;
+		return this.#ask(
+			(client, settled) =>
+				client
+					.showSelect(title, [SEND_AGAIN, ARRIVED], settled)
+					.then(choice => (choice === SEND_AGAIN ? "again" : choice === ARRIVED ? "arrived" : undefined)),
 			signal,
 		);
 	}
