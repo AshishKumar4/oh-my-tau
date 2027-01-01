@@ -161,6 +161,8 @@ export class SessionClient {
 				this.#formFormat = command.format;
 				return rpcSuccess(id, command.type, { format: command.format });
 			case "follow":
+				// What the session tells is what it settled after a crash: it answers once it did.
+				await session.ready;
 				this.#follower ??= new Follower(
 					session,
 					() => session.status(),
@@ -188,16 +190,18 @@ export class SessionClient {
 			case "edit_queued_message":
 				return this.#gate.enqueue(async () => {
 					if (!isSubmission(command.submission)) return rpcError(id, command.type, NO_SUBMISSION);
+					await session.ready;
 					const refusal = numberedRefusal(command.message);
 					if (refusal) return rpcError(id, command.type, refusal);
 					return rpcSuccess(id, command.type, {
-						edited: session.edit(command.submission, command.message, command.images),
+						edited: await session.edit(command.submission, command.message, command.images),
 					});
 				});
 			case "remove_waiting_message":
 				return this.#gate.enqueue(async () => {
 					if (!isSubmission(command.submission)) return rpcError(id, command.type, NO_SUBMISSION);
-					const removed = session.remove(command.submission);
+					await session.ready;
+					const removed = await session.remove(command.submission);
 					return fitRemoveQueuedMessageResponse(
 						id,
 						removed,
@@ -309,9 +313,9 @@ export class SessionClient {
 	}
 
 	/**
-	 * Takes a message into the session's line, in the order the client sent it. A numbered one goes once (CONTRACT
-	 * 3c): the session answers a resend of one it has as success and takes nothing. One an abort sent after it
-	 * reached first is not taken.
+	 * Takes a message into the session's line, in the order the client sent it, and answers once it is on disk. A
+	 * numbered one goes once (CONTRACT 3c): the session answers a resend of one it has as success and takes nothing.
+	 * One an abort sent after it reached first is not taken.
 	 */
 	#submit(
 		command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>,
@@ -319,6 +323,8 @@ export class SessionClient {
 	): Promise<RpcResponse> {
 		return this.#gate.enqueue(async () => {
 			const { id, type, message, images, submission } = command;
+			// A message is taken only once the session settled what it had: a resend of one it had is then known.
+			await this.#session.ready;
 			if (submission !== undefined) {
 				const refusal = numberedRefusal(message) ?? (!message.trim() && !images?.length ? EMPTY_MESSAGE_REFUSAL : undefined);
 				if (refusal) return rpcError(id, type, refusal);
@@ -328,7 +334,7 @@ export class SessionClient {
 				return rpcSuccess(id, type);
 			}
 			assertPromptSession(command, this.#session.sessionManager.getSessionId());
-			this.#session.submit({ text: message, images: images?.length ? images : undefined, submission, behavior });
+			await this.#session.submit({ text: message, images: images?.length ? images : undefined, submission, behavior });
 			return rpcSuccess(id, type);
 		});
 	}
@@ -336,5 +342,7 @@ export class SessionClient {
 
 /** Why `message` cannot go with a number; undefined when it can. */
 function numberedRefusal(message: string): string | undefined {
-	return message.startsWith("/") ? "A command goes without a number" : undefined;
+	return message.startsWith("/") || message.includes("/skill:")
+		? "A command, a template or a skill goes without a number"
+		: undefined;
 }

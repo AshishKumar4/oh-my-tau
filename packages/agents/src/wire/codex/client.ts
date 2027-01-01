@@ -4,7 +4,7 @@
  */
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
-import { AgentProgram } from "../process";
+import { AgentProgram, frameProblem, programEnvironment } from "../process";
 import { initializeResult } from "./protocol";
 
 /** What Codex needs longest to answer `initialize`, on a slow first start. */
@@ -18,15 +18,15 @@ export interface CodexStartOptions {
 	readonly cwd: string;
 	/** The account's `CODEX_HOME`; Codex's own (`~/.codex`) when undefined. */
 	readonly home?: string;
-	/** The environment the program starts from; Omoi's own when undefined. */
-	readonly env?: Record<string, string | undefined>;
+	/** Variables beside the user's environment (see {@link programEnvironment}). */
+	readonly env?: Record<string, string>;
 	/** Options of `codex app-server`. */
 	readonly args?: readonly string[];
 	readonly onNotification: (method: string, params: unknown) => void;
 	/** Answers a request of Codex's; a rejection answers it with an error. */
 	readonly onRequest: (method: string, params: unknown, id: string | number) => Promise<object>;
-	/** The program ended; nothing follows. `stderr` is the end of what it wrote there. */
-	readonly onExit: (code: number, stderr: string) => void;
+	/** The program ended; nothing follows. */
+	readonly onExit: (code: number) => void;
 }
 
 /** An error Codex answered a request with. */
@@ -66,7 +66,11 @@ export class CodexClient {
 		this.#program = new AgentProgram({
 			command: [options.binary, "app-server", ...(options.args ?? [])],
 			cwd: options.cwd,
-			env: { ...(options.env ?? Bun.env), ...(options.home !== undefined && { CODEX_HOME: options.home }) },
+			env: {
+				...programEnvironment(options.cwd, ["CODEX_API_KEY"]),
+				...options.env,
+				...(options.home !== undefined && { CODEX_HOME: options.home }),
+			},
 		});
 		void this.#read();
 	}
@@ -108,7 +112,7 @@ export class CodexClient {
 		});
 		return promise.then(result => {
 			const decoded = schema(result);
-			if (decoded instanceof type.errors) throw new Error(`Codex answered ${method} in a form Omoi does not read: ${decoded.summary}`);
+			if (decoded instanceof type.errors) throw new Error(`Codex answered ${method} in a form Omoi does not read: ${frameProblem(decoded)}`);
 			return decoded;
 		});
 	}
@@ -125,11 +129,10 @@ export class CodexClient {
 			logger.warn("Codex's output could not be read", { error: String(error) });
 		}
 		const code = await this.#program.exited;
-		const stderr = this.#program.stderr;
-		this.#ended = new Error(`Codex ended (exit code ${code})${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}`);
+		this.#ended = new Error(`Codex ended (exit code ${code})`);
 		for (const pending of this.#pending.values()) pending.reject(this.#ended);
 		this.#pending.clear();
-		this.#options.onExit(code, stderr);
+		this.#options.onExit(code);
 	}
 
 	#dispatch(frame: Record<string, unknown>): void {
@@ -141,7 +144,7 @@ export class CodexClient {
 		}
 		const response = responseFrame(frame);
 		if (response instanceof type.errors) {
-			logger.debug("Codex wrote a message this client does not read", { problem: response.summary });
+			logger.debug("Codex wrote a message this client does not read", { problem: frameProblem(response) });
 			return;
 		}
 		const pending = typeof response.id === "number" ? this.#pending.get(response.id) : undefined;

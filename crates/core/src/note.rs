@@ -69,48 +69,30 @@ pub fn source(kind: &str, passage: &str) -> String {
 	format!("{kind} that begins with \"{words}\"")
 }
 
-/// A text that is commented on: what kind of text it is, and all of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Passage {
-	pub kind: String,
-	pub text: String,
+/// What goes out as the user sends `text` while comments wait: one message of both. None where they do not go with it:
+/// there are none, or `text` is a command, which goes alone and leaves them for the next message.
+pub fn message(text: &str, notes: &[Note]) -> Option<String> {
+	let is_command = text.trim_start().strip_prefix('/').is_some_and(|rest| {
+		let name = rest.split_whitespace().next().unwrap_or_default();
+		rest.starts_with(name) && !name.contains('/')
+	});
+	(!notes.is_empty() && !is_command).then(|| feedback(notes, text))
 }
 
-/// The comments on each passage as one message of their own, in the order the passages were first commented on, with
-/// the ids of the comments in each.
-pub fn messages(notes: &[(Passage, Note)]) -> Vec<(String, Vec<String>)> {
-	let mut passages: Vec<&Passage> = Vec::new();
-	for (passage, _) in notes {
-		if !passages.contains(&passage) {
-			passages.push(passage);
-		}
-	}
-	passages
-		.into_iter()
-		.map(|passage| {
-			let own: Vec<Note> = notes.iter().filter(|(of, _)| of == passage).map(|(_, note)| note.clone()).collect();
-			(feedback(&own, &source(&passage.kind, &passage.text)), own.into_iter().map(|note| note.id).collect())
-		})
-		.collect()
-}
-
-/// All of them as one message, set as omp sets the comments of its own `/annotate`.
-pub fn feedback(notes: &[Note], source: &str) -> String {
-	let parts = notes.iter().enumerate().map(|(index, note)| note.part(index + 1, None));
-	std::iter::once(format!("# Feedback on {source}")).chain(parts).collect::<Vec<_>>().join("\n\n")
-}
-
-/// Comments that may be on several texts: on one, as `feedback`; on more, each says which it is on.
-pub fn feedback_on_each(notes: &[Note]) -> String {
-	let mut sources: Vec<&str> = notes.iter().filter_map(|note| note.source.as_deref()).collect();
+/// All of them as one message, set as omp sets the comments of its own `/annotate`, with what the user has to say
+/// beside them at its end, if anything. On one text, the title names it; on several, each comment says which it is on.
+pub fn feedback(notes: &[Note], overall: &str) -> String {
+	let mut sources: Vec<&str> = notes.iter().map(|note| note.source.as_deref().unwrap_or("your reply")).collect();
 	sources.sort_unstable();
 	sources.dedup();
-	if sources.len() <= 1 {
-		return feedback(notes, sources.first().copied().unwrap_or("your reply"));
-	}
-	let parts = notes.iter().enumerate().map(|(index, note)| note.part(index + 1, note.source.as_deref()));
-	std::iter::once("# Feedback".to_owned()).chain(parts).collect::<Vec<_>>().join("\n\n")
+	let (title, names) = if let [source] = sources[..] { (format!("# Feedback on {source}"), false) } else { ("# Feedback".to_owned(), true) };
+	let parts = notes.iter().enumerate().map(|(index, note)| note.part(index + 1, note.source.as_deref().filter(|_| names)));
+	let overall = Some(overall.trim()).filter(|overall| !overall.is_empty()).map(|overall| format!("{OVERALL}{overall}"));
+	std::iter::once(title).chain(parts).chain(overall).collect::<Vec<_>>().join("\n\n")
 }
+
+/// The heading of what goes beside the comments.
+const OVERALL: &str = "## Overall\n\n";
 
 impl Note {
 	/// One comment of a message of comments, with the words it is on, and the text it is on where several are.
@@ -140,13 +122,15 @@ fn fenced(text: &str) -> String {
 	format!("{fence}text\n{text}\n{fence}")
 }
 
-/// A message of comments, read back from what [`feedback`] and [`feedback_on_each`] write: an app shows each comment
+/// A message of comments, read back from what [`feedback`] writes: an app shows each comment
 /// under the words it is on, and not the headings and fences they travel in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Feedback {
 	/// What all of it is on, where the message says so: `your reply`, or `your reply that begins with "The…"`.
 	pub source: Option<String>,
 	pub comments: Vec<FeedbackComment>,
+	/// What the user said beside the comments.
+	pub overall: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,10 +169,12 @@ pub fn read(message: &str) -> Option<Feedback> {
 			None => (Some(on.strip_prefix("Feedback on all of ")?.to_owned()), Vec::new(), after),
 		};
 		let next = ["Feedback on ", "General feedback\n"].iter().filter_map(|on| after.find(&format!("\n\n## {}. {on}", comments.len() + 2))).min();
-		comments.push(FeedbackComment { source: of, quote, text: after[..next.unwrap_or(after.len())].to_owned() });
+		let said = &after[..next.unwrap_or(after.len())];
+		let overall = if next.is_none() { said.split_once(&format!("\n\n{OVERALL}")) } else { None };
+		comments.push(FeedbackComment { source: of, quote, text: overall.map_or(said, |(said, _)| said).to_owned() });
 		match next {
 			Some(next) => rest = &after[next + 2..],
-			None => return Some(Feedback { source, comments }),
+			None => return Some(Feedback { source, comments, overall: overall.map(|(_, overall)| overall.to_owned()) }),
 		}
 	}
 }
@@ -286,11 +272,11 @@ mod tests {
 	#[test]
 	fn comments_on_several_texts_name_theirs() {
 		let on = |quote: Option<&str>, text: &str, source: &str| Note::on_words(text.into(), quote.map(Into::into), text.into(), Some(source.into()));
-		let one = [on(Some("a b"), "Why?", "your reply"), on(None, "Shorter.", "your reply")];
-		assert_eq!(feedback_on_each(&one), feedback(&one, "your reply"));
+		let one = [on(Some("a b"), "Why?", "what Ana wrote"), on(None, "Shorter.", "what Ana wrote")];
+		assert!(feedback(&one, "").starts_with("# Feedback on what Ana wrote\n\n## 1. Feedback on this part:\n\n"));
 		let two = [on(Some("a b"), "Why?", "your reply"), on(None, "All of it.", "my message")];
 		assert_eq!(
-			feedback_on_each(&two),
+			feedback(&two, " \n"),
 			"# Feedback\n\n## 1. Feedback on this part of your reply:\n\n\"a b\"\n\nWhy?\n\n## 2. Feedback on all of my message\n\nAll of it."
 		);
 		// Words that are only line ends are not found again elsewhere.
@@ -308,8 +294,8 @@ mod tests {
 		];
 		assert_eq!(notes.iter().map(|note| note.range.clone()).collect::<Vec<_>>(), [Some(at(shown, "🚀 plan")), Some(at(shown, "Use `x`\nand y\n")), None]);
 		assert_eq!(
-			feedback(&notes, "your reply"),
-			"# Feedback on your reply\n\n## 1. Feedback on this part:\n\n\"🚀 plan\"\n\nWhich one?\n\n## 2. Feedback on this part:\n\n```text\nUse `x`\nand y\n```\n\nOnly y.\n\n## 3. General feedback\n\nShorter, please."
+			feedback(&notes, "Then go on.\n"),
+			"# Feedback on your reply\n\n## 1. Feedback on this part:\n\n\"🚀 plan\"\n\nWhich one?\n\n## 2. Feedback on this part:\n\n```text\nUse `x`\nand y\n```\n\nOnly y.\n\n## 3. General feedback\n\nShorter, please.\n\n## Overall\n\nThen go on."
 		);
 	}
 
@@ -319,24 +305,24 @@ mod tests {
 	fn a_message_of_comments_is_read_back() {
 		let on = |quote: Option<&str>, text: &str, source: &str| Note::on_words(text.into(), quote.map(Into::into), text.into(), Some(source.into()));
 		let words = |words: &str| vec![FeedbackQuote::Words(words.into())];
-		let inner = feedback(&[on(Some("a\n```text\nb\n```"), "First.", ""), on(None, "Second.", "")], "your reply");
+		let inner = feedback(&[on(Some("a\n```text\nb\n```"), "First.", "your reply"), on(None, "Second.", "your reply")], "And go on.");
 		let notes = [
 			on(Some("a \"b\" c"), "Why?\n\n## 2. Not a comment of mine\n\nStill the first.", "your reply"),
 			on(None, "Shorter.", "my message"),
 			on(Some(&inner), "", "your reply"),
 			on(Some("\tif x {\n\t\ty()\n\t}"), "Code.", "your reply"),
 		];
-		let read_back = read(&feedback_on_each(&notes)).expect("comments");
-		assert_eq!(read_back.source, None);
+		let read_back = read(&feedback(&notes, "All of it:\n\n- soon")).expect("comments");
+		assert_eq!((read_back.source, read_back.overall.as_deref()), (None, Some("All of it:\n\n- soon")));
 		let shown: Vec<_> = read_back.comments.iter().map(|comment| (comment.source.as_deref(), comment.text.as_str())).collect();
 		assert_eq!(shown, notes.iter().map(|note| (note.source.as_deref(), note.text.as_str())).collect::<Vec<_>>());
 		let quotes: Vec<_> = read_back.comments.into_iter().map(|comment| comment.quote).collect();
 		assert_eq!(quotes, [words("a \"b\" c"), vec![], words(&inner), words("\tif x {\n\t\ty()\n\t}")]);
 
 		let table = "How:\n\nChat\tShared\nagy\tEasiest\tUnclear\npi\tRPC";
-		let one = read(&feedback(&[on(Some(table), "All of them do.", "your reply")], "your reply")).expect("a comment");
+		let one = read(&feedback(&[on(Some(table), "All of them do.", "your reply")], "")).expect("a comment");
 		let cells = |row: [&str; 3]| row.map(str::to_owned).to_vec();
-		assert_eq!(one.source.as_deref(), Some("your reply"));
+		assert_eq!((one.source.as_deref(), one.overall), (Some("your reply"), None));
 		assert_eq!(one.comments[0].quote, [FeedbackQuote::Words("How:".into()), FeedbackQuote::Table(vec![cells(["", "Chat", "Shared"]), cells(["agy", "Easiest", "Unclear"]), cells(["pi", "RPC", ""])])]);
 
 		let (words, table) = (&one.comments[0].quote[0], &one.comments[0].quote[1]);
@@ -350,24 +336,23 @@ mod tests {
 		}
 	}
 
-	/// Comments on two passages go out as two messages, each naming the passage it is on.
+	/// Comments go with whatever the user sends next, also with nothing beside them; only a command goes without them.
 	#[test]
-	fn comments_keep_their_passage() {
+	fn comments_go_with_the_next_message() {
+		let notes = [Note::on_words("n".into(), Some("a b".into()), "Why?".into(), None)];
+		let alone = "# Feedback on your reply\n\n## 1. Feedback on this part:\n\n\"a b\"\n\nWhy?";
+		assert_eq!(message(" \n", &notes).as_deref(), Some(alone));
+		for said in ["Go on.", "/home/me/a.rs is wrong", "/ is the root"] {
+			assert_eq!(message(said, &notes), Some(format!("{alone}\n\n## Overall\n\n{said}")));
+		}
+		assert_eq!((message("/reground", &notes), message("/goal ship it", &notes), message("Go on.", &[])), (None, None, None));
+	}
+
+	/// What a passage is called, for the comments on it: by how it begins.
+	#[test]
+	fn a_passage_is_named_by_its_beginning() {
 		let reply = "The new client sends the same key for every try of a charge, so twice is never charged.";
-		let other = "The new client sends the same key for every try of a charge, and logs it.";
-		let mine = "Move payments";
 		assert_eq!(source("your reply", reply), "your reply that begins with \"The new client sends the same key for every try…\"");
-		let passage = |kind: &str, text: &str| Passage { kind: kind.into(), text: text.into() };
-		let notes = [
-			(passage("your reply", reply), Note::new("n5".into(), Some(4..14), reply, "Which?".into())),
-			(passage("my message", mine), Note::new("n6".into(), None, mine, "All of it.".into())),
-			(passage("your reply", reply), Note::new("n7".into(), None, reply, "Shorter.".into())),
-			(passage("your reply", other), Note::new("n8".into(), None, other, "And this one?".into())),
-		];
-		let sent = messages(&notes);
-		// Two replies that begin alike are two passages.
-		assert_eq!(sent.len(), 3);
-		assert!(sent[0].0.starts_with("# Feedback on your reply that begins with") && sent[0].1 == [notes[0].1.id.clone(), notes[2].1.id.clone()]);
-		assert!(sent[1].0.starts_with("# Feedback on my message that begins with \"Move payments\""));
+		assert_eq!(source("my message", "Move payments"), "my message that begins with \"Move payments\"");
 	}
 }

@@ -25,6 +25,7 @@ import type {
 } from "../agent";
 import { codexLaunch } from "../accounts/codex";
 import { CodexClient, CodexError } from "../wire/codex/client";
+import { frameProblem } from "../wire/process";
 import { findCodex } from "../wire/codex/program";
 import {
 	type CodexItem,
@@ -52,6 +53,8 @@ import {
 	requestResolved,
 	summaryPartAdded,
 	threadEvent,
+	threadListResult,
+	threadNameUpdated,
 	threadResult,
 	tokenUsageUpdated,
 	turnCompleted,
@@ -64,6 +67,8 @@ import {
 
 /** Turns read back for the inputs a conversation holds: the last one, and the one before for a turn just begun. */
 const HELD_TURNS = 2;
+/** Every kind of program a Codex thread may come of. */
+const THREAD_SOURCES = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"];
 /** Turns read at a time while looking for one to rewind to. */
 const TURNS_PAGE = 50;
 
@@ -153,11 +158,11 @@ export class CodexAgent implements Agent {
 			binary,
 			cwd: start.cwd,
 			home: start.home,
-			env: { ...Bun.env, ...launch.env },
+			env: launch.env,
 			args: launch.args,
 			onNotification: (method, params) => this.#notified(method, params),
 			onRequest: (method, params, id) => this.#requested(method, params, String(id)),
-			onExit: (code, stderr) => this.#exited(code, stderr),
+			onExit: code => this.#exited(code),
 		});
 	}
 
@@ -174,42 +179,64 @@ export class CodexAgent implements Agent {
 		if (conversation !== undefined) {
 			const resumed = await this.#client
 				.request("thread/resume", { threadId: conversation, excludeTurns: true, ...common }, threadResult)
-				.catch(error => {
-					// A thread Codex no longer has starts over; any other failure is the session's to tell.
-					if (error instanceof CodexError) return undefined;
+				.catch(async error => {
+					// Only a thread Codex says it does not have starts over; any other failure is the session's to tell.
+					if (error instanceof CodexError && !(await this.#has(conversation))) return undefined;
 					throw error;
 				});
 			if (resumed) {
 				this.#thread = resumed.thread.id;
+				if (resumed.thread.name) this.#emit({ type: "title", title: resumed.thread.name });
 				this.#policy = policy;
 				return {
 					id: resumed.thread.id,
 					model: resumed.model,
 					effort: resumed.reasoningEffort ?? undefined,
-					inputs: await this.#heldInputs(resumed.thread.id),
+					...(await this.#heldInputs(resumed.thread.id)),
 				};
 			}
 		}
 		const started = await this.#client.request("thread/start", common, threadResult);
 		this.#thread = started.thread.id;
 		this.#policy = policy;
-		return { id: started.thread.id, model: started.model, effort: started.reasoningEffort ?? undefined, inputs: [] };
+		return {
+			id: started.thread.id,
+			model: started.model,
+			effort: started.reasoningEffort ?? undefined,
+			inputs: [],
+			inputsFrom: 0,
+		};
 	}
 
-	/** The inputs of the thread's last turns, oldest first, with the ids they were sent with. */
-	async #heldInputs(thread: string): Promise<HeldInput[]> {
+	/** Whether Codex has `thread`, archived or not, whichever program made it. */
+	async #has(thread: string): Promise<boolean> {
+		for (const archived of [false, true]) {
+			const listed = await this.#client.request(
+				"thread/list",
+				{ includedThreadIds: [thread], archived, sourceKinds: THREAD_SOURCES, modelProviders: [] },
+				threadListResult,
+			);
+			if (listed.data.some(item => item.id === thread)) return true;
+		}
+		return false;
+	}
+
+	/** The inputs of the thread's last turns, oldest first, with the ids they were sent with; all of them for a short thread. */
+	async #heldInputs(thread: string): Promise<Pick<AgentConversation, "inputs" | "inputsFrom">> {
 		const turns = await this.#client.request(
 			"thread/turns/list",
 			{ threadId: thread, limit: HELD_TURNS, sortDirection: "desc", itemsView: "full" },
 			turnsListResult,
 		);
-		return [...turns.data].reverse().flatMap(turn =>
-			(turn.items ?? []).flatMap(item =>
-				item.type === "userMessage"
-					? [{ ...(item.clientId ? { id: item.clientId } : {}), text: inputText(item.content ?? []) }]
-					: [],
-			),
+		const inputs = [...turns.data].reverse().flatMap((turn): HeldInput[] =>
+			(turn.items ?? []).flatMap(item => {
+				if (item.type !== "userMessage") return [];
+				const content = item.content ?? [];
+				const images = content.filter(part => part.type === "image" || part.type === "localImage").length;
+				return [{ ...(item.clientId ? { id: item.clientId } : {}), text: inputText(content), ...(images > 0 && { images }) }];
+			}),
 		);
+		return { inputs, ...(!turns.nextCursor && { inputsFrom: 0 }) };
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
@@ -464,6 +491,11 @@ export class CodexAgent implements Agent {
 			case "thread/compacted":
 				if (!(threadEvent(params) instanceof type.errors)) this.#emit({ type: "compaction", phase: "end" });
 				return;
+			case "thread/name/updated": {
+				const decoded = threadNameUpdated(params);
+				if (!(decoded instanceof type.errors) && decoded.threadName) this.#emit({ type: "title", title: decoded.threadName });
+				return;
+			}
 			case "account/rateLimits/updated": {
 				const decoded = rateLimitsUpdated(params);
 				if (decoded instanceof type.errors) return;
@@ -660,12 +692,12 @@ export class CodexAgent implements Agent {
 		this.#emit({ type: "turn_end", turn: turn.id, reason, error: error?.message });
 	}
 
-	#exited(code: number, stderr: string): void {
+	#exited(code: number): void {
 		for (const sent of this.#sent.values()) sent.taken.reject(new Error(`Codex ended (exit code ${code})`));
 		this.#sent.clear();
 		this.#asked.clear();
 		this.#turn = undefined;
-		this.#emit({ type: "exit", ...(code !== 0 && { error: stderr.split("\n").at(-1) || `Codex ended with exit code ${code}` }) });
+		this.#emit({ type: "exit", ...(code !== 0 && { error: `Codex ended with exit code ${code}` }) });
 	}
 
 	/** A request of Codex's for the user, answered once the user replies. */
@@ -673,7 +705,7 @@ export class CodexAgent implements Agent {
 		switch (method) {
 			case "item/commandExecution/requestApproval": {
 				const decoded = commandApproval(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				return this.#ask(
 					request,
 					{ type: "permission", request, call: decoded.itemId, action: "command", title: decoded.command ?? "a command", reason: decoded.reason ?? undefined },
@@ -682,14 +714,14 @@ export class CodexAgent implements Agent {
 			}
 			case "item/fileChange/requestApproval": {
 				const decoded = fileChangeApproval(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const files = this.#changes.get(decoded.itemId) ?? [];
 				const title = files.length > 0 ? files.join(", ") : (decoded.grantRoot ?? "files");
 				return this.#ask(request, { type: "permission", request, call: decoded.itemId, action: "edit", title, reason: decoded.reason ?? undefined }, decision);
 			}
 			case "item/permissions/requestApproval": {
 				const decoded = permissionsApproval(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const asked = [decoded.permissions.network ? "the network" : "", decoded.permissions.fileSystem ? "more of the file system" : ""].filter(Boolean);
 				return this.#ask(
 					request,
@@ -702,7 +734,7 @@ export class CodexAgent implements Agent {
 			}
 			case "item/tool/requestUserInput": {
 				const decoded = userInputRequest(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const questions = decoded.questions.map(
 					(question): Question => ({
 						id: question.id,

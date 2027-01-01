@@ -8,6 +8,13 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { drops, entryOf, run, stops, tells, useHomes } from "./harness";
 import { StandInStore } from "./stand-in";
 
+/** The numbers of what waits, in the order a status frame tells them. */
+function waitingOf(frame: Record<string, unknown>): string[] | undefined {
+	const status = frame.type === "status" ? frame.status : undefined;
+	if (!isRecord(status) || !Array.isArray(status.waiting)) return undefined;
+	return status.waiting.flatMap(item => (isRecord(item) && typeof item.submission === "string" ? [item.submission] : []));
+}
+
 useHomes();
 
 setDefaultTimeout(20_000);
@@ -138,17 +145,78 @@ describe("an agent's session", () => {
 		await client.next(frame => frame.type === "live" && frame.phase === "end");
 		expect(agent.prompts).toHaveLength(1);
 		await client.call({ type: "prompt", message: "Now this", submission: "m3" });
-		await client.next(entryOf("m2"));
-		expect(agent.prompts.map(input => input.id)).toEqual(["m1", "m2"]);
-		agent.end();
 		await client.next(entryOf("m3"));
-		expect(agent.prompts.map(input => input.id)).toEqual(["m1", "m2", "m3"]);
+		expect(agent.prompts.map(input => input.id)).toEqual(["m1", "m3"]);
+		agent.end();
+		await client.next(entryOf("m2"));
+		expect(agent.prompts.map(input => input.id)).toEqual(["m1", "m3", "m2"]);
 		const messages = running.messages();
 		expect(messages.slice(0, 3)).toEqual([
 			{ role: "user", text: "Long job", submission: "m1" },
 			{ role: "assistant", text: "Working", stopReason: "aborted" },
 			{ role: "toolResult", text: "(interrupted before it finished)" },
 		]);
+	});
+
+	it("sends what waits in the order its status tells", async () => {
+		const running = await run({ standIn: { capabilities: { steer: false } } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Long job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		await client.call({ type: "follow_up", message: "After it", submission: "m2" });
+		await client.call({ type: "steer", message: "Meanwhile", submission: "m3" });
+		const told = await client.next(frame => waitingOf(frame)?.length === 2);
+		running.agent().end();
+		await client.next(entryOf("m3"));
+		running.agent().end();
+		await client.next(entryOf("m2"));
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m1", ...(waitingOf(told) ?? [])]);
+	});
+
+	it("is called by its first message until the agent names it, and by the user's name above all", async () => {
+		const running = await run();
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Fix the login page\nIt breaks on Safari", submission: "m1" });
+		const first = await running.state(state => state.title !== undefined);
+		expect(first.title).toBe("Fix the login page");
+		running.agent().emit({ type: "title", title: "Safari login fix" });
+		const named = await running.state(state => state.title === "Safari login fix");
+		expect(named.title).toBe("Safari login fix");
+		await client.call({ type: "set_session_name", name: "Mine" });
+		running.agent().emit({ type: "title", title: "Another" });
+		await running.state(state => state.title === "Mine");
+		expect(running.session.sessionManager.getSessionName()).toBe("Mine");
+	});
+
+	it("puts a refused message back, tells why, and tries it again only with the user's next message", async () => {
+		const running = await run();
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Long job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		running.agent().mishaps.push("refuses");
+		await client.call({ type: "steer", message: "Refused once", submission: "m2" });
+		await running.state(state => state.problem !== undefined);
+		const waits = await client.next(frame => waitingOf(frame)?.includes("m2") === true);
+		expect(waits).toBeDefined();
+		expect(running.agent().steers).toHaveLength(0);
+		await client.call({ type: "steer", message: "And this", submission: "m3" });
+		await client.next(entryOf("m3"));
+		expect(running.agent().steers.map(input => input.id)).toEqual(["m2", "m3"]);
+	});
+
+	it("sends nothing after the user stopped the agent while its program started", async () => {
+		const opening = Promise.withResolvers<void>();
+		const running = await run({ failures: ["Not yet"], standIn: { opens: opening.promise } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "First", submission: "m1" });
+		await client.call({ type: "abort" });
+		opening.resolve();
+		await client.next(frame => frame.type === "status" && isRecord(frame.status) && isRecord(frame.status.model));
+		expect(running.agent().prompts).toHaveLength(0);
+		await client.call({ type: "prompt", message: "Second", submission: "m2" });
+		await client.next(entryOf("m2"));
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m1"]);
+		expect(running.agent().steers.map(input => input.id)).toEqual(["m2"]);
 	});
 
 	it("writes a message the program took before it ended, and sends again one it never took", async () => {

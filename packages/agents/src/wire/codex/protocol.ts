@@ -18,8 +18,10 @@ const heldItem = type({ type: "string", "id?": "string", "clientId?": "string | 
 
 const turnItems = type({ id: "string", "items?": heldItem.array() });
 
+export const threadListResult = type({ data: type({ id: "string" }).array() });
+
 export const threadResult = type({
-	thread: { id: "string", "turns?": turnItems.array() },
+	thread: { id: "string", "turns?": turnItems.array(), "name?": "string | null" },
 	"model?": "string",
 	"reasoningEffort?": "string | null",
 });
@@ -151,6 +153,7 @@ export const tokenUsageUpdated = type({
 	tokenUsage: { total: tokenBreakdown, last: tokenBreakdown, "modelContextWindow?": "number | null" },
 });
 export const threadEvent = type(inThread);
+export const threadNameUpdated = type({ ...inThread, "threadName?": "string | null" });
 export const rateLimitsUpdated = type({ rateLimits });
 export const errorEvent = type({
 	...inThread,
