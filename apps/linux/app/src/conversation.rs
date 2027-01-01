@@ -568,13 +568,9 @@ impl ConversationView {
 			let is_last = calls.last().is_some_and(|call| Some(call.id) == last);
 			pieces.extend(calls_piece(&calls, is_last));
 		}
-		let waiting = conversation.is_working()
-			&& conversation.reply().is_none_or(|reply| reply.blocks.is_empty())
-			&& conversation.turns().last().and_then(|turn| turn.steps().last().map(|step| step.result.is_some())).unwrap_or(true);
+		let state = conversation.state();
 		if conversation.status().compacting == Some(true) {
 			pieces.push(("live Compacting".into(), Box::new(|| live_label("Compacting the context"))));
-		} else if waiting {
-			pieces.push(("live Thinking".into(), Box::new(|| live_label("Thinking"))));
 		}
 		// The end of what the running command puts out.
 		let running = conversation.turns().last().and_then(|turn| turn.steps().filter(|step| step.is_running() && step.kind == Kind::Run).last().map(|step| step.call.clone()));
@@ -596,7 +592,16 @@ impl ConversationView {
 			None => "Waiting for the computer".to_owned(),
 		};
 		let changing = self.changing.borrow().as_ref().map(|change| (change.id.clone(), change.root.clone()));
-		for ours in &ours {
+		// What the agent has stands before its thinking, and what waits until it is done after that.
+		let (had, waiting): (Vec<_>, Vec<_>) = ours.iter().partition(|ours| state.with_agent.contains(&ours.message.id));
+		let thinks = state.is_thinking && conversation.status().compacting != Some(true);
+		for ours in had.into_iter().map(Some).chain([None]).chain(waiting.into_iter().map(Some)) {
+			let Some(ours) = ours else {
+				if thinks {
+					pieces.push(("live Thinking".into(), Box::new(|| live_label("Thinking"))));
+				}
+				continue;
+			};
 			let message = &ours.message;
 			// The field its words are changed in stays as it is while everything around it goes on.
 			if let Some((_, field)) = changing.as_ref().filter(|(id, _)| *id == message.id) {

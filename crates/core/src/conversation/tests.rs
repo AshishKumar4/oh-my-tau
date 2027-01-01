@@ -1632,6 +1632,42 @@ fn a_change_saved_after_the_session_closed_does_not_go() {
 	assert!(conversation.is_settled());
 }
 
+/// What the agent thinks about stands before its thinking: a message it has, though the conversation does not show it yet,
+/// and not one that waits in the line until it is done.
+#[test]
+fn the_agent_thinks_about_the_messages_it_has() {
+	let mut pc = Pc { edits: true, entries: vec![user("u1", "how are you", None), said("e1")], ..Pc::knowing_numbers() };
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true, "supportsRemoveWaitingMessage": true}));
+	let thinks = |conversation: &Conversation| (conversation.state().is_thinking, conversation.state().with_agent);
+	assert_eq!(thinks(&conversation), (false, vec![]));
+
+	// The last answer is whole, so an agent that starts to work does so for the message on its way.
+	let first = app.send(&mut conversation, "testing 123");
+	app.receive(&mut conversation, status(json!({"working": true})));
+	assert_eq!(thinks(&conversation), (true, vec![first.clone()]));
+	app.exchange(&mut conversation, &mut pc);
+	assert_eq!(thinks(&conversation), (true, vec![]), "it stands in the line");
+	pc.reading.insert(first.clone());
+	app.receive(&mut conversation, status(pc.status()));
+	assert_eq!(thinks(&conversation), (true, vec![first.clone()]), "the agent has it");
+
+	// Another waits behind it, and the first gets its place in the conversation.
+	let second = app.send(&mut conversation, "and then this");
+	app.exchange(&mut conversation, &mut pc);
+	assert_eq!(thinks(&conversation), (true, vec![first.clone()]));
+	app.receive(&mut conversation, entry(user("u2", "testing 123", Some(&first))));
+	assert_eq!(thinks(&conversation), (true, vec![]), "only {second} is on its way, and it waits");
+
+	// A step runs: it does that, and thinks again once its result is there.
+	app.receive(&mut conversation, entry(json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]}})));
+	assert!(!thinks(&conversation).0);
+	app.receive(&mut conversation, entry(json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "done"}]}})));
+	assert_eq!(thinks(&conversation), (true, vec![]));
+}
+
 /// A message in the computer's line that the conversation has already is not in the line: the computer tells that it
 /// waits no more a moment after its entry, and the views know it for one that is shown.
 #[test]

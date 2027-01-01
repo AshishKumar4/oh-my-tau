@@ -598,6 +598,11 @@ pub struct ConversationState {
 	/// The session's own process changes a waiting message, and takes one back, by its number: its `ready` says so.
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
+	/// The agent was asked and has not begun to answer, and no step of its runs.
+	pub is_thinking: bool,
+	/// Our messages it has though the conversation does not show them yet, by number: they stand before its thinking,
+	/// and the others after it.
+	pub with_agent: Vec<String>,
 }
 
 impl From<conversation::State> for ConversationState {
@@ -613,6 +618,8 @@ impl From<conversation::State> for ConversationState {
 			is_settled: state.is_settled,
 			can_edit_waiting: state.can_edit_waiting,
 			can_remove_waiting: state.can_remove_waiting,
+			is_thinking: state.is_thinking,
+			with_agent: state.with_agent,
 		}
 	}
 }

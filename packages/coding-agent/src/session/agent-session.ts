@@ -35,9 +35,12 @@ import {
 	type AgentToolResult,
 	type AgentTurnEndContext,
 	AppendOnlyContextManager,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	type CommittableAsideMessage,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -55,6 +58,7 @@ import {
 	type CompactionPreparation,
 	type CompactionResult,
 	createUserWordsMessage,
+	isRestatement,
 	generateBranchSummary,
 	getMessageFromEntry,
 	ManualCompactionNoOpError,
@@ -541,6 +545,8 @@ import {
 	type PrewalkCoordinatorHost,
 	type PrewalkRestartResult,
 } from "./prewalk";
+import { NO_PINS, type Pin, PinBoard } from "./pin-board";
+import { pinsDue } from "./pins";
 import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "./provider-refusal";
 import {
 	isAdvisorCard,
@@ -1213,6 +1219,22 @@ type ModelSwitchRun<T> = { kept?: undefined; value: T; compactionError?: string 
  */
 type AdmittedUserFields = Pick<UserMessage, "submission" | "authored" | "sentBy">;
 
+/**
+ * The transcript the main session of subagent `id` has now, when a fork, a branch or a move gave it another than the one
+ * its agents started under; one started since by an agent of before finds it at that agent.
+ */
+function movedRootOf(id: string | undefined): string | undefined {
+	const registry = AgentRegistry.global();
+	for (
+		let ref = id === undefined ? undefined : registry.get(id);
+		ref;
+		ref = ref.parentId ? registry.get(ref.parentId) : undefined
+	) {
+		if (ref.history?.rootSessionFile) return ref.history.rootSessionFile;
+	}
+	return undefined;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1469,6 +1491,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #judgeUserWords: boolean;
 	readonly #stopJudgingOnNavigation: () => void;
 	/** Verdicts on the user's messages for the block a compaction keeps. */
+	#pins: { file: string; board: PinBoard } | undefined;
+	/** The pins last compared with the context: the same array while nothing changed. */
+	#pinsTold: readonly Pin[] | undefined;
+	/** The transcript each aside handed to a run was meant for, by {@link #sessionGeneration}. */
+	readonly #asideGenerations = new WeakMap<AgentMessage, number>();
+	/** An agent client lost part of the conversation in the response running now. */
+	#contextLost = false;
 	readonly #userWordsJudge = new UserWordsJudge({
 		session: () => (this.isSessionTransitioning ? undefined : this.sessionManager.getSessionId()),
 		branch: () => this.sessionManager.getBranch(),
@@ -2076,23 +2105,58 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The block of the user's words owed after the provider compacted its own context ({@link userWordsOwed}), for the
-	 * context `messages` ends; undefined when none is owed, or in a subagent, whose requests come from its parent.
+	 * context `messages` ends, or because it `lost` part of it just now; undefined when none is owed, or in a subagent,
+	 * whose requests come from its parent.
 	 */
-	#owedUserWords(messages: readonly AgentMessage[]): CustomMessage | undefined {
-		if (this.#agentKind === "sub" || !userWordsOwed(messages)) return undefined;
+	#owedUserWords(messages: readonly AgentMessage[], lost = false): CustomMessage | undefined {
+		if (this.#agentKind === "sub" || !(lost || userWordsOwed(messages))) return undefined;
 		const words = this.#maintenance.providerCompactionWords();
 		return words ? createUserWordsMessage(words, new Date().toISOString()) : undefined;
 	}
 
+	/** What the user pinned for this session, or for the one this subagent works for. */
+	get pins(): readonly Pin[] {
+		return this.#pinBoard()?.pins ?? NO_PINS;
+	}
+
+	/** Replace the pins; false when this session keeps no file, so nothing could hold them. */
+	setPins(pins: readonly Pin[]): boolean {
+		const board = this.#pinBoard();
+		board?.set(pins);
+		return board !== undefined;
+	}
+
+	#pinBoard(): PinBoard | undefined {
+		// A fork, a branch or a move of the main session gives its agents another root; their own transcripts stay.
+		const file =
+			(this.#agentKind === "sub" ? movedRootOf(this.#agentId) : undefined) ?? this.sessionManager.getSessionFile();
+		if (!file) return undefined;
+		if (this.#pins?.file !== file) this.#pins = { file, board: new PinBoard(file) };
+		return this.#pins.board;
+	}
+
 	/**
-	 * Before a model call: the owed block goes into the request and the transcript at one place, ahead of the input
-	 * this request brings (its events follow), so the journal reads as the request was sent.
+	 * What the context `messages` ends must show again or anew: the user's words and the pins. `lost` when the provider's
+	 * client no longer holds what it was sent, as it told in the middle of a response.
 	 */
-	#bringOwedUserWords(context: AgentMessage[]): void {
-		// A transition has let go of the transcript: nothing could record the block where it is sent.
+	#restatementsDue(messages: readonly AgentMessage[], lost = false): CustomMessage[] {
+		const pins = this.pins;
+		this.#pinsTold = pins;
+		const words = this.#owedUserWords(messages, lost);
+		const pinned = pinsDue(messages, pins, text => this.#obfuscateTextForProvider(text) ?? text, lost);
+		return [words, pinned].filter(message => message !== undefined);
+	}
+
+	/**
+	 * Before a model call: what is due goes into the request and the transcript at one place, ahead of the input this
+	 * request brings (its events follow), so the journal reads as the request was sent.
+	 */
+	#bringRestatements(context: AgentMessage[]): void {
+		// A transition has let go of the transcript: nothing could record a block where it is sent.
 		if (this.#unsubscribeAgent === undefined) return;
-		const block = this.#owedUserWords(context);
-		if (!block) return;
+		const due = this.#restatementsDue(context, this.#contextLost);
+		this.#contextLost = false;
+		if (due.length === 0) return;
 		// The input not yet recorded trails the context; a reply or a tool result never is such input.
 		const recorded = new Set(this.agent.state.messages);
 		let at = context.length;
@@ -2100,8 +2164,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = context[at - 1];
 			if (recorded.has(message) || message.role === "assistant" || message.role === "toolResult") break;
 		}
-		context.splice(at, 0, block);
-		this.#recordWithoutTurn([block]);
+		context.splice(at, 0, ...due);
+		this.#recordWithoutTurn(due);
+	}
+
+	/**
+	 * Asides a run took and could not record wait for the next turn, which starts for them as for any that strand. The
+	 * queue they came from is done with them: this one delivers them now. Of one the model has seen, an agent client is
+	 * told once all the same, as it knows what it took. Restatements are worked out anew for the next request.
+	 */
+	#takeBackAsides(asides: readonly AgentMessage[]): void {
+		const left: AgentMessage[] = [];
+		for (const aside of asides) {
+			if (isRestatement(aside)) continue;
+			const hooks: CommittableAsideMessage = aside;
+			// A transition has let go of the transcript it belongs to, or replaced it since: whoever waits hears so.
+			if (this.#unsubscribeAgent === undefined || this.#asideGenerations.get(aside) !== this.#sessionGeneration) {
+				hooks[ASIDE_MESSAGE_DISCARD]?.(new Error("The session went on without the transcript this was meant for"));
+				continue;
+			}
+			hooks[ASIDE_MESSAGE_COMMIT]?.();
+			left.push(aside);
+		}
+		if (left.length === 0) return;
+		this.#irc.queueAside(left);
+		if (!this.isStreaming) this.#drainStrandedQueuedMessages();
 	}
 
 	/** Records the owed block once a run ended, where the provider compacted: no turn starts for it. */
@@ -3191,9 +3278,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
 		// The queues the provider below drains at a work boundary, whatever their kind (advisor notes,
 		// MCP notices, late diagnostics). An agent client's live steering waits on it.
-		this.agent.hasAsideMessages = () => this.#irc.hasDrainable() || this.yieldQueue.hasDeliverable();
-		// Every model call, whatever starts it, carries the user's words a provider's own compaction lost.
-		this.agent.addBeforeModelCallHook((_signal, context) => this.#bringOwedUserWords(context.messages));
+		this.agent.hasAsideMessages = () =>
+			this.#irc.hasDrainable() ||
+			this.yieldQueue.hasDeliverable() ||
+			this.#contextLost ||
+			this.pins !== this.#pinsTold;
+		// Every model call, whatever starts it, carries the user's words a provider's own compaction lost, and the pins.
+		this.agent.addBeforeModelCallHook((_signal, context) => this.#bringRestatements(context.messages));
+		this.agent.onContextLost = () => {
+			this.#contextLost = true;
+		};
+		this.agent.onAsidesLeft = ({ accepted, deferred }) => this.#takeBackAsides([...accepted, ...deferred]);
 		this.agent.setAsideMessageProvider(boundary => {
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
@@ -3204,10 +3299,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
-			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
+			if (boundary === "work") {
+				queued.push(...this.#tools.takeStepNotices());
+				queued.push(...this.#restatementsDue(this.agent.state.messages, this.#contextLost));
+				this.#contextLost = false;
+			}
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
-				if (message) hasDelivery = true;
+				if (message) {
+					hasDelivery = true;
+					this.#asideGenerations.set(message, this.#sessionGeneration);
+				}
 				return message;
 			});
 			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
@@ -14887,6 +14989,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		this.#carrySubagentTree(this.sessionManager.getSessionId());
 	}
 
 	// =========================================================================
@@ -17004,6 +17107,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
+				const pins = this.pins;
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
@@ -17031,6 +17135,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
+				// A branch goes on with the same work, so with what the user pinned for it.
+				if (pins.length > 0) this.setPins(pins);
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
@@ -17157,8 +17263,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
+				const pins = this.pins;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				if (pins.length > 0) this.setPins(pins);
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -17755,15 +17863,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Move the subagents recorded under `previousSessionId` onto this session's id after a fork or branch that
-	 * copied their transcripts: they count in its tree now as they will when its file is restored. The fork's
+	 * Move the subagents recorded under `previousSessionId` onto this session's id and file, after a move, or a fork or
+	 * branch that copied their transcripts: they count in its tree now as they will when its file is restored. The fork's
 	 * baseline holds their spend so far, so its counters still start at zero.
 	 */
 	#carrySubagentTree(previousSessionId: string): void {
 		const registry = AgentRegistry.global();
 		const rootSessionId = this.sessionManager.getSessionId();
 		for (const ref of registry.list()) {
-			if (ref.history?.rootSessionId === previousSessionId) registry.setHistory(ref.id, { rootSessionId });
+			if (ref.history?.rootSessionId === previousSessionId) {
+				registry.setHistory(ref.id, { rootSessionId, rootSessionFile: this.sessionFile });
+			}
 		}
 	}
 

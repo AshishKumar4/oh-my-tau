@@ -160,7 +160,7 @@ import {
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import type { ContextReader } from "./session-stats";
-import { withoutReground } from "./reground";
+import { withoutRestated } from "./reground";
 import { blockAnswers, UserWordsCollector, userWordsTokens } from "./user-words";
 import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 import { MODEL_SWITCH_SUPERSEDED } from "./model-switch";
@@ -437,9 +437,9 @@ type CompactionProjectionArgs = {
 	reader?: Model;
 };
 
-/** A snapcompact archive's converter: what `/reground` sent is not archived ({@link withoutReground}). */
+/** A snapcompact archive's converter: what `/reground` sent is not archived ({@link withoutRestated}). */
 function convertCompactedToLlm(messages: AgentMessage[]): Message[] {
-	return convertToLlm(withoutReground(messages));
+	return convertToLlm(withoutRestated(messages));
 }
 
 /** The compaction entry `args` describes, as if appended after `leaf`: what projections rebuild a context from. */
@@ -4603,7 +4603,7 @@ export class SessionMaintenance {
 		const detach = this.#agentClientLane();
 		return messages =>
 			this.#host.convertToLlmForSideRequest(
-				detach ? withoutReground(messages).map(detachedMessage) : withoutReground(messages),
+				detach ? withoutRestated(messages).map(detachedMessage) : withoutRestated(messages),
 				candidate,
 				{ withImageDescriptions: !!describeFor },
 			);

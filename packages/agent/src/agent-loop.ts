@@ -72,7 +72,8 @@ import { type HarnessProfile, isAgentClient, resolveHarnessProfile } from "@oh-m
 import { cloneJsonTree, isRecord, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { isExcludedFromContext } from "./message-context";
-import { LiveSteeringChannel } from "./live-steering";
+import { isRestatement } from "./compaction/messages";
+import { LiveSteeringChannel, type SettledSteering } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
@@ -1362,20 +1363,49 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	// What an earlier call's channel took while a later response ran, which so has answered it already.
+	let liveLate: AgentMessage[] = [];
+	// Calls whose steering may still settle, the newest last: an agent client takes input also while the tool runs its
+	// response ended at.
+	let liveChannels: LiveSteeringChannel[] = [];
+	let answering: LiveSteeringChannel | undefined;
+	const collectLiveSteering = (): void => {
+		for (const channel of liveChannels) {
+			const settled = channel.takeSettled();
+			(channel === answering ? liveAccepted : liveLate).push(...settled.accepted);
+			liveDeferred.push(...settled.deferred);
+		}
+		liveChannels = liveChannels.filter(channel => channel === answering || channel.claiming);
+	};
+	/** Puts input the provider has, or that waits for the next request there is, into the transcript: it starts none. */
+	const recordLive = (messages: readonly AgentMessage[]): void => {
+		for (const message of messages) {
+			currentContext.messages.push(message);
+			newMessages.push(message);
+			(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+		}
+		emitInputMessages(stream, messages);
+	};
 	// Asides an agent client's live steering took (see `openLiveSteering`).
 	const liveAsides = new WeakSet<AgentMessage>();
+	/** Hands the host the asides the run cannot record any more; the agent takes its steering back itself. */
+	const leaveAsides = (left: SettledSteering): void => {
+		const accepted = left.accepted.filter(message => liveAsides.has(message));
+		const deferred = left.deferred.filter(message => liveAsides.has(message));
+		if (accepted.length > 0 || deferred.length > 0) config.onAsidesLeft?.({ accepted, deferred });
+	};
 	/**
 	 * A turn that ends without its live input: the agent takes its steering back, but no queue takes back
 	 * the asides, so the turn keeps them, delivered or not.
 	 */
 	const keepLiveAsides = (): void => {
-		const asides = [...liveAccepted, ...liveDeferred].filter(message => liveAsides.has(message));
-		for (const message of asides) {
-			currentContext.messages.push(message);
-			newMessages.push(message);
-			(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
-		}
-		emitInputMessages(stream, asides);
+		collectLiveSteering();
+		const isAside = (message: AgentMessage) => liveAsides.has(message);
+		const asides = [...liveLate, ...liveAccepted, ...liveDeferred].filter(isAside);
+		liveLate = liveLate.filter(message => !isAside(message));
+		liveAccepted = liveAccepted.filter(message => !isAside(message));
+		liveDeferred = liveDeferred.filter(message => !isAside(message));
+		recordLive(asides);
 	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
@@ -1709,10 +1739,9 @@ async function runLoopBody(
 					}
 				} finally {
 					const channel = preparedProviderCall.liveSteering;
-					if (channel) {
-						liveAccepted.push(...channel.accepted);
-						liveDeferred.push(...channel.deferred);
-					}
+					if (channel) liveChannels.push(channel);
+					answering = channel;
+					collectLiveSteering();
 				}
 				if (recovered) {
 					// Mint/repair ids before any snapshot: the recovered message skipped
@@ -2000,13 +2029,20 @@ async function runLoopBody(
 				// still owns every message until this dequeue.
 				// Aborted: live-taken steering stays unrecorded, so the agent returns
 				// it to the queue for the continuation run.
-				const live = signal?.aborted ? [] : [...liveAccepted, ...liveDeferred];
-				const liveReachedModel = !signal?.aborted && liveAccepted.length > 0;
-				if (liveReachedModel) {
-					for (const message of liveAccepted) {
+				collectLiveSteering();
+				if (!signal?.aborted) {
+					for (const message of [...liveLate, ...liveAccepted]) {
 						if (message.role === "user") message.liveSteered = true;
 					}
+					recordLive([...liveLate, ...liveDeferred.filter(isRestatement)]);
 				}
+				const live = signal?.aborted
+					? []
+					: [...liveAccepted, ...liveDeferred.filter(message => !isRestatement(message))];
+				const liveReachedModel = !signal?.aborted && liveAccepted.length > 0;
+				// Aborted: the steering stays unrecorded (see above), and the host gets the asides that settled meanwhile.
+				if (signal?.aborted) leaveAsides({ accepted: [...liveLate, ...liveAccepted], deferred: liveDeferred });
+				liveLate = [];
 				liveAccepted = [];
 				liveDeferred = [];
 				if (liveReachedModel) {
@@ -2072,6 +2108,9 @@ async function runLoopBody(
 
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 	} finally {
+		collectLiveSteering();
+		leaveAsides({ accepted: [...liveLate, ...liveAccepted], deferred: liveDeferred });
+		for (const channel of liveChannels) channel.endWith(leaveAsides);
 		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		if (!preserveSoftRequirementState) {
 			softRequirementState.id = undefined;
@@ -2183,6 +2222,7 @@ function openLiveSteering(
 			for (const aside of asides) liveAsides.add(aside);
 			return [...steering, ...asides];
 		},
+		contextLost: () => config.onContextLost?.(),
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))

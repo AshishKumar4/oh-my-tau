@@ -106,7 +106,7 @@ describe("agy prompts", () => {
 		expect(text).toContain("answer 59 ");
 		expect(text).not.toContain("question 0 ");
 		expect(omitted).toBeGreaterThan(0);
-		expect(text).toContain(`The ${omitted} earliest messages are not included`);
+		expect(text).toContain(`${omitted} messages between the start of the conversation and the first message`);
 		// One long reply is cut with a visible marker instead of crowding out the rest.
 		expect(truncated).toBe(1);
 		expect(text).toContain("LONG-");
@@ -162,7 +162,9 @@ describe("agy prompts", () => {
 		expect(text.indexOf("SUMMARY: trained LoopRes 9B")).toBeGreaterThan(-1);
 		expect(text.indexOf("SUMMARY: trained LoopRes 9B")).toBeLessThan(text.indexOf("answer 39"));
 		expect(text).not.toContain("question 0 ");
-		expect(text).not.toContain("<user>\n<summary>");
+		expect(text).not.toContain("<summary>\n</user>");
+		// It can be much older than the messages after it, and says so.
+		expect(text).toContain('<compacted_history written="1970-01-01T00:00Z">');
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "what next?" });
 	});
 

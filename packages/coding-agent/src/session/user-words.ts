@@ -58,11 +58,15 @@ export function userWordsOwed(messages: readonly AgentMessage[]): boolean {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (isUserWordsMessage(message)) return false;
-		if (message.role === "assistant") {
-			return message.providerPayload?.type === "antigravityCli" && message.providerPayload.compacted === true;
-		}
+		if (message.role === "assistant") return contextLostAt(message);
 	}
 	return false;
+}
+
+/** Whether `reply` says that from it on its provider's client holds a summary of what came before (`compacted`). */
+export function contextLostAt(reply: AgentMessage | undefined): boolean {
+	if (reply?.role !== "assistant") return false;
+	return reply.providerPayload?.type === "antigravityCli" && reply.providerPayload.compacted === true;
 }
 
 /** A message of the user's the block holds with no verdict on it yet. */
@@ -75,9 +79,11 @@ export interface UnjudgedWords {
 
 /**
  * Characters a quote keeps (what stands between ``` marks: a paste, a log, a file), from its start and from its end.
+ * A comment of the user's quotes what it is about, a part of an answer or a plan: nearly all of those fit whole, and
+ * without them the comment says nothing.
  */
-const QUOTE_HEAD_CHARS = 250;
-const QUOTE_TAIL_CHARS = 100;
+const QUOTE_HEAD_CHARS = 1000;
+const QUOTE_TAIL_CHARS = 500;
 /** Characters a message keeps that is still long once its quotes are cut, from its start and from its end. */
 const HEAD_CHARS = 2000;
 const TAIL_CHARS = 1000;
@@ -274,6 +280,8 @@ export interface UserWordsCollectorOptions {
 	 * `notices`, answers to notices (a finished job, another agent) show too; otherwise they are only counted.
 	 */
 	answers?: { floor: number; notices: boolean };
+	/** The user's messages whole, quotes and all, up to what one message may take of the block. */
+	whole?: boolean;
 	/** Only what came at or after this time (Unix milliseconds). */
 	since?: number;
 	/** The template the block renders, and what it reads besides the messages; the user-words block when omitted. */
@@ -456,12 +464,12 @@ export class UserWordsCollector {
 		read: number,
 	): Candidate {
 		const redact = this.#options.redact ?? (text => text);
-		const text = keepEnds(quotesCut(redact(words.text)), ends[0], ends[1]);
-		const question = keepEnds(
-			quotesCut(words.question === undefined ? "" : redact(words.question)),
-			ends[0],
-			ends[1],
-		);
+		const shown = (text: string): Shown =>
+			this.#options.whole && !answer
+				? { text: redact(text), cuts: [] }
+				: keepEnds(quotesCut(redact(text)), ends[0], ends[1]);
+		const text = shown(words.text);
+		const question = shown(words.question ?? "");
 		const priced = (textPart: Shown, questionPart: Shown): Candidate => {
 			const shownText = shownWords(textPart);
 			const shownQuestion = shownWords(questionPart);
