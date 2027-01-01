@@ -2,8 +2,9 @@
  * A stand-in for `agy acp --gemini-dir <home>` speaking ACP, for tests. Conversations are kept in the home, so
  * another process on the same home loads them. Each prompt's first word picks what the turn does: `work` (thinking,
  * text, a command asked for, an edit with its diff, the plan, usage), `ask` (a form), `wait` (holds until cancelled or
- * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), anything else (one line
- * of text).
+ * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), `hush` (ends the turn
+ * saying nothing), anything else (one line of text). As it loads a conversation it tells each message again, a
+ * picture or text a chunk, each with its message's id but with `--no-message-ids`.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -21,7 +22,7 @@ const home = args[args.indexOf("--gemini-dir") + 1] ?? ".";
 const sessionsDir = path.join(home, "sessions");
 
 interface Saved {
-	said: { role: "user" | "agent"; text: string }[];
+	said: { role: "user" | "agent"; text: string; images?: number }[];
 	config: SessionConfigOption[];
 }
 
@@ -129,11 +130,15 @@ new AgentSideConnection(
 				const saved = load(sessionId);
 				for (const [index, said] of saved.said.entries()) {
 					const sessionUpdate = said.role === "user" ? "user_message_chunk" : "agent_message_chunk";
-					await tell(sessionId, {
-						sessionUpdate,
-						content: { type: "text", text: said.text },
-						messageId: `m${index}`,
-					});
+					const id = args.includes("--no-message-ids") ? {} : { messageId: `m${index}` };
+					for (let image = 0; image < (said.images ?? 0); image++) {
+						await tell(sessionId, {
+							sessionUpdate,
+							content: { type: "image", data: "aGk=", mimeType: "image/png" },
+							...id,
+						});
+					}
+					await tell(sessionId, { sessionUpdate, content: { type: "text", text: said.text }, ...id });
 				}
 				// What it tells of the session itself comes while it loads, too.
 				await tell(sessionId, {
@@ -179,7 +184,8 @@ new AgentSideConnection(
 				if (text.trim() === "signout") throw new RequestError(-32000, "Not logged in: run agy to sign in");
 				if (text.trim() === "die") process.exit(1);
 				const saved = load(sessionId);
-				saved.said.push({ role: "user", text });
+				const images = prompt.filter(block => block.type === "image").length;
+				saved.said.push({ role: "user", text, ...(images > 0 && { images }) });
 				const { promise, resolve } = Promise.withResolvers<PromptResponse>();
 				const turn = new Running(resolve);
 				running = turn;
@@ -321,6 +327,9 @@ new AgentSideConnection(
 							finish({ stopReason: "end_turn" });
 							return;
 						}
+						case "hush":
+							finish({ stopReason: "end_turn" });
+							return;
 						case "limit":
 							await say(sessionId, saved, "⚠ Individual quota reached. Resets in 1h0m0s.");
 							finish({ stopReason: "end_turn" });
