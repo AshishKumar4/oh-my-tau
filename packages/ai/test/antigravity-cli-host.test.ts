@@ -26,6 +26,7 @@ import {
 	messageDigest,
 	PROMPT_BUDGET_BYTES,
 	promptTexts,
+	type SentBlocks,
 	sentAfter,
 	updatePrompt,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
@@ -2201,15 +2202,18 @@ describe("several agy accounts", () => {
 		expect(run.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
 	});
 
-	it.each(["ack", "reject"] as const)(
-		"sends a steer on its way when the quota runs out once (%s)",
-		async cancelMode => {
+	it.each([
+		["ack", "has"],
+		["ack", "lacks"],
+		["reject", "has"],
+		["reject", "lacks"],
+	] as const)(
+		"has agy read a steer on its way when the quota runs out once: cancel %s, the copy %s it",
+		async (cancelMode, copy) => {
 			const state = await pool(["/accounts/alice", "/accounts/bob"]);
 			const steering = new Steering();
-			const run = step(state.host, [user("check the runs")], {}, undefined, {
-				...state.options,
-				liveSteering: steering,
-			});
+			const asked = user("check the runs");
+			const run = step(state.host, [asked], {}, undefined, { ...state.options, liveSteering: steering });
 			const alice = await state.started.next();
 			await alice.prompts.next();
 			alice.autoSteer = false;
@@ -2218,8 +2222,8 @@ describe("several agy accounts", () => {
 			alice.usage();
 			steering.queue("job 7 finished");
 			await alice.prompts.next();
-			// The quota runs out before agy takes it, and the saved copy lacks it.
-			savedConversations.set(alice.currentId, [["check the runs"]]);
+			const saved = [["check the runs"], ...(copy === "has" ? [["job 7 finished"]] : [])];
+			savedConversations.set(alice.currentId, saved);
 			alice.text(
 				`⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 127h.\n`,
 			);
@@ -2231,10 +2235,22 @@ describe("several agy accounts", () => {
 			await Bun.sleep(5);
 			resumed.response.resolve({ stopReason: "end_turn" });
 			await run.done;
-			// The host sends it again, or its queue does: a refused steer stays queued and goes with the next request.
+			// Taken or not, the transcript has the message after the reply: its queue brings back one that was refused.
+			expect(steering.settled).toHaveLength(1);
+			const next = step(
+				state.host,
+				[asked, run.writer.output, user("job 7 finished"), user("and the loss?")],
+				{},
+				undefined,
+				{ ...state.options, accountHome: "/accounts/bob" },
+			);
+			const last = await bob.prompts.next();
+			bob.text("0.3.");
+			last.response.resolve({ stopReason: "end_turn" });
+			await next.done;
 			const sent = bob.promptHistory.map(({ request }) => textOf(request.prompt)).join("\n");
-			const again = sent.split("job 7 finished").length - 1;
-			expect(again + steering.settled.filter(settled => settled === "rejected").length).toBe(1);
+			expect(sent.split("job 7 finished").length - 1).toBe(copy === "has" ? 0 : 1);
+			expect(sent.endsWith("and the loss?")).toBe(true);
 		},
 	);
 
@@ -2929,8 +2945,8 @@ describe("steering a running agy turn", () => {
 	interface Restart {
 		/** Messages it was sent, each answered by a reply; one of several text blocks as a list. */
 		sent: (string | string[])[];
-		/** Every text block agy was sent, where OMP wrote more than the messages. */
-		blocks?: string[];
+		/** Every prompt agy was sent, as its text blocks, where OMP wrote more than the messages. */
+		prompts?: string[][];
 		/** What its saved copy holds. */
 		held: string[];
 		/** What the next request adds, a question unless given. */
@@ -2943,7 +2959,7 @@ describe("steering a running agy turn", () => {
 		parked?: ToolResultMessage;
 	}
 
-	async function restarted({ sent, blocks, held, asks = [user("and then?")], gets, counted, parked }: Restart) {
+	async function restarted({ sent, prompts, held, asks = [user("and then?")], gets, counted, parked }: Restart) {
 		const first = await fixture();
 		const run = step(first.host, [user("x")]);
 		const fake = await first.started.next();
@@ -2952,7 +2968,7 @@ describe("steering a running agy turn", () => {
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await run.done;
 		const id = crypto.randomUUID();
-		const all = sentAfter({ count: 0, newest: [] }, blocks ?? sent.flat());
+		const all = (prompts ?? sent.map(content => [content].flat())).reduce<SentBlocks>(sentAfter, { count: 0 });
 		const history = sent.flatMap((content, index): Message[] => [
 			typeof content === "string"
 				? user(content)
@@ -2991,7 +3007,12 @@ describe("steering a running agy turn", () => {
 	}
 
 	const otherModel = assistantMessage([{ type: "text", text: "Another model moved the files." }], { timestamp: 50 });
-	const update = (input: string) => promptTexts(updatePrompt([otherModel], [{ type: "text", text: input }]).blocks);
+	const update = (input: string, foreign: Message[] = [otherModel]) =>
+		promptTexts(updatePrompt(foreign, [{ type: "text", text: input }]).blocks);
+	const longWork = Array.from({ length: 6 }, (_, index) =>
+		assistantMessage([{ type: "text", text: `${index} ${"w".repeat(15_000)}` }], { timestamp: 60 + index }),
+	);
+	const paste = "p".repeat(150_000);
 
 	it.each<[string, Restart]>([
 		[
@@ -3006,7 +3027,7 @@ describe("steering a running agy turn", () => {
 			"a late tool result it was sent, and not the last words sent after it",
 			{
 				sent: ["set it up", "hello"],
-				blocks: ["set it up", ...lateResult, "hello"],
+				prompts: [["set it up"], lateResult, ["hello"]],
 				held: ["set it up", ...lateResult],
 				gets: ["hello", "and then?"],
 			},
@@ -3015,7 +3036,7 @@ describe("steering a running agy turn", () => {
 			"a continue prompt it was sent, and not the last words sent after it",
 			{
 				sent: ["set it up", "hello"],
-				blocks: ["set it up", "Continue.", "hello"],
+				prompts: [["set it up"], ["Continue."], ["hello"]],
 				held: ["set it up", "Continue."],
 				gets: ["hello", "and then?"],
 			},
@@ -3026,7 +3047,7 @@ describe("steering a running agy turn", () => {
 				sent: ["hello"],
 				held: ["hello", ...update("and then?"), "and then?"],
 				asks: [otherModel, user("and then?")],
-				gets: update("and then?"),
+				gets: ["Continue."],
 			},
 		],
 		[
@@ -3036,12 +3057,30 @@ describe("steering a running agy turn", () => {
 				held: ["hello", ...lateResult, "and then?"],
 				parked: RESULT,
 				asks: [RESULT, user("and then?")],
-				gets: lateResult,
+				gets: ["Continue."],
 			},
 		],
 		[
 			"not the user's last word, the same as OMP's own prompt",
 			{ sent: ["hello", "Continue."], held: ["hello"], gets: ["Continue.", "and then?"] },
+		],
+		[
+			"a steer and a notice in the order they were queued, the transcript having the notice first",
+			{
+				sent: ["hello"],
+				held: ["hello", "stop that", "job 7 finished"],
+				asks: [user("job 7 finished"), user("stop that"), user("and then?")],
+				gets: ["and then?"],
+			},
+		],
+		[
+			"another model's long work and a question, sent before the paste that leaves it less room",
+			{
+				sent: ["hello"],
+				held: ["hello", ...update("what changed?", longWork), "what changed?"],
+				asks: [...longWork, user("what changed?"), user(paste)],
+				gets: [paste],
+			},
 		],
 	])("after a restart, goes on with a copy that holds %s", (_, restart) => restarted(restart));
 
@@ -3070,7 +3109,7 @@ describe("steering a running agy turn", () => {
 			"a fork's question before a continue prompt both were sent",
 			{
 				sent: ["set it up"],
-				blocks: ["set it up", "Continue."],
+				prompts: [["set it up"], ["Continue."]],
 				held: ["set it up", "foreign question", "Continue."],
 			},
 		],
@@ -3102,6 +3141,18 @@ describe("steering a running agy turn", () => {
 				parked: { ...RESULT, toolCallId: "call_2" },
 				asks: [{ ...RESULT, toolCallId: "call_2" }, user("and then?")],
 			},
+		],
+		[
+			"the first part of its last message, whose rest repeats an earlier one",
+			{ sent: ["and that", ["look at this", "and that"]], held: ["and that", "look at this"] },
+		],
+		[
+			"the second of its next messages without the first",
+			{ sent: ["hello"], held: ["hello", "go on"], asks: [user("only the small one"), user("go on")] },
+		],
+		[
+			"not a late tool result it was sent, which no message of the user's brings again",
+			{ sent: ["set it up"], prompts: [["set it up"], lateResult], held: ["set it up"] },
 		],
 	])("after a restart, starts over on a copy that holds %s", (_, restart) => restarted(restart));
 
@@ -3150,6 +3201,10 @@ describe("steering a running agy turn", () => {
 		[
 			"the first part of its last message",
 			{ counted: 3, sent: ["set it up", ["look at this", "and that"]], held: ["set it up", "look at this"] },
+		],
+		[
+			"the second part of its last message",
+			{ counted: 3, sent: ["set it up", ["look at this", "and that"]], held: ["set it up", "and that"] },
 		],
 	])("after a restart, judges what an older build counted by its input: a copy that holds %s", (_, restart) =>
 		restarted(restart),

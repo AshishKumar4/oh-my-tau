@@ -71,6 +71,7 @@ import {
 	promptTexts,
 	type SentBlocks,
 	sentAfter,
+	sentBySaved,
 	ledgerDrift,
 	ledgerEntries,
 	planTurn,
@@ -351,7 +352,7 @@ export class AgyHost implements ProviderSessionState {
 	#loading: string[] | undefined;
 	/** What the conversation was sent before the steer that is on its way, which agy may still refuse. */
 	#sentBeforeSteer: SentBlocks | undefined;
-	/** A steer whose turn ended before agy took it: it goes again with a later request. */
+	/** A steer whose turn failed before agy told that it took it: its queue brings it again with a later request. */
 	#unconfirmed: readonly InputMessage[] = [];
 	/** Input agy took between two steps, which the transcript may not show yet. */
 	#tookLate: InputMessage[] = [];
@@ -656,11 +657,16 @@ export class AgyHost implements ProviderSessionState {
 				}
 				if (turn) {
 					this.#releaseHeld(step.writer);
-					const taken = await this.#steerInto(turn, blocks, deliverable, signal, undefined, true).finally(() => {
+					let taken = false;
+					let sent = false;
+					try {
+						taken = await this.#steerInto(turn, blocks, deliverable, signal, undefined, true);
+					} finally {
+						sent = this.#sentBeforeSteer !== undefined;
 						this.#sentBeforeSteer = undefined;
-					});
+					}
 					if (!taken) {
-						this.#unconfirmed = claim.messages;
+						if (sent) this.#unconfirmed = claim.messages;
 						claim.reject();
 						return;
 					}
@@ -1070,7 +1076,7 @@ export class AgyHost implements ProviderSessionState {
 		const owed = recorded === undefined || copy ? owedInput(plan.input, replayed, copy?.received, beside) : undefined;
 		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
 		// Restated words agy lacks start no reply.
-		const lacking = new Set<Message>(owed?.filter(message => !isRestated(message)));
+		const lacking = new Set<Message>(owed?.input.filter(message => !isRestated(message)));
 		let lacks = false;
 		let elsewhere = false;
 		for (const message of messages.slice(index + 1)) {
@@ -1090,9 +1096,14 @@ export class AgyHost implements ProviderSessionState {
 			this.#conversation = undefined;
 			return undefined;
 		}
-		conversation.sent = sentAfter(NOTHING_SENT, replayed);
+		conversation.sent = sentBySaved(replayed);
 		this.#ledger = ledger;
-		return { ...plan, input: [...this.#again(conversationId, copy?.unsaved ?? []), ...owed] };
+		return {
+			...plan,
+			toolResult: owed.answered ? undefined : plan.toolResult,
+			foreign: owed.updated ? [] : plan.foreign,
+			input: [...this.#again(conversationId, copy?.unsaved ?? []), ...owed.input],
+		};
 	}
 
 	/**
@@ -1108,13 +1119,17 @@ export class AgyHost implements ProviderSessionState {
 		const conversation = this.#conversation;
 		if (!conversation || !sent) return undefined;
 		const unconfirmed = this.#unconfirmed;
+		const steered = this.#step?.steered ?? [];
 		const all = () => {
 			const { input, before } = received();
-			return { input: [...input, ...(this.#step?.steered ?? []), ...unconfirmed], before };
+			return { input: [...input, ...steered, ...unconfirmed], before };
 		};
 		const copy = savedCopy(all, replayed, sent);
 		if (!copy || copy.received < replayed.length) return undefined;
-		conversation.sent = sentAfter(NOTHING_SENT, replayed);
+		conversation.sent = sentBySaved(replayed);
+		// A steer the copy holds was taken after all: the next request, which its queue brings it with, skips it.
+		steered.push(...unconfirmed.filter(message => !copy.unsaved.includes(message)));
+		this.#unconfirmed = [];
 		return this.#again(
 			conversation.id,
 			copy.unsaved.filter(message => !unconfirmed.includes(message)),
