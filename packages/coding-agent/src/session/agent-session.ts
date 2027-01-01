@@ -2119,10 +2119,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#pinBoard()?.pins ?? NO_PINS;
 	}
 
-	/** Replace the pins; false when this session keeps no file, so nothing could hold them. */
-	setPins(pins: readonly Pin[]): boolean {
+	/**
+	 * Pin what `next` makes of what is pinned, whoever else changes it, as an app does; false when this session keeps no
+	 * file, so nothing could hold it.
+	 */
+	changePins(next: (pins: readonly Pin[]) => readonly Pin[]): boolean {
 		const board = this.#pinBoard();
-		board?.set(pins);
+		board?.change(next);
 		return board !== undefined;
 	}
 
@@ -17136,7 +17139,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
 				// A branch goes on with the same work, so with what the user pinned for it.
-				if (pins.length > 0) this.setPins(pins);
+				if (pins.length > 0) this.changePins(() => pins);
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
@@ -17266,7 +17269,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const pins = this.pins;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				if (pins.length > 0) this.setPins(pins);
+				if (pins.length > 0) this.changePins(() => pins);
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();

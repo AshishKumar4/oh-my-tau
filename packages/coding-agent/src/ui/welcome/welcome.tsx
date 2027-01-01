@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The welcome card (`omp.welcome`): the lockup — the omp mark beside the
- * `omp` wordmark with the version (and any self-update activity) under it —
- * and the session's tip.
+ * The welcome card (`omp.welcome`): the lockup — Omoi's mark beside the name
+ * of Omoi Agent with the version (and any self-update activity) under it — and
+ * the session's tip.
  *
  * Terminal look (`src/ui/styles/welcome/welcome.ts`): the gradient logo and
  * half-block wordmark centered, the tip under it. The intro sweeps the
@@ -79,12 +79,12 @@ export function Welcome(props: WelcomeProps): JSXNode {
 	return (
 		<card role="omp.welcome" term={look}>
 			<row key="lockup" role="omp.welcome.lockup" align="center" gap="md">
-				<image key="logo" role="omp.welcome.logo" builtin="omp" alt="omp" w={128} />
+				<image key="logo" role="omp.welcome.logo" builtin="omp" alt="Omoi Agent" w={128} />
 				<col key="mark" role="omp.welcome.mark">
 					<text
 						key="omp.welcome.wordmark"
 						role="omp.welcome.wordmark"
-						spans={[{ t: "omp", s: "strong" }]}
+						spans={[{ t: "Omoi Agent", s: "strong" }]}
 						wrap="none"
 					/>
 					<text

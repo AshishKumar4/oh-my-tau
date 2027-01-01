@@ -116,7 +116,7 @@ describe("structured output sidecar lifecycle", () => {
 		const board = new PinBoard(path.join(dir, "session.jsonl"));
 		const folder = path.join(dir, "session");
 		const pins = [{ text: "TARGET: the whole report", at: 1 }];
-		board.set(pins);
+		board.change(() => pins);
 		const names = new AgentOutputManager(() => folder);
 		for (const requested of ["pins", "Pins", ".pins", ".pins.json", "pins.json"]) {
 			const id = await names.allocate(requested);
