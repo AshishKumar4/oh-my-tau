@@ -3621,6 +3621,50 @@ func (v *FollowWaitingKind) UnmarshalJSON(data []byte) error {
 	return unknownValue("FollowWaitingKind", s)
 }
 
+// How a session of another agent than Omoi Agent lets it work.
+type AgentMode struct {
+	// `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user.
+	Approval AgentModeApproval `json:"approval"`
+	// The agent plans and changes nothing.
+	Plan bool `json:"plan"`
+}
+
+func (v *AgentMode) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AgentMode", v.decodeFrom)
+}
+
+func (v *AgentMode) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AgentMode
+	d := fieldDecoder{raw: raw, owner: "AgentMode"}
+	d.required("approval", &out.Approval)
+	d.required("plan", &out.Plan)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type AgentModeApproval string
+
+const (
+	AgentModeApprovalYolo AgentModeApproval = "yolo"
+	AgentModeApprovalAsk  AgentModeApproval = "ask"
+)
+
+func (v *AgentModeApproval) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AgentModeApproval")
+	if err != nil {
+		return err
+	}
+	switch value := AgentModeApproval(s); value {
+	case AgentModeApprovalYolo, AgentModeApprovalAsk:
+		*v = value
+		return nil
+	}
+	return unknownValue("AgentModeApproval", s)
+}
+
 // What a phone shows of a session around its transcript; a field without a value is absent.
 type FollowStatus struct {
 	SessionID *string `json:"sessionId,omitempty"`
@@ -3658,6 +3702,9 @@ type FollowStatus struct {
 	Taken []FollowTaken `json:"taken,omitzero"`
 	// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 	Asking *bool `json:"asking,omitempty"`
+	// Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
+	Can  []string   `json:"can,omitzero"`
+	Mode *AgentMode `json:"mode,omitempty"`
 }
 
 func (v *FollowStatus) UnmarshalJSON(data []byte) error {
@@ -3692,6 +3739,8 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("waiting", &out.Waiting)
 	d.optional("taken", &out.Taken)
 	d.optional("asking", &out.Asking)
+	d.optional("can", &out.Can)
+	d.optional("mode", &out.Mode)
 	if d.err != nil {
 		return d.err
 	}

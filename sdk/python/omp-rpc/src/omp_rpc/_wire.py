@@ -1055,6 +1055,15 @@ class FollowWaiting:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AgentMode:
+    """How a session of another agent than Omoi Agent lets it work."""
+    approval: Literal["yolo", "ask"]
+    """`yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user."""
+    plan: bool
+    """The agent plans and changes nothing."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FollowStatus:
     """What a phone shows of a session around its transcript; a field without a value is absent."""
     session_id: str | None = None
@@ -1092,6 +1101,9 @@ class FollowStatus:
     """What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."""
     asking: bool | None = None
     """From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers."""
+    can: tuple[str, ...] | None = None
+    """Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none."""
+    mode: AgentMode | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2948,6 +2960,14 @@ def parse_follow_waiting(value: object, path: str = "FollowWaiting") -> FollowWa
     )
 
 
+def parse_agent_mode(value: object, path: str = "AgentMode") -> AgentMode:
+    payload = expect_object(value, path)
+    return AgentMode(
+        approval=required(payload, "approval", cast('Decoder[Literal["yolo", "ask"]]', literal(frozenset({"yolo", "ask"}))), path),
+        plan=required(payload, "plan", decode_bool, path),
+    )
+
+
 def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStatus:
     payload = expect_object(value, path)
     return FollowStatus(
@@ -2976,6 +2996,8 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         waiting=optional(payload, "waiting", array(parse_follow_waiting), path),
         taken=optional(payload, "taken", array(parse_follow_taken), path),
         asking=optional(payload, "asking", decode_bool, path),
+        can=optional(payload, "can", array(decode_str), path),
+        mode=optional(payload, "mode", parse_agent_mode, path),
     )
 
 
@@ -5223,6 +5245,7 @@ __all__ = [
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
+    "AgentMode",
     "AgentSource",
     "AgentStartEvent",
     "AnthropicServerToolContent",
@@ -5474,6 +5497,7 @@ __all__ = [
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
+    "parse_agent_mode",
     "parse_agent_start_event",
     "parse_anthropic_server_tool_content",
     "parse_ask_answer",

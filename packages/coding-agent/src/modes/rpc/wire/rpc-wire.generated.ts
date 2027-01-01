@@ -857,6 +857,14 @@ export interface FollowWaiting {
 	submission?: string;
 }
 
+/** How a session of another agent than Omoi Agent lets it work. */
+export interface AgentMode {
+	/** `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user. */
+	approval: "yolo" | "ask";
+	/** The agent plans and changes nothing. */
+	plan: boolean;
+}
+
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
 export interface FollowStatus {
 	sessionId?: string;
@@ -894,6 +902,9 @@ export interface FollowStatus {
 	taken?: FollowTaken[];
 	/** From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers. */
 	asking?: boolean;
+	/** Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none. */
+	can?: string[];
+	mode?: AgentMode;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */
