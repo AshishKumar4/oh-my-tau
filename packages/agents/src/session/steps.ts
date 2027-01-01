@@ -1,16 +1,18 @@
 /**
- * Writes what an agent reports of its turn into omp's transcript, as omp's own agent would have written it: an
- * assistant message for each step (its text, thinking and calls), then each call's result, so every client shows it
- * with the same cards. What is still being written goes out as omp's session events, for the live view.
+ * Writes an agent's conversation into omp's transcript, as omp's own agent would have written it: each input of the
+ * user's, an assistant message for each step (its text, thinking and calls), then each call's result, so every
+ * client shows it with the same cards. What is still being written goes out as omp's session events, for the live
+ * view. The live session writes with it as the agent tells; a conversation the agent kept on its own is written with
+ * it too, each event at the time it happened (`now`).
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolCall, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, ToolCall, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AgentToolCall, FileChange, TokenUse } from "../agent";
+import type { AgentEvent, AgentToolCall, FileChange, TokenUse, TurnEndReason } from "../agent";
 
 /** Where the steps go: the transcript, and the session's listeners. */
 export interface StepSink {
-	append(message: AssistantMessage | ToolResultMessage): void;
+	append(message: UserMessage | AssistantMessage | ToolResultMessage): void;
 	emit(event: AgentSessionEvent): void;
 	/** The message being written, for a client that comes while it is. */
 	streaming(message: AgentMessage | null): void;
@@ -65,9 +67,42 @@ export class Steps {
 	/** What was spent before the next step begins. */
 	#spent: { use: TokenUse; cost: number } | undefined;
 
-	constructor(sink: StepSink, origin: () => StepOrigin) {
+	readonly #now: () => number;
+
+	constructor(sink: StepSink, origin: () => StepOrigin, now: () => number = Date.now) {
 		this.#sink = sink;
 		this.#origin = origin;
+		this.#now = now;
+	}
+
+	/** An input of the user's: written after what the agent wrote before it. */
+	user(message: UserMessage): void {
+		this.close();
+		this.#sink.append({ ...message, timestamp: this.#now() });
+	}
+
+	/** One of the agent's own events, as the conversation keeps it; a subagent's, and what it keeps nothing of, are left. */
+	write(event: AgentEvent): void {
+		if ("subagent" in event && event.subagent !== undefined) return;
+		switch (event.type) {
+			case "user_message":
+				return this.user({ role: "user", content: userContent(event.text, event.images), timestamp: this.#now() });
+			case "text":
+				return this.text(event.delta);
+			case "thinking":
+				return this.thinking(event.delta);
+			case "tool_start":
+				return this.toolStart(event.call, event);
+			case "tool_output":
+				return this.toolOutput(event.call, event.delta);
+			case "tool_end":
+				return this.toolEnd(event.call, event);
+			case "usage":
+				if (event.spent) this.spent(event.spent, event.cost ?? 0);
+				return;
+			case "turn_end":
+				return this.end(stepEnd(event.reason, event.error));
+		}
 	}
 
 	text(delta: string): void {
@@ -118,7 +153,7 @@ export class Steps {
 			content: [{ type: "text", text: end.output }],
 			details: details(end),
 			isError: end.isError,
-			timestamp: Date.now(),
+			timestamp: this.#now(),
 		};
 		this.#sink.emit({
 			type: "tool_execution_end",
@@ -206,7 +241,7 @@ export class Steps {
 			model,
 			usage: emptyUsage(),
 			stopReason: "stop",
-			timestamp: Date.now(),
+			timestamp: this.#now(),
 		};
 		const spent = this.#spent;
 		this.#spent = undefined;
@@ -254,4 +289,23 @@ function details(end: CallEnd): Record<string, unknown> | undefined {
 	}
 	if (end.sources?.length) facts.response = { sources: end.sources };
 	return Object.keys(facts).length > 0 ? facts : undefined;
+}
+
+/** What a user's message holds: its words, and its pictures where it has any. */
+export function userContent(text: string, images: readonly ImageContent[] | undefined): UserMessage["content"] {
+	return images?.length ? [{ type: "text", text }, ...images] : text;
+}
+
+/** How a turn that ended for `reason` ends its last step. */
+export function stepEnd(reason: TurnEndReason, error: string | undefined): StepEnd {
+	switch (reason) {
+		case "done":
+			return { reason: "stop" };
+		case "length":
+			return { reason: "length" };
+		case "stopped":
+			return { reason: "aborted" };
+		default:
+			return { reason: "error", message: error ?? reason };
+	}
 }

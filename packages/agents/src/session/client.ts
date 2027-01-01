@@ -28,7 +28,8 @@ import {
 	rpcSuccess,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-commands";
 import type { RpcCommand, RpcFormFormat, RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { compactEntry } from "@oh-my-pi/pi-coding-agent/remote/compact";
+import { readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import { compactEntry, isCompactable } from "@oh-my-pi/pi-coding-agent/remote/compact";
 import { Follower } from "@oh-my-pi/pi-coding-agent/remote/follower";
 import { EMPTY_MESSAGE_REFUSAL } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import type { Session } from "./session";
@@ -219,6 +220,20 @@ export class SessionClient {
 					...page,
 					entries: command.compact ? entries.map(entry => compactEntry(entry)) : entries,
 				});
+			}
+			case "get_subagent_messages": {
+				const file = command.subagentId === undefined ? undefined : await session.subagentFile(command.subagentId);
+				if (!file) return rpcError(id, command.type, `No subagent ${command.subagentId ?? ""} in this session`);
+				if (command.fromByte !== undefined && !Number.isFinite(command.fromByte))
+					return rpcError(id, command.type, "fromByte must be a finite number");
+				const transcript = await readRpcSubagentTranscript(file, command.fromByte);
+				return rpcSuccess(
+					id,
+					command.type,
+					command.compact
+						? { ...transcript, entries: transcript.entries.filter(isCompactable).map(entry => compactEntry(entry)), messages: [] }
+						: transcript,
+				);
 			}
 			case "get_entry": {
 				const entry = session.sessionManager.getEntry(command.entryId);

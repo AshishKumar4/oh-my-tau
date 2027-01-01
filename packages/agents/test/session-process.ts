@@ -19,7 +19,7 @@ interface ProcessConfig {
 	file?: string;
 	endpoint: string;
 	store: string;
-	standIn?: Omit<StandInOptions, "opens"> & { slowOpen?: boolean };
+	standIn?: Omit<StandInOptions, "opens"> & { slowOpen?: boolean; startFails?: boolean };
 }
 
 const config: ProcessConfig = JSON.parse(process.argv[2] ?? "{}");
@@ -72,6 +72,7 @@ await serveSession({
 		sessionManager,
 		settings: { mode: { approval: "yolo", plan: false } },
 		start: async onEvent => {
+			if (config.standIn?.startFails) throw new Error("The stand-in is not installed");
 			const agent = new StandIn(store, onEvent, {
 				...config.standIn,
 				opens: opening.promise,
