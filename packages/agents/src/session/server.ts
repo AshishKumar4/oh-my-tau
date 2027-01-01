@@ -148,7 +148,7 @@ export class SessionServer implements Dialogs {
 			lastActivity: this.#lastActivity,
 			agents: [],
 			title: status.title,
-			...(status.problem !== undefined && { problem: status.problem }),
+			...(session.problem !== undefined && { problem: session.problem }),
 		};
 		// One write at a time, in order: the last state is the one on disk.
 		this.#told = this.#told

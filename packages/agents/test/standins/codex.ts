@@ -5,7 +5,8 @@
  *
  * Prompts: `run` (a command, asked for first unless the thread never asks), `edit` (a file change), `plan` (a plan),
  * `ask` (a question for the user), `wait` (holds until a steer or an interrupt), `limit` (the account's limit),
- * `helper` (one of Codex's own agents), anything else (one line of text). `codex --version` tells its version.
+ * `helper` (one of Codex's own agents), `flaky` (two retries before it answers), `fast` (the turn ends before its start is answered), anything else (one line of
+ * text). Otherwise a start is answered before the turn's first notification. `codex --version` tells its version.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -190,6 +191,19 @@ async function play(thread: string, turn: string, text: string) {
 			say(thread, turn, `You chose ${Array.isArray(color) ? color.join(", ") : "nothing"}.`);
 			return end(thread, turn, "completed");
 		}
+		case "flaky":
+			for (const attempt of [1, 2]) {
+				notify("error", {
+					threadId: thread,
+					turnId: turn,
+					willRetry: true,
+					error: { message: `Reconnecting... ${attempt}/5`, codexErrorInfo: null, additionalDetails: null },
+				});
+				// Codex waits between its tries, as the real one backs off.
+				await Bun.sleep(300);
+			}
+			say(thread, turn, "Back again.");
+			return end(thread, turn, "completed");
 		case "limit":
 			notify("account/rateLimits/updated", {
 				rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 2_000_000_000 }, secondary: null },
@@ -291,9 +305,13 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 			const input = userItem(params.input, params.clientUserMessageId);
 			thread.turns.push({ id: turn, items: [input] });
 			save();
-			notify("turn/started", { threadId, turn: { id: turn, status: "inProgress", items: [] } });
-			item(threadId, turn, input);
-			queueMicrotask(() => void play(threadId, turn, words(params.input)));
+			const begin = () => {
+				notify("turn/started", { threadId, turn: { id: turn, status: "inProgress", items: [] } });
+				item(threadId, turn, input);
+				void play(threadId, turn, words(params.input));
+			};
+			if (words(params.input).startsWith("fast")) begin();
+			else setImmediate(begin);
 			return { turn: { id: turn, status: "inProgress", items: [] } };
 		}
 		case "turn/steer": {

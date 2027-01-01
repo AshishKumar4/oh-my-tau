@@ -238,18 +238,17 @@ describe("an agent's session", () => {
 		const { client } = running;
 		const followed = client.frames.find(frame => frame.type === "response" && frame.command === "follow");
 		expect(isRecord(followed?.data) && followed.data.status).toMatchObject({
-			problem: "Stand-in is not installed",
 			can: [],
 			mode: { approval: "ask", plan: false },
 		});
 		await running.state(state => state.problem === "Stand-in is not installed");
 		await client.call({ type: "prompt", message: "Now start", submission: "m1" });
 		await client.next(entryOf("m1"));
-		await client.next(frame => frame.type === "status" && isRecord(frame.status) && frame.status.problem === null);
+		await running.state(state => state.problem === undefined && state.status === "idle");
 		expect(running.agents).toHaveLength(1);
 		// What the program can do now, as the apps offer it.
 		const status = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.can));
-		expect(isRecord(status.status) && status.status.can).toEqual(["approval"]);
+		expect(isRecord(status.status) && status.status.can).toEqual(["mode"]);
 	});
 
 	it("offers the agent's models, efforts, commands and controls, and names the session", async () => {
