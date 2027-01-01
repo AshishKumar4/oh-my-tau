@@ -3,8 +3,8 @@ import { type FoundProgram, findProgram, type ProgramSpec } from "../find";
 export const CLAUDE_PROGRAM: ProgramSpec = {
 	name: "Claude Code",
 	command: "claude",
-	// Older ones drop a reply that holds only thinking when a conversation resumes at it, which rewind does.
-	minVersion: "2.1.326",
+	// The oldest whose flags (--resume-session-at, --allow-account-switch) and protocol this client was checked against.
+	minVersion: "2.1.354",
 	install: "install it from https://code.claude.com/docs/en/setup, then run `claude` in a terminal to sign in.",
 	update: "run `claude update`.",
 	// "2.1.354 (Claude Code)"

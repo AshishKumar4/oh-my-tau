@@ -12,6 +12,7 @@ import {
 	type ClaudeElicitationRequest,
 	type ClaudeElicitationResult,
 	type ClaudeInitializeResponse,
+	type ClaudeInterruptResult,
 	type ClaudeMessage,
 	type ClaudePermissionMode,
 	type ClaudePermissionRequest,
@@ -25,6 +26,7 @@ import {
 	controlResponse,
 	elicitationRequest,
 	initializeResponse,
+	interruptResponse,
 	isKnownMessage,
 	isKnownStreamEvent,
 	permissionRequest,
@@ -83,6 +85,8 @@ export interface ClaudeStartOptions {
 	resumeAt?: string;
 	/** With `resume`: go on in a new conversation, a copy of the old one, which stays as it was. */
 	fork?: boolean;
+	/** With `resume`: the conversation may go on in another account than the one it began on. */
+	allowAccountSwitch?: boolean;
 	/** The id of the new conversation (a UUID): a new one, or the copy `fork` makes. */
 	sessionId?: string;
 	model?: string;
@@ -174,9 +178,27 @@ export class ClaudeClient {
 		});
 	}
 
-	/** Stops the running turn; its `result` follows. */
-	async interrupt(): Promise<void> {
-		await this.#request({ subtype: "interrupt" });
+	/**
+	 * Has Claude write the conversation as it stands now, without a turn: a fork's copy, or the point `resumeAt` went
+	 * back to. Claude saves neither before a message comes; this one is empty and asks the model nothing. Its `result`
+	 * (with no turns) follows.
+	 */
+	keep(): Promise<void> {
+		return this.#program.writeLine({
+			type: "user",
+			message: { role: "user", content: [] },
+			parent_tool_use_id: null,
+			shouldQuery: false,
+		});
+	}
+
+	/**
+	 * Stops the running turn; its `result` follows. With `cancelQueued`, messages sent during the turn that it has not
+	 * taken are dropped too, and the answer names them.
+	 */
+	async interrupt(cancelQueued = false): Promise<ClaudeInterruptResult> {
+		const response = await this.#request({ subtype: "interrupt", ...(cancelQueued && { cancel_queued: true }) });
+		return decode(interruptResponse, response, "interrupt");
 	}
 
 	/** The model of the next turns; Claude Code's default when undefined. */
@@ -224,9 +246,11 @@ export class ClaudeClient {
 		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<Record<string, unknown>>();
 		this.#pending.set(id, { resolve, reject });
-		this.#program.writeLine({ type: "control_request", request_id: id, request }).catch(error => {
+		// A write fails when the program ended: what it wrote says why.
+		this.#program.writeLine({ type: "control_request", request_id: id, request }).catch(async () => {
+			await this.closed;
 			this.#pending.delete(id);
-			reject(error instanceof Error ? error : new Error(String(error)));
+			reject(this.#exitError());
 		});
 		return promise;
 	}
@@ -367,6 +391,7 @@ function claudeArguments(options: ClaudeStartOptions): string[] {
 		args.push("--resume", options.resume);
 		if (options.resumeAt) args.push("--resume-session-at", options.resumeAt);
 		if (options.fork) args.push("--fork-session");
+		if (options.allowAccountSwitch) args.push("--allow-account-switch");
 	}
 	if (options.sessionId) args.push("--session-id", options.sessionId);
 	return args;

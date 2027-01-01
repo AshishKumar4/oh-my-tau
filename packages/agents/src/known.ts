@@ -3,6 +3,7 @@
  * starts and what the session process runs all come from here.
  */
 import type { AgentKind, StartAgent } from "./agent";
+import { findClaude } from "./wire/claude/program";
 import type { FoundProgram } from "./wire/find";
 
 export interface KnownAgent {
@@ -16,7 +17,14 @@ export interface KnownAgent {
 }
 
 /** In the order the apps offer them. */
-export const KNOWN_AGENTS: readonly KnownAgent[] = [];
+export const KNOWN_AGENTS: readonly KnownAgent[] = [
+	{
+		kind: "claude",
+		name: "Claude Code",
+		find: () => findClaude(),
+		load: async () => (await import("./agents/claude")).startClaude,
+	},
+];
 
 /** An agent as the apps offer it. */
 export interface AgentOffer {
