@@ -21,7 +21,8 @@ function folders(): PiFolders {
 		own: home.join("pi-own"),
 		homes: home.join("pi-homes"),
 		models: home.join("models.db"),
-		sessions: home.join(".pi-sessions"),
+		// Where the stand-in keeps pi's files: in the folder it works in, as pi keeps them in its own.
+		sessions: home.join("project", ".pi-sessions"),
 	};
 }
 
