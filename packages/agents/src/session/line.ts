@@ -37,18 +37,32 @@ export type LineRecord =
 	| { readonly op: "remove" | "send" | "back" | "doubt" | "again"; readonly id: string }
 	| { readonly op: "hold" }
 	/**
+	 * The input `id` arrived, as the user told or the conversation showed while its turn ran, and the transcript holds
+	 * it but not its turn: the next reading finds it, by its record where `entry` tells it, else by its words, and
+	 * writes what followed it.
+	 */
+	| {
+			readonly op: "arrived";
+			readonly id: string;
+			readonly text: string;
+			readonly images: number;
+			readonly entry?: string;
+	  }
+	/**
 	 * The transcript holds the program's saved conversation `conversation` through `cursor`, as its history tells it:
 	 * a later reading goes on after it. Without `cursor`, the conversation begins here: a reading takes all of it.
 	 */
 	| { readonly op: "read"; readonly conversation: string; readonly cursor?: string }
 	/**
-	 * The program has an input in its conversation: one the session sent (`id`), or one typed in its own window; at
-	 * `position` where the program counts its inputs. `text` and `images`: its words and pictures, where the user told
-	 * it arrived and its place is not known yet: the next comparison places it by them.
+	 * The program has an input in its conversation: one the session sent (`id`), or one typed in its own window, the
+	 * transcript's user entry just before this one; `entry`: its record in the program's saved conversation, once
+	 * known; at `position` where the program counts its inputs. A record with `text` and without a place is an older
+	 * form of {@link LineRecord} `arrived`.
 	 */
 	| {
 			readonly op: "took";
 			readonly id?: string;
+			readonly entry?: string;
 			readonly position?: number;
 			readonly text?: string;
 			readonly images?: number;
@@ -59,7 +73,12 @@ export type LineRecord =
  * of {@link LINE_ENTRY}: what one that makes a transcript of a conversation writes at its end.
  */
 export function readRecord(conversation: string, cursor: string): LineRecord & { readonly v: number } {
-	return { op: "read", conversation, cursor, v: LINE_VERSION };
+	return lineData({ op: "read", conversation, cursor });
+}
+
+/** The data of an entry of {@link LINE_ENTRY} for `record`, in this version. */
+export function lineData(record: LineRecord): LineRecord & { readonly v: number } {
+	return { ...record, v: LINE_VERSION };
 }
 
 /**
@@ -81,20 +100,25 @@ function readOf(entry: SessionEntry): Extract<LineRecord, { op: "read" }> | unde
 	return record?.op === "read" ? record : undefined;
 }
 
-/** Where the record and the program's conversation are known to agree: the inputs it took, by id and by place. */
+/**
+ * Where the record and the program's conversation are known to agree: the inputs it took, by id, by their records in
+ * the program's saved conversation, and by place.
+ */
 export interface Agreed {
 	readonly ids: ReadonlySet<string>;
+	readonly entries: ReadonlySet<string>;
 	/** The last place the program told of an input it took. */
 	readonly position?: number;
-	/** Inputs it took whose place is not known, in the order taken: each is placed by its words. */
+	/** Inputs it took whose record and place are not known, in the order taken: each is found by its words, once. */
 	readonly unplaced: readonly Words[];
 }
 
-/** An input as the program may hold it without its id: its words and how many pictures. */
+/** An input as the program may hold it without its id: its words and how many pictures, and its record where known. */
 export interface Words {
 	readonly id: string;
 	readonly text: string;
 	readonly images: number;
+	readonly entry?: string;
 }
 
 /**
@@ -103,6 +127,7 @@ export interface Words {
  */
 export function agreed(branch: readonly SessionEntry[]): Agreed {
 	const ids = new Set<string>();
+	const entries = new Set<string>();
 	let position: number | undefined;
 	const unplaced = new Map<string, Words>();
 	for (const entry of branch) {
@@ -112,17 +137,27 @@ export function agreed(branch: readonly SessionEntry[]): Agreed {
 		}
 		if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) continue;
 		const record = lineRecord(entry.data);
+		if (record?.op === "arrived") {
+			unplaced.set(record.id, {
+				id: record.id,
+				text: record.text,
+				images: record.images,
+				...(record.entry !== undefined && { entry: record.entry }),
+			});
+			continue;
+		}
 		if (record?.op !== "took") continue;
 		if (record.id !== undefined) ids.add(record.id);
+		if (record.entry !== undefined) entries.add(record.entry);
 		if (record.position !== undefined) position = Math.max(position ?? record.position, record.position);
 		if (record.id === undefined) continue;
-		if (record.text !== undefined && record.position === undefined) {
+		if (record.text !== undefined && record.position === undefined && record.entry === undefined) {
 			unplaced.set(record.id, { id: record.id, text: record.text, images: record.images ?? 0 });
-		} else if (record.position !== undefined) {
+		} else {
 			unplaced.delete(record.id);
 		}
 	}
-	return { ids, ...(position !== undefined && { position }), unplaced: [...unplaced.values()] };
+	return { ids, entries, ...(position !== undefined && { position }), unplaced: [...unplaced.values()] };
 }
 
 /** An input of the program's conversation, with its place where the program counts its inputs. */
@@ -136,12 +171,14 @@ export interface ReadInput {
  * as the comparison finds it: one the transcript holds already (`known`), one that was on its way (`arrived`), one the
  * record took without knowing its place (`placed`), or one nobody sent: typed in the program's own window.
  */
-export type Settled = { readonly position?: number } & (
-	| { readonly known: true }
-	| { readonly arrived: string }
-	| { readonly placed: string }
-	| { readonly typed: HeldInput }
-);
+export type Settled = { readonly position?: number } &
+	/** `id`: the session's own it was found to be, by its words, where that had an id. */
+	(
+		| { readonly known: true; readonly id?: string }
+		| { readonly arrived: string }
+		| { readonly placed: string }
+		| { readonly typed: HeldInput }
+	);
 
 /** How the reopened conversation stands to what the record knows was sent. */
 export interface Settlement {
@@ -155,9 +192,12 @@ export interface Settlement {
 
 /**
  * The one comparison of the record with a conversation as it opened again. `read`: the conversation's inputs after
- * what both know, undefined when nothing places them; `ours`: those of them the transcript holds already, in order
- * (see {@link since}). Each is known by its id where the program keeps ids, else by its words: one of ours in order,
- * one the record took without knowing its place, and one that was on its way only where it was the single one.
+ * what both know, undefined when nothing places them. An input the program keeps a record of (`entry`) is the
+ * record's where the record knows that entry or the id it was sent with, and new otherwise, whatever its words: so
+ * one typed again after the user went back is new. Only an input the record knows no entry of (`ours`: those the
+ * transcript holds without one, in order; see {@link since}), and an input of a program that names none, is known
+ * by its words: one of ours in order, one the user said arrived, and one that was on its way only where it was the
+ * single one and the program keeps no ids.
  */
 export function settle(
 	read: readonly ReadInput[] | undefined,
@@ -168,7 +208,6 @@ export function settle(
 	if (!read) return { inputs: [], lacking: [], unknown: onWay.map(item => item.id) };
 	const { keepsNumbers } = options;
 	const ours = options.ours ?? [];
-	const ourIds = new Set(ours.flatMap(item => (item.id === undefined ? [] : [item.id])));
 	let next = 0;
 	const waiting = new Map(onWay.map(item => [item.id, item]));
 	let byWords = !keepsNumbers && onWay.length === 1 ? onWay[0] : undefined;
@@ -176,10 +215,27 @@ export function settle(
 	const inputs: Settled[] = [];
 	for (const { input, position } of read) {
 		const at = { ...(position !== undefined && { position }) };
-		const ourNext = ours[next];
-		if (input.id !== undefined ? ourIds.has(input.id) : ourNext !== undefined && sameWords(input, ourNext)) {
-			if (input.id === undefined) next++;
+		// One the transcript holds without its turn, known by its record or id.
+		const waited = unplaced.findIndex(item =>
+			item.entry !== undefined && input.entry !== undefined ? item.entry === input.entry : item.id === input.id,
+		);
+		const placed = waited >= 0 ? unplaced.splice(waited, 1)[0] : undefined;
+		if (placed) {
+			inputs.push({ placed: placed.id, ...at });
+			continue;
+		}
+		const known =
+			(input.entry !== undefined && record.entries.has(input.entry)) ||
+			(input.id !== undefined && record.ids.has(input.id));
+		if (known) {
 			inputs.push({ known: true, ...at });
+			continue;
+		}
+		// Two ids that differ are two inputs; else only the words can tell.
+		const ourNext = ours[next];
+		if (ourNext !== undefined && (input.id === undefined || ourNext.id === undefined) && sameWords(input, ourNext)) {
+			next++;
+			inputs.push({ known: true, ...(ourNext.id !== undefined && { id: ourNext.id }), ...at });
 			continue;
 		}
 		if (input.id !== undefined && waiting.has(input.id)) {
@@ -187,9 +243,8 @@ export function settle(
 			inputs.push({ arrived: input.id, ...at });
 			continue;
 		}
-		const found = unplaced.findIndex(item =>
-			input.id === undefined ? sameWords(input, item) : item.id === input.id,
-		);
+		const found =
+			input.id === undefined ? unplaced.findIndex(item => item.entry === undefined && sameWords(input, item)) : -1;
 		const item = found >= 0 ? unplaced.splice(found, 1)[0] : undefined;
 		if (item) {
 			inputs.push({ placed: item.id, ...at });
@@ -226,17 +281,29 @@ export function freshInputs(opened: AgentConversation, record: Agreed): ReadInpu
 }
 
 /**
- * The inputs the transcript holds since it last read the program's conversation, in their order: what a reading
- * after that finds again, where a turn ended before its place was noted. `all`: since the conversation began, for a
- * reading of all of it. One the record took without knowing its place is left: the reading places it.
+ * The inputs the transcript holds since it last read the program's conversation whose records in it the transcript
+ * does not know, in their order: what a reading after that can find again only by its words. `all`: since the
+ * conversation began, for a reading of all of it. One the record took without knowing its place is left: the reading
+ * places it.
  */
 export function since(branch: readonly SessionEntry[], conversation: string, record: Agreed, all = false): HeldInput[] {
 	const unplaced = new Set(record.unplaced.map(item => item.id));
-	let held: HeldInput[] = [];
+	let held: (HeldInput & { named?: true })[] = [];
 	for (const entry of branch) {
 		const read = readOf(entry);
 		if (read?.conversation === conversation && (!all || read.cursor === undefined)) {
 			held = [];
+			continue;
+		}
+		const took = tookOf(entry);
+		if (took?.entry !== undefined) {
+			// Its record in the program's conversation is known: the one of this id, else the typed one just before.
+			const index =
+				took.id === undefined
+					? held.findLastIndex(input => input.id === undefined && !input.named)
+					: held.findIndex(input => input.id === took.id);
+			const named = held[index];
+			if (named) held[index] = { ...named, named: true };
 			continue;
 		}
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
@@ -249,7 +316,13 @@ export function since(branch: readonly SessionEntry[], conversation: string, rec
 			images: parts.filter(part => part.type === "image").length,
 		});
 	}
-	return held;
+	return held.filter(input => !input.named).map(({ named: _named, ...input }) => input);
+}
+
+function tookOf(entry: SessionEntry): Extract<LineRecord, { op: "took" }> | undefined {
+	if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) return undefined;
+	const record = lineRecord(entry.data);
+	return record?.op === "took" ? record : undefined;
 }
 
 /**
@@ -304,7 +377,7 @@ export function outstanding(branch: readonly SessionEntry[]): { items: Outstandi
 			held = false;
 			continue;
 		}
-		if (record.op === "took" || record.op === "read") continue;
+		if (record.op === "took" || record.op === "read" || record.op === "arrived") continue;
 		const item = open.get(record.id);
 		if (!item) continue;
 		switch (record.op) {
@@ -344,6 +417,7 @@ function lineRecord(data: unknown): LineRecord | undefined {
 		return {
 			op: "took",
 			...(typeof data.id === "string" && { id: data.id }),
+			...(typeof data.entry === "string" && { entry: data.entry }),
 			...(typeof data.position === "number" && { position: data.position }),
 			...(typeof data.text === "string" && { text: data.text }),
 			...(typeof data.images === "number" && { images: data.images }),
@@ -366,6 +440,17 @@ function lineRecord(data: unknown): LineRecord | undefined {
 		};
 	}
 	if (data.op === "hold") return { op: "hold" };
+	if (data.op === "arrived") {
+		if (typeof data.id !== "string" || typeof data.text !== "string" || typeof data.images !== "number")
+			return undefined;
+		return {
+			op: "arrived",
+			id: data.id,
+			text: data.text,
+			images: data.images,
+			...(typeof data.entry === "string" && { entry: data.entry }),
+		};
+	}
 	if (data.op === "read") {
 		if (typeof data.conversation !== "string") return undefined;
 		return {

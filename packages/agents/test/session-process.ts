@@ -35,7 +35,14 @@ const say = (line: object): void => {
 };
 
 async function openSession(): Promise<SessionManager> {
-	if (config.fork) return forkConversation(config.fork);
+	if (config.fork) {
+		const { fork, standIn } = config;
+		return forkConversation(fork, async from => {
+			const program = new StandIn(store, () => {}, standIn);
+			if (standIn?.forkHangs) say({ forking: true });
+			return { conversation: await program.fork(from.conversation) };
+		});
+	}
 	if (!config.file) return SessionManager.create(config.cwd, config.sessionDir);
 	try {
 		return await openConversation(config.file);
@@ -74,7 +81,6 @@ await serveSession({
 		kind: "stand-in",
 		sessionManager,
 		settings: { mode: { approval: "yolo", plan: false } },
-		forks: config.fork !== undefined,
 		start: async onEvent => {
 			if (config.standIn?.startFails) throw new Error("The stand-in is not installed");
 			const agent = new StandIn(store, onEvent, {

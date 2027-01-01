@@ -4,8 +4,9 @@
  * opens the conversation and before it sends a turn after it sat idle; a turn still running there comes later.
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
-import { entryOf, run, type Running, stops, useHomes } from "./harness";
-import { StandInStore } from "./stand-in";
+import type { AgentEvent } from "../src/agent";
+import { entryOf, type Frame, run, type Running, stops, useHomes } from "./harness";
+import { StandIn, StandInStore } from "./stand-in";
 
 useHomes();
 
@@ -16,14 +17,21 @@ function said(running: Running): [string, string][] {
 	return running.messages().map(message => [message.role, message.text]);
 }
 
-/** The session ends; another opens its transcript, reading the program's conversations back. */
-async function reopen(store: StandInStore, running: Running): Promise<Running> {
+/** The session ends: its transcript's file. */
+async function closed(running: Running): Promise<string> {
 	const file = running.session.sessionManager.getSessionFile();
 	if (!file) throw new Error("The session keeps no file");
 	await running.session.sessionManager.flush();
 	for (const stop of stops.splice(0)) await stop();
-	return run({ store, file, reads: true });
+	return file;
 }
+
+/** The session ends; another opens its transcript, reading the program's conversations back. */
+async function reopen(store: StandInStore, running: Running): Promise<Running> {
+	return run({ store, file: await closed(running), reads: true });
+}
+
+const isSelect = (frame: Frame) => frame.type === "extension_ui_request" && frame.method === "select";
 
 /** Sends `text` from the app, and the program answers it with `answer`. */
 async function turn(running: Running, submission: string, text: string, answer: string): Promise<void> {
@@ -180,5 +188,95 @@ describe("a conversation that goes on in the program's own window", () => {
 		]);
 		const third = await reopen(store, second);
 		expect(said(third)).toHaveLength(6);
+	});
+
+	for (const keepsNoIds of [false, true]) {
+		it(`where the user went back there and typed the same words again, takes them as new${keepsNoIds ? ", where the program keeps no ids" : ""}`, async () => {
+			const store = new StandInStore();
+			const standIn = { keepsNoIds };
+			const first = await run({ store, reads: true, standIn });
+			await turn(first, "m1", "Start", "Started");
+			await turn(first, "m2", "Go on", "Went on");
+			const conversation = first.agent().conversation;
+			if (conversation === undefined) throw new Error("No conversation is open");
+			store.rewind(conversation, 1);
+			store.outside(conversation, "Go on", "Went on another way");
+
+			const second = await run({ store, file: await closed(first), reads: true, standIn });
+			expect(said(second)).toEqual([
+				["user", "Start"],
+				["assistant", "Started"],
+				["user", "Go on"],
+				["assistant", "Went on"],
+				["user", "Go on"],
+				["assistant", "Went on another way"],
+			]);
+		});
+	}
+
+	it("places a message the user said arrived once; the same words typed there later are a message of their own", async () => {
+		const store = new StandInStore();
+		const standIn = { keepsNoIds: true };
+		let starts = 0;
+		let fails = false;
+		const agents: StandIn[] = [];
+		const start = async (onEvent: (event: AgentEvent) => void) => {
+			starts++;
+			if (fails) throw new Error("The stand-in is not installed");
+			const agent = new StandIn(store, onEvent, standIn);
+			agents.push(agent);
+			return agent;
+		};
+		const first = await run({ store, reads: true, standIn, start });
+		const [program] = agents;
+		if (!program) throw new Error("No stand-in started");
+		program.dropsNextTold = true;
+		fails = true;
+		await first.client.call({ type: "prompt", message: "continue", submission: "m1" });
+		// It took the message and ended; it does not start again, so the user is asked, and says it arrived.
+		const question = await first.client.next(isSelect);
+		const [, arrived] = Array.isArray(question.options) ? question.options : [];
+		first.client.send({ type: "extension_ui_response", id: question.id, value: arrived });
+		await first.client.next(entryOf("m1"));
+		const conversation = program.conversation;
+		if (conversation === undefined) throw new Error("No conversation is open");
+		store.answer(conversation, "Continued");
+
+		fails = false;
+		const second = await run({ store, file: await closed(first), reads: true, standIn });
+		store.outside(conversation, "continue", "Continued again");
+		const third = await run({ store, file: await closed(second), reads: true, standIn });
+		expect(said(third).filter(([, text]) => text)).toEqual([
+			["user", "continue"],
+			["assistant", "Continued"],
+			["user", "continue"],
+			["assistant", "Continued again"],
+		]);
+		expect(starts).toBeGreaterThan(1);
+	});
+
+	it("sends nothing while the program's file cannot be read, tells why, and goes on once it can", async () => {
+		const store = new StandInStore();
+		const running = await run({ store, reads: true });
+		await turn(running, "m1", "First", "First done");
+		const conversation = running.agent().conversation;
+		if (conversation === undefined) throw new Error("No conversation is open");
+		store.outside(conversation, "In the terminal", "Done there");
+		store.unreadable = true;
+
+		await running.client.call({ type: "prompt", message: "Next", submission: "m2" });
+		await running.state(state => state.problem !== undefined);
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m1"]);
+
+		store.unreadable = false;
+		await running.client.next(entryOf("m2"));
+		expect(said(running)).toEqual([
+			["user", "First"],
+			["assistant", "First done"],
+			["user", "In the terminal"],
+			["assistant", "Done there"],
+			["user", "Next"],
+		]);
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m2"]);
 	});
 });

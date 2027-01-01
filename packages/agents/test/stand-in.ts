@@ -108,6 +108,14 @@ export class StandInStore {
 		this.#save();
 	}
 
+	/** Its file cannot be read now: history and cursor throw. */
+	unreadable = false;
+
+	/** The record of the input at `index` of `conversation`. */
+	entryAt(conversation: string, index: number): string | undefined {
+		return this.#toldOf(conversation).turns[index];
+	}
+
 	/** Where the conversation stands: its last whole turn. */
 	standsAt(conversation: string): string | undefined {
 		const held = this.held(conversation) ?? [];
@@ -131,6 +139,7 @@ export class StandInStore {
 		const store = this;
 		return {
 			async *history(conversation, _cwd, after) {
+				if (store.unreadable) throw new Error("The stand-in's file cannot be read now");
 				const held = store.held(conversation);
 				if (!held) throw new Error(`The stand-in keeps no conversation ${conversation}`);
 				const told = store.#toldOf(conversation);
@@ -143,10 +152,11 @@ export class StandInStore {
 					yield { at, event: { type: "turn_start", turn: `held-${index}` } };
 					yield {
 						at,
+						// As a program keeps it: its own record, and the id it was sent with only where the program keeps that.
 						event: {
 							type: "user_message",
 							text: input.text,
-							position: index,
+							entry: told.turns[index],
 							...(keepsIds && input.id !== undefined && { id: input.id }),
 						},
 					};
@@ -158,6 +168,7 @@ export class StandInStore {
 				}
 			},
 			async cursor(conversation) {
+				if (store.unreadable) throw new Error("The stand-in's file cannot be read now");
 				return store.standsAt(conversation);
 			},
 		};
@@ -266,6 +277,8 @@ export interface StandInOptions {
 	opens?: Promise<void>;
 	/** Hears of each input a mishap left hanging. */
 	onHung?: (input: AgentInput) => void;
+	/** Its copy of a conversation never ends, as one the process is stopped in. */
+	forkHangs?: boolean;
 }
 
 export class StandIn implements Agent {
@@ -388,7 +401,13 @@ export class StandIn implements Agent {
 			return this.#die();
 		}
 		const position = (this.#store.held(conversation)?.length ?? 0) - 1;
-		this.#onEvent({ type: "input", id: input.id, ...(this.#options.keepsNoIds && !isCommand && { position }) });
+		const entry = isCommand ? undefined : this.#store.entryAt(conversation, position);
+		this.#onEvent({
+			type: "input",
+			id: input.id,
+			...(this.#options.keepsNoIds && !isCommand && { position }),
+			...(entry !== undefined && { entry }),
+		});
 		return Promise.resolve();
 	}
 
@@ -453,12 +472,21 @@ export class StandIn implements Agent {
 		return [{ name: "review", description: "Review the changes" }];
 	}
 
+	/** How many times it was asked to compact. */
+	compactions = 0;
+
+	/** Begins to compact, where it can: its end is the test's to tell. */
 	compact(): Promise<void> {
-		return Promise.reject(new Error("The stand-in does not compact"));
+		if (!this.capabilities.compact) return Promise.reject(new Error("The stand-in does not compact"));
+		this.compactions++;
+		this.#onEvent({ type: "compaction", phase: "start" });
+		return Promise.resolve();
 	}
 
 	/** A copy of the conversation, as its store keeps it; the stand-in that runs it is not asked. */
 	async fork(conversation: string): Promise<string> {
+		if (!this.capabilities.fork) throw new Error("The stand-in cannot copy a conversation");
+		if (this.#options.forkHangs) return new Promise<never>(() => {});
 		return this.#store.copy(conversation);
 	}
 

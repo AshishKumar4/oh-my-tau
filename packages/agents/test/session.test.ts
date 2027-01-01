@@ -406,6 +406,29 @@ describe("an agent's session", () => {
 		expect(second.prompts).toHaveLength(1);
 	});
 
+	it("compacts only on an account that serves, and answers a compaction the program never ended", async () => {
+		const accounts = new FakeAccounts(1);
+		const running = await run({ accounts, standIn: { capabilities: { compact: true } } });
+		const { client } = running;
+		accounts.serving = "none";
+		const refused = await client.call({ type: "compact" });
+		expect(refused.answer.success).toBe(false);
+		expect(running.agent().compactions).toBe(0);
+
+		accounts.serving = "same";
+		const from = client.frames.length;
+		const asked = client.call({ type: "compact" });
+		await client.next(
+			frame => frame.type === "status" && isRecord(frame.status) && frame.status.compacting === true,
+			from,
+		);
+		// The program ends before it tells the compaction's end: whoever asked hears so.
+		running.agent().exit();
+		const ended = await asked;
+		expect(ended.answer.success).toBe(false);
+		expect(running.agent().compactions).toBe(1);
+	});
+
 	it("waits for a store that does not answer, telling why, and asks it again by itself", async () => {
 		const accounts = new FakeAccounts(1);
 		accounts.failures = 1;

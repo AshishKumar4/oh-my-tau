@@ -15,9 +15,9 @@ import {
 	agreed,
 	freshInputs,
 	LINE_ENTRY,
-	LINE_VERSION,
 	type LineMessage,
 	type LineRecord,
+	lineData,
 	outstanding,
 	type ReadInput,
 	since,
@@ -67,9 +67,12 @@ export interface Sent {
 
 /**
  * The program's conversation read back (see `SavedSource.history`): after what the transcript last read of it, or
- * `all` of it, where it went back before that; `unread` where it keeps one that could not be read now.
+ * `all` of it, where it went back before that.
  */
-export type Reading = { readonly events: readonly TimedEvent[]; readonly all: boolean } | { readonly unread: true };
+export interface Reading {
+	readonly events: readonly TimedEvent[];
+	readonly all: boolean;
+}
 
 /** What the way of the messages needs of the session. */
 export interface DeliveryHost {
@@ -215,12 +218,6 @@ export class Delivery {
 		this.askDoubts();
 	}
 
-	/** A copy of another session's transcript: what its line held stays with it. */
-	async dropLine(): Promise<void> {
-		const { items } = outstanding(this.#host.sessionManager.getBranch());
-		for (const { message } of items) await this.#note({ op: "remove", id: message.id });
-	}
-
 	/**
 	 * Takes a message into the line; it goes to the agent as soon as the agent can take it. It is on disk when this
 	 * settles, before the client hears it was taken. A numbered one is taken once: one the session has, in the line,
@@ -301,7 +298,7 @@ export class Delivery {
 
 	/** Writes a step of a message's way now; it reaches the disk with the next write that waits for it. */
 	#noteNow(record: LineRecord): void {
-		this.#host.sessionManager.appendCustomEntry(LINE_ENTRY, { ...record, v: LINE_VERSION });
+		this.#host.sessionManager.appendCustomEntry(LINE_ENTRY, lineData(record));
 	}
 
 	/** What the transcript holds is on disk: the file is made on the first need, and each write reaches it. */
@@ -329,9 +326,9 @@ export class Delivery {
 						if (answer === undefined || this.#host.closed() || this.#doubts.get(id) !== doubt) return;
 						this.#doubts.delete(id);
 						if (answer === "arrived") {
-							// The user says it arrived; where it stands in the conversation the next comparison finds by its words.
+							// The user says it arrived; where it stands in the conversation, and what followed it, the next reading finds.
 							this.#write(doubt.waiting);
-							this.#noteNow({ op: "took", ...wordsOf(doubt.waiting.input) });
+							this.#noteNow({ op: "arrived", ...wordsOf(doubt.waiting.input) });
 						} else {
 							await this.#note({ op: "again", id });
 							this.#line.unshift(doubt.waiting);
@@ -377,8 +374,7 @@ export class Delivery {
 	 * the user is asked. Steps come with the time they happened in their messages; their entries carry this one's.
 	 */
 	async reconcile(opened: AgentConversation, read: Reading | undefined): Promise<void> {
-		const reading = read && "events" in read ? read.events : undefined;
-		const unread = read !== undefined && "unread" in read;
+		const reading = read?.events;
 		const asked = [...this.#doubts.values()];
 		for (const doubt of asked) doubt.asking?.abort();
 		this.#doubts.clear();
@@ -388,14 +384,13 @@ export class Delivery {
 		const byId = new Map(doubts.map(doubt => [doubt.waiting.input.id, doubt]));
 		const branch = this.#host.sessionManager.getBranch();
 		const record = agreed(branch);
-		// Where the conversation could not be read, nothing comes in, and the user is asked of what was on its way.
-		const inputs = reading ? readInputs(reading) : unread ? undefined : freshInputs(opened, record);
+		const inputs = reading ? readInputs(reading) : freshInputs(opened, record);
 		const told: readonly Pick<TimedEvent, "at" | "event">[] = reading ?? heldEvents(inputs);
 		const settled = settle(inputs, record, onWayOf(doubts), {
 			keepsNumbers: [...(opened.inputs ?? []), ...(inputs ?? []).map(({ input }) => input)].some(
 				input => input.id !== undefined,
 			),
-			ours: read && "events" in read ? since(branch, opened.id, record, read.all) : [],
+			ours: read ? since(branch, opened.id, record, read.all) : [],
 		});
 		// What a turn that runs still holds comes with the next reading; what was told whole, here.
 		const whole = reading ? reading.findLastIndex(({ event }) => event.type === "turn_end") + 1 : told.length;
@@ -411,19 +406,33 @@ export class Delivery {
 				writer.write(event);
 				continue;
 			}
-			const input = settled.inputs[next++];
+			const input = settled.inputs[next];
+			const entry = inputs?.[next]?.input.entry;
+			next++;
 			writing = isWhole && input !== undefined && !("known" in input);
-			if (!input || "known" in input) continue;
-			const place = { ...(input.position !== undefined && { position: input.position }) };
+			if (!input) continue;
+			const place = {
+				...(input.position !== undefined && { position: input.position }),
+				...(entry !== undefined && { entry }),
+			};
+			if ("known" in input) {
+				// Its record in the program's conversation is noted where the transcript lacked it.
+				const id = input.id ?? (event.id !== undefined && record.ids.has(event.id) ? event.id : undefined);
+				if (entry !== undefined && !record.entries.has(entry) && id !== undefined)
+					this.#noteNow({ op: "took", id, entry });
+				continue;
+			}
 			time = at;
 			if ("arrived" in input) {
 				const doubt = byId.get(input.arrived);
 				if (!doubt) continue;
 				writer.user(doubt.waiting.message);
 				this.#host.written();
-				// Its answer comes where its turn is whole; else the next reading places it by its words.
+				// What followed it comes where its turn is whole; else with the next reading.
 				this.#noteNow(
-					isWhole ? { op: "took", id: input.arrived, ...place } : { op: "took", ...wordsOf(doubt.waiting.input) },
+					isWhole
+						? { op: "took", id: input.arrived, ...place }
+						: { op: "arrived", ...wordsOf(doubt.waiting.input), ...(entry !== undefined && { entry }) },
 				);
 				doubt.release();
 			} else if (!isWhole) {
@@ -434,9 +443,7 @@ export class Delivery {
 				// Typed in the agent's own window while the session did not hear it.
 				writer.write(event);
 				this.#host.written();
-				const { id } = input.typed;
-				if (id !== undefined || input.position !== undefined)
-					this.#noteNow({ op: "took", ...(id !== undefined && { id }), ...place });
+				if (entry !== undefined || input.position !== undefined) this.#noteNow({ op: "took", ...place });
 			}
 		}
 		const through = reading?.[whole - 1]?.cursor;
@@ -538,7 +545,7 @@ export class Delivery {
 	 * The agent took the input `id`, at `position` where it counts: a message of the line is written, one of the
 	 * session's own is not; the record notes it either way.
 	 */
-	took(id: string, position: number | undefined): void {
+	took(id: string, position: number | undefined, entry: string | undefined): void {
 		const sent = this.#sending.get(id);
 		const own = this.#own.get(id);
 		const input = sent?.waiting.input ?? own;
@@ -549,13 +556,28 @@ export class Delivery {
 			sent.release();
 		}
 		this.#own.delete(id);
-		this.#noteNow({ op: "took", id, ...(position !== undefined && { position }) });
+		this.#noteNow({
+			op: "took",
+			id,
+			...(position !== undefined && { position }),
+			...(entry !== undefined && { entry }),
+		});
 		this.#lastTaken = { id, input, ...(position !== undefined && { position }) };
 	}
 
-	/** An input typed in the agent's own window, at `position` where it counts. */
-	typed(position: number | undefined): void {
-		if (position !== undefined) this.#noteNow({ op: "took", position });
+	/** The program's record of the input `id` it took, learned after. */
+	named(id: string, entry: string): void {
+		this.#noteNow({ op: "took", id, entry });
+	}
+
+	/** An input typed in the agent's own window, at `position` where it counts, as its record `entry`. */
+	typed(position: number | undefined, entry: string | undefined): void {
+		if (position !== undefined || entry !== undefined)
+			this.#noteNow({
+				op: "took",
+				...(position !== undefined && { position }),
+				...(entry !== undefined && { entry }),
+			});
 	}
 
 	/** The session sends `input` in its own name: its taking writes no user entry. */
@@ -587,6 +609,7 @@ function readInputs(reading: readonly TimedEvent[]): ReadInput[] {
 					{
 						input: {
 							...(event.id !== undefined && { id: event.id }),
+							...(event.entry !== undefined && { entry: event.entry }),
 							text: event.text,
 							...(event.images?.length && { images: event.images.length }),
 						},

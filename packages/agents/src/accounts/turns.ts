@@ -7,11 +7,8 @@ import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages
 import type { Agent, AgentConversation, AgentInput, TurnEndReason } from "../agent";
 import { type Delivery, userMessage } from "../session/delivery";
 import { holdsInput } from "../session/line";
+import { Pauses } from "../session/pauses";
 import type { AccountsInUse } from "./handover";
-
-/** The first pause before a store that failed is asked again, and the longest. */
-const STORE_PAUSE_MS = 1_000;
-const STORE_PAUSE_MOST_MS = 5 * 60_000;
 
 /** What the session says for the user when a turn goes on after its account's limit. */
 const CONTINUE = "Continue.";
@@ -58,7 +55,7 @@ export class AccountTurns {
 	/** The running turn's input went again after a move: it goes once. */
 	#resent = false;
 	/** How long the session waits before it asks a store that failed again; it grows with each failure. */
-	#storePause = STORE_PAUSE_MS;
+	readonly #storePauses = new Pauses();
 	#storeRetry: NodeJS.Timeout | undefined;
 	/** The turn moves to another start of the program: nothing else is sent meanwhile. */
 	#moving = false;
@@ -102,8 +99,7 @@ export class AccountTurns {
 			serves = await accounts.serves(model);
 		} catch (error) {
 			// The store failed or is busy: the message waits, and the store is asked again after a pause that grows.
-			const pause = this.#storePause;
-			this.#storePause = Math.min(pause * 2, STORE_PAUSE_MOST_MS);
+			const pause = this.#storePauses.next();
 			this.#host.problem(
 				`Omoi Agent's accounts did not answer (${error instanceof Error ? error.message : String(error)}); asking again in ${Math.round(pause / 1000)} s.`,
 			);
@@ -112,7 +108,7 @@ export class AccountTurns {
 			this.#storeRetry.unref();
 			return undefined;
 		}
-		this.#storePause = STORE_PAUSE_MS;
+		this.#storePauses.reset();
 		// What the store said for one model starts no turn with another.
 		if (this.#host.model() !== model) return this.admit(program);
 		if (serves === "same") return program;

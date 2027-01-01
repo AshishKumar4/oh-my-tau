@@ -155,6 +155,8 @@ export class CodexAgent implements Agent {
 	readonly #sent = new Map<string, Sent>();
 	/** Ids of inputs this client sent whose record in the thread is yet to come: that record is no one else's input. */
 	readonly #ours = new Set<string>();
+	/** Inputs of ours whose item the session was told. */
+	readonly #named = new Set<string>();
 	/** The try Codex is at while it cannot reach its model. */
 	#retry = 0;
 	/** Items whose text or thinking came in parts: their completion tells nothing more. */
@@ -296,6 +298,7 @@ export class CodexAgent implements Agent {
 				return [
 					{
 						...(item.clientId ? { id: item.clientId } : {}),
+						...(item.id !== undefined && { entry: item.id }),
 						text: inputText(content),
 						...(images > 0 && { images }),
 					},
@@ -525,12 +528,22 @@ export class CodexAgent implements Agent {
 		return sent;
 	}
 
-	/** The thread holds input `id`: the session places it here among the events. */
-	#took(id: string): void {
+	/**
+	 * The thread holds input `id`, as its item `entry` where that came: the session places it here among the events.
+	 * Its entry, where it comes after, is told then.
+	 */
+	#took(id: string, entry?: string): void {
 		const sent = this.#sent.get(id);
-		if (!sent) return;
+		if (!sent) {
+			if (entry !== undefined && this.#ours.has(id) && !this.#named.has(id)) {
+				this.#named.add(id);
+				this.#emit({ type: "input_entry", id, entry });
+			}
+			return;
+		}
 		this.#sent.delete(id);
-		this.#emit({ type: "input", id });
+		if (entry !== undefined) this.#named.add(id);
+		this.#emit({ type: "input", id, ...(entry !== undefined && { entry }) });
 		sent.taken.resolve(true);
 	}
 
@@ -694,11 +707,14 @@ export class CodexAgent implements Agent {
 				if (subagent !== undefined) return;
 				const id = item.clientId ?? undefined;
 				if (id !== undefined && this.#ours.has(id)) {
-					this.#took(id);
-					if (completed) this.#ours.delete(id);
+					this.#took(id, item.id);
+					if (completed) {
+						this.#ours.delete(id);
+						this.#named.delete(id);
+					}
 				} else if (!completed) {
 					// Typed in Codex's own window, on the same app-server.
-					this.#emit({ type: "user_message", text: inputText(item.content ?? []) });
+					this.#emit({ type: "user_message", text: inputText(item.content ?? []), entry: item.id });
 				}
 				return;
 			}
@@ -1014,7 +1030,12 @@ function historyEvents(item: CodexItem, cwd: string): AgentEvent[] {
 	switch (item.type) {
 		case "userMessage":
 			return [
-				{ type: "user_message", text: inputText(item.content ?? []), ...(item.clientId && { id: item.clientId }) },
+				{
+					type: "user_message",
+					text: inputText(item.content ?? []),
+					entry: item.id,
+					...(item.clientId && { id: item.clientId }),
+				},
 			];
 		case "agentMessage":
 			return item.text ? [{ type: "text", delta: item.text }] : [];

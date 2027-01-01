@@ -336,6 +336,37 @@ describe("a session process killed while a message is on its way", () => {
 		expect(written(file).map(message => message.submission)).toEqual(["m1", "m2", "m4"]);
 	});
 
+	it("leaves no session of a copy that failed or was stopped, and makes one that names its own conversation", async () => {
+		const standIn = { capabilities: { fork: true } };
+		const first = new SessionProcess({ standIn });
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "Runs in the first", submission: "m1" });
+		await client.next(entryOf("m1"));
+		await client.call({ type: "follow_up", message: "Waits in the first", submission: "m2" });
+		const file = await first.file();
+		const saved = () => Array.from(new Bun.Glob("*.jsonl").scanSync(path.dirname(file)));
+
+		const refused = new SessionProcess({ fork: file, standIn: { capabilities: { fork: false } } });
+		expect(await refused.exited()).not.toBe(0);
+		expect(saved()).toEqual([path.basename(file)]);
+
+		const stopped = new SessionProcess({ fork: file, standIn: { ...standIn, forkHangs: true } });
+		await stopped.line(line => line.forking === true);
+		await stopped.kill();
+		expect(saved()).toEqual([path.basename(file)]);
+
+		const copy = new SessionProcess({ fork: file, standIn });
+		const other = await copy.client();
+		await other.call({ type: "follow" });
+		await other.call({ type: "prompt", message: "Only in the copy", submission: "m3" });
+		await other.next(brings("m3"));
+		expect(saved()).toHaveLength(2);
+		// The copy went on in a conversation of its own, with nothing of the first's line.
+		expect(savedConversations()).toContainEqual(["m1", "m3"]);
+		expect(written(await copy.file()).map(message => message.submission)).toEqual(["m1", "m3"]);
+	});
+
 	it("takes a message two clients send at once only once, and keeps the change told last", async () => {
 		const first = new SessionProcess({ standIn: { slowOpen: true } });
 		const one = await first.client();
