@@ -68,7 +68,6 @@ export const OMP: RpcAgentSpec = {
 	},
 	resume: conversation => ["--resume", conversation],
 	tool: (name, args) => ({ tool: name, args }),
-	userMessages: "get_branch_messages",
 	commands: "get_available_commands",
 	endsAt: "prompt_result",
 	forkCuts: "after",

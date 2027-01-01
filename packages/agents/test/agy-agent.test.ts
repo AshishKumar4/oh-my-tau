@@ -171,6 +171,14 @@ describe("agy as an agent over ACP", () => {
 		const again = await start(dir);
 		const held = await again.agent.open(opened.id, { mode: { approval: "yolo", plan: false } });
 		expect(held.inputs?.map(input => input.text)).toEqual(["wait", "also this", "wait", "ask", "limit"]);
+		// agy tells the whole conversation as it loads it.
+		expect(held.inputsFrom).toBe(0);
+
+		// It ends before it tells anything of a prompt: the prompt is refused at once, and no turn began.
+		const told = again.events.length;
+		await expect(again.agent.prompt({ id: "7", text: "die" })).rejects.toThrow();
+		await again.next(is("exit"));
+		expect(again.events.slice(told).map(event => event.type)).toEqual(["exit"]);
 		await again.agent.close();
 	});
 

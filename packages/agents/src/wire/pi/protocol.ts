@@ -194,9 +194,14 @@ export const piModels = type({
 export const piLevels = type({ levels: "string[]" });
 export const piCommands = type({ commands: type({ name: "string", "description?": "string" }).array() });
 /** The user's messages on the conversation's branch, each with its entry (pi's get_fork_messages, omp's get_branch_messages). */
-export const piForkMessages = type({ messages: type({ entryId: "string", text: "string" }).array() });
-/** The conversation's entries (get_entries), each naming its parent. */
-export const piEntries = type({ entries: type({ id: "string", "parentId?": "string | null" }).array() });
+/**
+ * The conversation's entries (get_entries), in the order they were written, each naming its parent, with the leaf the
+ * active branch ends at: every branch, and what a compaction left out of the context too.
+ */
+export const piEntries = type({
+	entries: type({ id: "string", type: "string", "parentId?": "string | null", "message?": record }).array(),
+	leafId: "string | null",
+});
 export const piMessages = type({ messages: "unknown[]" });
 export const piStats = type({ "contextUsage?": { "tokens?": "number | null", contextWindow: "number" } });
 

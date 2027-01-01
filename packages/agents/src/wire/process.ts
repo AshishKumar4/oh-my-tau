@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { providerEntries } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	filterChildShellEnv,
 	getAgentDir,
@@ -15,28 +16,44 @@ import {
 	readLines,
 } from "@oh-my-pi/pi-utils";
 
-/**
- * Variables that carry an agent's own sign-in. A program gets those of its own agent only, as the user's shell gives
- * them; one that runs on an account of Omoi Agent gets its token by its agent's own way in.
- */
+/** Variables that carry an agent's own sign-in, which no other agent's program gets. */
 const AGENT_SIGN_INS = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CODEX_API_KEY"];
+
+/**
+ * Every variable a credential to a provider goes in: those Omoi's catalog of providers names, and Anthropic's tokens
+ * beside its key.
+ */
+const PROVIDER_CREDENTIALS = new Set([
+	...Object.values(providerEntries()).flatMap(provider => provider.envVars ?? []),
+	"ANTHROPIC_AUTH_TOKEN",
+	"ANTHROPIC_OAUTH_TOKEN",
+]);
+
+export interface ProgramEnvironmentOptions {
+	/** The sign-in variables of the program's own agent: they stay as the user's shell gives them. */
+	readonly own?: readonly string[];
+	/**
+	 * The program runs on an account of Omoi Agent, by a token it gets its own way: no credential of the shell
+	 * stays beside it, so the account that runs is the one chosen.
+	 */
+	readonly onAccount?: boolean;
+	/** The environment to start from; Omoi's own. */
+	readonly env?: Record<string, string | undefined>;
+}
 
 /**
  * The environment a program starts with: what the user's shell gives a command (Omoi Agent's rule for its own
  * commands: no project dotenv, no repository pins), without what Omoi read from its own `.env` files, which are its
- * secrets, and without other agents' sign-ins. `own`: the sign-in variables of the program's agent.
+ * secrets, and without other agents' sign-ins; on an account of Omoi Agent, without any credential of the shell.
  */
-export function programEnvironment(
-	cwd: string,
-	own: readonly string[] = [],
-	env: Record<string, string | undefined> = Bun.env,
-): Record<string, string> {
-	const result = filterChildShellEnv(env, cwd);
+export function programEnvironment(cwd: string, options: ProgramEnvironmentOptions = {}): Record<string, string> {
+	const result = filterChildShellEnv(options.env ?? Bun.env, cwd);
 	for (const file of [path.join(getConfigRootDir(), ".env"), path.join(getAgentDir(), ".env")]) {
 		const values = parseEnvFile(file);
 		for (const name in values) if (result[name] === values[name]) delete result[name];
 	}
-	for (const name of AGENT_SIGN_INS) if (!own.includes(name)) delete result[name];
+	for (const name of AGENT_SIGN_INS) if (options.onAccount || !options.own?.includes(name)) delete result[name];
+	if (options.onAccount) for (const name of PROVIDER_CREDENTIALS) delete result[name];
 	return result;
 }
 

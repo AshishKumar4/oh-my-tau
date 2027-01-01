@@ -4,7 +4,7 @@
  * makes one it does not have, omp's `--resume <id>` does not. Each prompt's first word picks what the run does:
  * `work` (thinking, text, a command whose output grows, an edit with its patch, a subagent in omp, usage), `ask` (an
  * extension's dialog), `wait` (holds until a steer or an abort), `fail` (a provider's limit), `signout` (pi's own
- * sign-in ran out), `key` (tells the key it runs on, the links of its folder, and whether it has a sign-in of Claude
+ * sign-in ran out), `refused` (the provider refused the key), `key` (tells the key it runs on, the links of its folder, and whether it has a sign-in of Claude
  * Code), `nostats` (its stats fail once), `crash` (prints a marker every way it can, then exits with 3), anything else
  * (one line of text).
  */
@@ -22,7 +22,9 @@ const dir = path.join(process.cwd(), ".pi-sessions");
 
 interface Saved {
 	id: string;
-	users: { entryId: string; text: string }[];
+	users: { entryId: string; text: string; images: number }[];
+	/** Entries of branches the conversation left, which the active one does not hold. */
+	abandoned: { id: string; parentId: string | null; type: string; message: object }[];
 	model: { provider: string; id: string };
 	thinking: string;
 }
@@ -45,6 +47,7 @@ let session: Saved =
 		: {
 				id: resumed ?? crypto.randomUUID(),
 				users: [],
+				abandoned: [],
 				model: { provider: "standin", id: "model-a" },
 				thinking: "medium",
 			};
@@ -53,12 +56,32 @@ save(session);
 const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 if (omp) write({ type: "ready" });
 
-/** omp's entries: each message of the user, then its reply. */
-const entries = () =>
+/** What the user said, as pi keeps it: words alone, or pictures first. */
+const content = (text: string, images: number) =>
+	images === 0
+		? text
+		: [
+				...Array.from({ length: images }, () => ({ type: "image", data: "aGk=", mimeType: "image/png" })),
+				...(text ? [{ type: "text", text }] : []),
+			];
+
+/** The active branch: each message of the user, then its reply. */
+const branch = () =>
 	session.users.flatMap((user, index) => [
-		{ id: user.entryId, parentId: index === 0 ? null : `${session.users[index - 1]?.entryId}-r` },
-		{ id: `${user.entryId}-r`, parentId: user.entryId },
+		{
+			id: user.entryId,
+			parentId: index === 0 ? null : `${session.users[index - 1]?.entryId}-r`,
+			type: "message",
+			message: { role: "user", content: content(user.text, user.images) },
+		},
+		{ id: `${user.entryId}-r`, parentId: user.entryId, type: "message", message: { role: "assistant", content: [] } },
 	]);
+
+/** Every entry in the order written, the branches left included, and the leaf of the active one. */
+const entries = () => {
+	const active = branch();
+	return { entries: [...session.abandoned, ...active], leafId: active.at(-1)?.id ?? null };
+};
 
 /** The key the run goes out with: from the folder of `PI_CODING_AGENT_DIR`, else pi's own sign-in. */
 function key(): string {
@@ -81,11 +104,11 @@ const respond = (id: string | undefined, command: string, data?: unknown) =>
 let run: { steers: string[]; aborted: boolean; wake?: () => void } | undefined;
 const uiAnswers = new Map<string, (value: Record<string, unknown>) => void>();
 
-function addUser(text: string) {
-	session.users.push({ entryId: crypto.randomUUID().slice(0, 8), text });
+function addUser(text: string, images = 0) {
+	session.users.push({ entryId: crypto.randomUUID().slice(0, 8), text, images });
 	save(session);
-	write({ type: "message_start", message: { role: "user", content: text } });
-	write({ type: "message_end", message: { role: "user", content: text } });
+	write({ type: "message_start", message: { role: "user", content: content(text, images) } });
+	write({ type: "message_end", message: { role: "user", content: content(text, images) } });
 }
 
 function say(text: string, stopReason = "stop", errorMessage?: string) {
@@ -117,11 +140,11 @@ async function next(): Promise<string | undefined> {
 	return current.aborted ? undefined : current.steers.shift();
 }
 
-async function runPrompt(text: string, request: string | undefined) {
+async function runPrompt(text: string, images: number, request: string | undefined) {
 	run = { steers: [], aborted: false };
 	let result: { status: string; error?: { message: string; httpStatus?: number } } = { status: "completed" };
 	write({ type: "agent_start" });
-	addUser(text);
+	addUser(text, images);
 	const word = text.trim().split(/\s+/)[0];
 	switch (word) {
 		case "work": {
@@ -213,6 +236,9 @@ async function runPrompt(text: string, request: string | undefined) {
 				'OAuth refresh failed for openai-codex: 401 {"error":{"message":"Your refresh token has expired."}}',
 			);
 			break;
+		case "refused":
+			say("", "error", '401 {"error":{"message":"Invalid bearer token"}}');
+			break;
 		case "key":
 			say(`Key: ${key()}${process.env.CLAUDE_CODE_OAUTH_TOKEN === undefined ? "" : ", with Claude Code's sign-in"}`);
 			break;
@@ -282,9 +308,6 @@ process.stdin.on("data", chunk => {
 			case "get_commands":
 				respond(id, command.type, { commands: [{ name: "skill:review", description: "Review", source: "skill" }] });
 				break;
-			case "get_fork_messages":
-				respond(id, command.type, { messages: session.users });
-				break;
 			case "get_session_stats":
 				if (failStats) {
 					failStats = false;
@@ -300,7 +323,7 @@ process.stdin.on("data", chunk => {
 					break;
 				}
 				respond(id, command.type);
-				void runPrompt(command.message, id);
+				void runPrompt(command.message, command.images?.length ?? 0, id);
 				break;
 			case "steer":
 				respond(id, command.type);
@@ -327,19 +350,18 @@ process.stdin.on("data", chunk => {
 			case "set_subagent_subscription":
 				respond(id, command.type);
 				break;
-			case "get_branch_messages":
-				respond(id, command.type, { messages: session.users });
-				break;
 			case "get_available_commands":
 				respond(id, command.type, { commands: [{ name: "review", description: "Review", source: "builtin" }] });
 				break;
 			case "get_entries":
-				respond(id, command.type, { entries: entries() });
+				respond(id, command.type, entries());
 				break;
 			case "navigate_tree": {
 				// Going to a message of the user leaves the conversation before it.
 				const at = session.users.findIndex(user => user.entryId === command.entryId);
+				const left = branch().slice(2 * at);
 				session.users = session.users.slice(0, at);
+				session.abandoned.push(...left);
 				save(session);
 				respond(id, command.type, { cancelled: false });
 				break;

@@ -2,7 +2,8 @@
  * A stand-in for `agy acp --gemini-dir <home>` speaking ACP, for tests. Conversations are kept in the home, so
  * another process on the same home loads them. Each prompt's first word picks what the turn does: `work` (thinking,
  * text, a command asked for, an edit with its diff, the plan, usage), `ask` (a form), `wait` (holds until cancelled or
- * steered), `limit` (agy's quota line), `signout`, anything else (one line of text).
+ * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), anything else (one line
+ * of text).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -169,6 +170,7 @@ new AgentSideConnection(
 					return promise;
 				}
 				if (text.trim() === "signout") throw new RequestError(-32000, "Not logged in: run agy to sign in");
+				if (text.trim() === "die") process.exit(1);
 				const saved = load(sessionId);
 				saved.said.push({ role: "user", text });
 				const { promise, resolve } = Promise.withResolvers<PromptResponse>();
