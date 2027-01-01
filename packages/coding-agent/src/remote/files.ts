@@ -55,11 +55,10 @@ const SETTLE_MS = 150;
 
 /** The transport the files go out on, as a client of the hub has it. */
 export interface FilesLink {
-	send(frame: Json): void;
+	/** `sent` is called once the frame is on its way, unless the connection ends before. */
+	send(frame: Json, sent?: () => void): void;
 	/** Whether the transport takes more now. */
 	flowing(): boolean;
-	/** Calls `then` once nothing of `stream` waits in the transport's own order; at once where it keeps none. */
-	whenSent(stream: string, then: () => void): void;
 }
 
 function factsOf(stat: Stats): Facts {
@@ -78,11 +77,28 @@ function plain(error: unknown): string {
 	return String(error);
 }
 
+/** Bytes read at a time to compare what a file has now with what went out. */
+const HASHED_BYTES = 1 << 20;
+
 /** A file that became another while it went out: what the client has of it is of both. */
 class Changed extends Error {
 	constructor() {
 		super("It changed while it was read");
 	}
+}
+
+/** A digest of the first `size` bytes the file has now; of fewer when it is shorter. */
+async function beginning(handle: fs.promises.FileHandle, size: number, signal: AbortSignal): Promise<string> {
+	const hash = new Bun.CryptoHasher("sha256");
+	const buffer = Buffer.alloc(Math.min(HASHED_BYTES, size));
+	for (let at = 0; at < size;) {
+		signal.throwIfAborted();
+		const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
+		if (bytesRead === 0) break;
+		hash.update(buffer.subarray(0, bytesRead));
+		at += bytesRead;
+	}
+	return hash.digest("hex");
 }
 
 /** The path a client names, resolved once: `~/…` in this user's home, a relative one in `base`, links followed. */
@@ -239,11 +255,10 @@ export class Files {
 	 * Sends a piece of the stream of `id`, and settles once the next may go: this one left the transport's order, and
 	 * the transport takes more. So a stream has one piece waiting at most, and all else goes before the rest of it.
 	 */
-	async #piece(frame: Json, id: unknown, signal: AbortSignal): Promise<void> {
+	async #piece(frame: Json, signal: AbortSignal): Promise<void> {
 		if (signal.aborted || this.#closed) throw new Error("Given up");
-		this.#link.send(frame);
 		const sent = Promise.withResolvers<void>();
-		this.#link.whenSent(`f:${String(id)}`, sent.resolve);
+		this.#link.send(frame, sent.resolve);
 		await untilAborted(signal, sent.promise);
 		while (!this.#link.flowing()) await untilAborted(signal, this.#drained.promise);
 	}
@@ -257,7 +272,6 @@ export class Files {
 		const flush = async (more: boolean) => {
 			await this.#piece(
 				{ t: "list", id, ...(first ? { path: where } : {}), entries, ...(more ? { more } : {}) },
-				id,
 				signal,
 			);
 			first = false;
@@ -282,7 +296,7 @@ export class Files {
 		// Looked at before it is opened: opening a pipe would wait for whoever writes to it.
 		const facts = factsOf(await fs.promises.stat(where));
 		if (facts.kind === "folder")
-			return this.#piece({ t: "read", id, path: where, kind: "folder", end: true }, id, signal);
+			return this.#piece({ t: "read", id, path: where, kind: "folder", end: true }, signal);
 		if (facts.kind !== "file") throw new Error("It is not a file");
 		const handle = await fs.promises.open(where, "r");
 		try {
@@ -290,21 +304,24 @@ export class Files {
 			const have = isRecord(request.have) ? request.have : undefined;
 			const same = have?.size === size && have?.mtime === mtime;
 			const head = { t: "read", id, path: where, kind: "file", size, mtime };
-			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, id, signal);
-			await this.#piece(head, id, signal);
+			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, signal);
+			await this.#piece(head, signal);
 			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
+			const sent = new Bun.CryptoHasher("sha256");
 			// Up to the size the head told: what is added meanwhile, as to a log, a watch tells of. What was there may not
 			// change under it: the client would keep bytes of two files as one.
 			for (let at = 0; at < size;) {
 				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
 				const end = at + bytesRead >= size;
 				if (bytesRead === 0) throw new Changed();
-				if (end) {
-					const now = factsOf(await handle.stat());
-					if (now.size < size || (now.size === size && now.mtime !== mtime)) throw new Changed();
+				sent.update(buffer.subarray(0, bytesRead));
+				// Changed meanwhile: a log that only grew still begins with what went out; what was written anew does not,
+				// however long it is.
+				if (end && factsOf(await handle.stat()).mtime !== mtime) {
+					if ((await beginning(handle, size, signal)) !== sent.digest("hex")) throw new Changed();
 				}
 				const data = buffer.toString("base64", 0, bytesRead);
-				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, id, signal);
+				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, signal);
 				if (end) break;
 				at += bytesRead;
 			}

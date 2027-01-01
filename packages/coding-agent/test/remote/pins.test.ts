@@ -15,7 +15,7 @@ import { until } from "../home/lab";
 /** A session's socket that answers the hub's link as a session does, and tells what the test asks it to. */
 class Session implements AsyncDisposable {
 	readonly #server: net.Server;
-	#client: net.Socket | undefined;
+	readonly #clients = new Set<net.Socket>();
 	readonly endpoint: string;
 	/** The messages the hub sent it. */
 	readonly prompts: { id: string; message: string }[] = [];
@@ -27,7 +27,7 @@ class Session implements AsyncDisposable {
 	) {
 		this.endpoint = path.join(dir, "session.sock");
 		this.#server = net.createServer(socket => {
-			this.#client = socket;
+			this.#clients.add(socket);
 			let buffered = "";
 			socket.on("data", chunk => {
 				buffered += chunk.toString();
@@ -56,11 +56,11 @@ class Session implements AsyncDisposable {
 	}
 
 	tell(frame: object): void {
-		this.#client?.write(`${JSON.stringify(frame)}\n`);
+		for (const client of this.#clients) client.write(`${JSON.stringify(frame)}\n`);
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {
-		this.#client?.destroy();
+		for (const client of this.#clients) client.destroy();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#server.close(() => resolve());
 		await promise;
@@ -78,7 +78,7 @@ describe.skipIf(process.platform === "win32")("the pins of a session, through th
 		const file = path.join(dir.path(), "2027-01-01_s1.jsonl");
 		fs.writeFileSync(file, "");
 		const board = new PinBoard(file);
-		board.set([{ text: "Never push.\nAsk first.", at: 1 }]);
+		board.change(() => [{ text: "Never push.\nAsk first.", at: 1 }]);
 		await using session = new Session(dir.path(), file);
 		const link = new SessionWatch(
 			1,
@@ -104,7 +104,7 @@ describe.skipIf(process.platform === "win32")("the pins of a session, through th
 			await until(() => heard.filter(frame => frame.type === "status").length >= 6, "the statuses");
 			expect(pinsTold()).toHaveLength(1);
 			// `/keep` writes them and puts out what it did: they come right after it.
-			board.set([
+			board.change(() => [
 				{ text: "Never push.\nAsk first.", at: 1 },
 				{ text: "Tests first.", at: 2 },
 			]);
@@ -120,7 +120,7 @@ describe.skipIf(process.platform === "win32")("the pins of a session, through th
 			await until(() => pinsTold().length === 3, "the pins after the snapshot");
 			expect(link.told().status.pins).toHaveLength(2);
 			// All dropped: the field goes.
-			board.set([]);
+			board.change(() => []);
 			session.tell({ type: "command_output", text: "Dropped everything that was kept." });
 			await until(() => pinsTold().length === 4, "no pins");
 			expect(pinsTold()[3]).toBeNull();
@@ -134,7 +134,7 @@ describe.skipIf(process.platform === "win32")("the pins of a session, through th
 		const first = path.join(dir.path(), "2027-01-01_s1.jsonl");
 		const second = path.join(dir.path(), "2027-01-01_s2.jsonl");
 		for (const file of [first, second]) fs.writeFileSync(file, "");
-		new PinBoard(first).set([{ text: "Of the first.", at: 1 }]);
+		new PinBoard(first).change(() => [{ text: "Of the first.", at: 1 }]);
 		await using session = new Session(dir.path(), first);
 		const link = new SessionWatch(
 			1,
@@ -164,50 +164,42 @@ describe.skipIf(process.platform === "win32")("the pins of a session, through th
 		}
 	});
 
-	it("unpins what each client means, once, however long the session takes", async () => {
+	it("unpins what each client means, over whichever service, and tells it", async () => {
 		const file = path.join(dir.path(), "2027-01-01_s1.jsonl");
 		fs.writeFileSync(file, "");
+		// As the session and its agents read it.
 		const board = new PinBoard(file);
-		board.set([1, 2, 3].map(at => ({ text: `pin ${at}`, at })));
+		board.change(() => [1, 2, 3, 4].map(at => ({ text: `pin ${at}`, at })));
+		// The phones' service, and another that an app started over ssh: each has its own link to the session.
 		await using session = new Session(dir.path(), file);
+		const watch = () =>
+			new SessionWatch(
+				1,
+				session.endpoint,
+				() => {},
+				() => {},
+				async () => 0,
+			);
+		const [link, other] = [watch(), watch()];
 		const heard: Parameters<LinkListener["heard"]>[0][] = [];
-		const link = new SessionWatch(
-			1,
-			session.endpoint,
-			() => {},
-			() => {},
-			async () => 0,
-		);
 		link.listen({ heard: frame => heard.push(frame), live: () => {}, down: () => {} });
-		/** What the session does when it comes to a command it was sent, which may be long after. */
-		const run = (n: number) => {
-			const { id, message } = session.prompts[n]!;
-			const place = Number(/^\/kept drop (\d+)$/.exec(message)![1]);
-			board.set(board.pins.filter((_, index) => index !== place - 1));
-			session.tell({ type: "command_output", text: "Dropped." });
-			session.tell({ type: "response", id, command: "prompt", success: true });
-		};
 		try {
-			await until(() => link.told().status.pins?.length === 3, "the pins");
-			// Two clients drop the first, one tries again as nothing happens, and another drops the last.
-			expect([link.unpin(1), link.unpin(1), link.unpin(3)]).toEqual([true, true, true]);
-			await until(() => session.prompts.length === 1, "the first command");
-			await Bun.sleep(50);
-			expect(link.unpin(1)).toBe(true);
-			expect(session.prompts.map(({ message }) => message)).toEqual(["/kept drop 1"]);
-			run(0);
-			await until(() => session.prompts.length === 2, "the second command");
-			expect(session.prompts[1]!.message).toBe("/kept drop 2");
-			run(1);
-			await until(() => link.told().status.pins?.length === 1, "what is left");
+			await until(() => [link, other].every(each => each.told().status.pins?.length === 4), "the pins");
+			// Two apps drop the first, and each another one: places would have moved under the second.
+			expect([link.unpin(1), other.unpin(1), other.unpin(3), link.unpin(4)]).toEqual([true, true, true, true]);
+			expect(board.pins).toEqual([{ text: "pin 2", at: 2 }]);
 			expect(link.told().status.pins).toEqual([{ text: "pin 2", at: 2 }]);
-			// One that is gone is no longer asked for; the session's answers to the hub are no client's.
-			expect([link.unpin(3), link.unpin(1)]).toEqual([true, true]);
-			await Bun.sleep(50);
-			expect(session.prompts).toHaveLength(2);
-			expect(heard.filter(frame => frame.type === "response")).toEqual([]);
+			expect(heard.at(-1)).toEqual({ type: "status", status: { pins: [{ text: "pin 2", at: 2 }] } });
+			// What the user pins in the terminal meanwhile stays, and what is gone is no longer told.
+			board.change(pins => [...pins, { text: "pin 5", at: 5 }]);
+			const told = heard.length;
+			expect([link.unpin(2), link.unpin(3)]).toEqual([true, true]);
+			expect(board.pins).toEqual([{ text: "pin 5", at: 5 }]);
+			expect(heard.length).toBe(told + 1);
+			expect(session.prompts).toEqual([]);
 		} finally {
 			link.close();
+			other.close();
 		}
 	});
 });
