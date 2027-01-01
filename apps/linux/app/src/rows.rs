@@ -513,7 +513,18 @@ pub fn item_view(item: &Work, context: &RowContext) -> gtk::Widget {
 			step_time(step, &head);
 			let shown = step.clone();
 			let chat = context.chat.clone();
-			opening_line(&step.id, head, move || step_detail(&shown, &chat), context)
+			let line = opening_line(&step.id, head, move || step_detail(&shown, &chat), context);
+			// The file it read or changed opens beside the conversation, at its lines.
+			match step.targets().first() {
+				Some(target) if step.is_over || step.result.is_some() => {
+					let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+					line.set_hexpand(false);
+					row.append(&line);
+					row.append(&open_file_button(target));
+					row.upcast()
+				}
+				_ => line,
+			}
 		}
 		Work::Event(event) => event_view(&event.id, &event.kind, context),
 		Work::Thought { id, text, .. } => thoughts(id, text, false, context),
@@ -694,6 +705,19 @@ fn asked(step: &Step) -> gtk::Widget {
 	column.upcast()
 }
 
+/// A button that opens a file a step read or changed, beside the conversation, at its lines.
+fn open_file_button(target: &omoi_core::files::Target) -> gtk::Button {
+	let (first, last) = target.lines.map_or((0, 0), |lines| (lines.first as i32, lines.last as i32));
+	gtk::Button::builder()
+		.child(&line_label("Open", &["quiet", "small"]))
+		.tooltip_text(format!("Open {}", target.label()))
+		.css_classes(["flat", "open-file"])
+		.valign(gtk::Align::Center)
+		.action_name("files.open")
+		.action_target(&(target.path.clone(), first, last).to_variant())
+		.build()
+}
+
 /// What is behind a step: its code, what came out, or what it changed. The page has the start; the computer has the
 /// rest, which is asked for once the step is opened.
 fn step_detail(step: &Step, chat: &Rc<Chat>) -> gtk::Widget {
@@ -728,7 +752,16 @@ fn detail_of(step: &Step) -> gtk::Widget {
 	let changes = step.facts.changes.clone().unwrap_or_default();
 	match step.kind {
 		Kind::Edit if !changes.is_empty() => {
+			let targets = step.targets();
 			for change in &changes {
+				// Each file it changed opens from above its change.
+				if changes.len() > 1
+					&& let Some(target) = targets.iter().find(|target| Some(&target.path) == change.path.as_ref()) {
+						let open = open_file_button(target);
+						open.set_child(Some(&line_label(&format!("Open {}", omoi_core::files::name_of(&target.path)), &["quiet", "small"])));
+						open.set_halign(gtk::Align::Start);
+						column.append(&open);
+					}
 				column.append(&markdown::change(change, Some(40)));
 			}
 		}

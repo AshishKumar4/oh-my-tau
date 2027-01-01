@@ -16,6 +16,7 @@ use omoi_core::reach;
 use omoi_core::stream::Stream;
 use omoi_core::conversation::Failure;
 use omoi_core::drafts::Drafts;
+use omoi_core::files::{Changed, Facts, Fetch, Fetched, Found, Listed, Listing, Stats};
 use omoi_core::hub::{HubSession, PaneRef, Request, SessionsChange, Started, Status, Terminal, TerminalAct, TerminalsChange, ThemeNames};
 use omoi_core::keys::Bindings;
 use omoi_core::wire::{self, Incoming, Input};
@@ -153,7 +154,35 @@ pub struct Computer {
 	sign_ins: RefCell<HashMap<String, Vec<SignInStep>>>,
 	/// What the user does in its terminals, as one stream; new for each connection.
 	stream: RefCell<Stream>,
+	/// Files on their way, and folders' lists, by the id of their request, with who hears of each piece.
+	reads: RefCell<HashMap<String, Reading>>,
+	lists: RefCell<HashMap<String, Reading<Listing, Listed>>>,
+	/// What the app shows of the files, by the path the computer resolved: who hears when it changes. Each is watched
+	/// again on every new connection.
+	watches: RefCell<HashMap<String, Watchers>>,
+	watchers: Cell<u64>,
 	changed: Observers<Change>,
+}
+
+/// Who hears when a file or folder changes, each by its token.
+type Watchers = Vec<(u64, Rc<dyn Fn(&Changed)>)>;
+
+/// A file or a folder's list on its way, as it is put together, and who hears of each piece.
+type Reading<Put = Fetch, Stand = Fetched> = (Put, Box<dyn FnMut(Stand)>);
+
+/// What watches a file or folder of a computer: dropped, it watches no more.
+pub struct Watching {
+	computer: Weak<Computer>,
+	path: String,
+	token: u64,
+}
+
+impl Drop for Watching {
+	fn drop(&mut self) {
+		if let Some(computer) = self.computer.upgrade() {
+			computer.unwatch(&self.path, self.token);
+		}
+	}
 }
 
 fn now_ms() -> f64 {
@@ -207,6 +236,10 @@ impl Computer {
 			sign_ins: RefCell::default(),
 			reading: RefCell::new(HashSet::new()),
 			stream: RefCell::new(Stream::default()),
+			reads: RefCell::default(),
+			lists: RefCell::default(),
+			watches: RefCell::default(),
+			watchers: Cell::new(0),
 			changed: Observers::default(),
 		});
 		// The messages written and not confirmed are found on the writer; they go out once their session is listed.
@@ -552,6 +585,14 @@ impl Computer {
 		for done in unanswered {
 			done(Err(Failure::Disconnected));
 		}
+		let reads: Vec<_> = self.reads.borrow_mut().drain().collect();
+		for (_, (_, mut each)) in reads {
+			each(Fetched::Failed(Failure::Disconnected.to_string()));
+		}
+		let lists: Vec<_> = self.lists.borrow_mut().drain().collect();
+		for (_, (_, mut each)) in lists {
+			each(Listed::Failed(Failure::Disconnected.to_string()));
+		}
 		self.is_current.set(false);
 		for chat in self.open_chats() {
 			chat.lost_connection();
@@ -586,6 +627,82 @@ impl Computer {
 	/// Sends a line; false when it cannot go out now.
 	pub(crate) fn send(&self, line: String) -> bool {
 		self.link.borrow().as_ref().is_some_and(|link| link.send(line))
+	}
+
+	// MARK: Files
+
+	/// Reads a file, in pieces: `each` hears where it stands after every piece, last whole, the same as `have`, a
+	/// folder, or why not. Answers the id that gives it up.
+	pub fn read_file(&self, path: &str, have: Option<Facts>, each: impl FnMut(Fetched) + 'static) -> Option<String> {
+		let id = self.calls.borrow_mut().next_id();
+		let mut each: Box<dyn FnMut(Fetched)> = Box::new(each);
+		if self.state() != State::Live || !self.send(wire::request(&id, &Request::Read { path: path.to_owned(), have })) {
+			each(Fetched::Failed(Failure::Disconnected.to_string()));
+			return None;
+		}
+		self.reads.borrow_mut().insert(id.clone(), (Fetch::default(), each));
+		self.owe(Calls::number(&id).expect("each question is numbered") - 1);
+		Some(id)
+	}
+
+	/// A folder's entries, in pieces: `each` hears how many came, and at last all of them or why not.
+	pub fn list_folder(&self, path: &str, each: impl FnMut(Listed) + 'static) -> Option<String> {
+		let id = self.calls.borrow_mut().next_id();
+		let mut each: Box<dyn FnMut(Listed)> = Box::new(each);
+		if self.state() != State::Live || !self.send(wire::request(&id, &Request::List { path: path.to_owned() })) {
+			each(Listed::Failed(Failure::Disconnected.to_string()));
+			return None;
+		}
+		self.lists.borrow_mut().insert(id.clone(), (Listing::default(), each));
+		self.owe(Calls::number(&id).expect("each question is numbered") - 1);
+		Some(id)
+	}
+
+	/// Gives up a read or list: nothing more of it is heard, and the computer sends no more.
+	pub fn stop_reading(&self, id: &str) {
+		let was = self.reads.borrow_mut().remove(id).is_some() | self.lists.borrow_mut().remove(id).is_some();
+		if was {
+			self.ask_in_order::<Value>(&Request::Stop { read: id.to_owned() }, |_| {});
+		}
+	}
+
+	/// What is at these paths, as the computer resolves them.
+	pub fn stat(&self, paths: Vec<String>) -> impl Future<Output = Result<Vec<Option<Found>>, Failure>> + use<> {
+		let asked = self.ask::<Stats>(&Request::Stat { paths });
+		async move { asked.await.map(|stats| stats.files) }
+	}
+
+	/// `changed` hears whenever the file or folder at `path`, as the computer resolved it, changes, as long as what
+	/// this answers lives.
+	pub fn watch(&self, path: &str, changed: impl Fn(&Changed) + 'static) -> Watching {
+		let token = self.watchers.get() + 1;
+		self.watchers.set(token);
+		let first = {
+			let mut watches = self.watches.borrow_mut();
+			let listeners = watches.entry(path.to_owned()).or_default();
+			listeners.push((token, Rc::new(changed)));
+			listeners.len() == 1
+		};
+		if first && self.state() == State::Live {
+			self.ask_in_order::<Value>(&Request::Watch { path: path.to_owned() }, |_| {});
+		}
+		Watching { computer: self.me.clone(), path: path.to_owned(), token }
+	}
+
+	fn unwatch(&self, path: &str, token: u64) {
+		let last = {
+			let mut watches = self.watches.borrow_mut();
+			let Some(listeners) = watches.get_mut(path) else { return };
+			listeners.retain(|(each, _)| *each != token);
+			let last = listeners.is_empty();
+			if last {
+				watches.remove(path);
+			}
+			last
+		};
+		if last && self.state() == State::Live {
+			self.ask_in_order::<Value>(&Request::Unwatch { path: path.to_owned() }, |_| {});
+		}
 	}
 
 	// MARK: Terminals
@@ -751,6 +868,12 @@ impl Computer {
 				*self.features.borrow_mut() = ready.features;
 				self.failures.set(0);
 				self.heard.borrow_mut().clear();
+				// The computer paces what it sends by the app's pongs: a word never waits behind a file or a page.
+				self.send(wire::pong(0));
+				let watched: Vec<String> = self.watches.borrow().keys().cloned().collect();
+				for path in watched {
+					self.ask_in_order::<Value>(&Request::Watch { path }, |_| {});
+				}
 				self.set_state(State::Live);
 				for chat in self.open_chats() {
 					self.follow(&chat, 0);
@@ -801,6 +924,45 @@ impl Computer {
 			Incoming::Refused(why) => {
 				self.set_state(State::Refused(why));
 				self.link.borrow_mut().take();
+			}
+			Incoming::Ping(n) => {
+				self.send(wire::pong(n));
+			}
+			Incoming::Read(frame) => {
+				let id = frame.id.clone();
+				if let Some(n) = Calls::number(&id) {
+					self.proven(n);
+				}
+				// Taken out while its listener runs: that may read again.
+				let Some((mut fetch, mut each)) = self.reads.borrow_mut().remove(&id) else { return };
+				let Some(fetched) = fetch.take(frame) else {
+					self.reads.borrow_mut().insert(id, (fetch, each));
+					return;
+				};
+				let goes_on = matches!(fetched, Fetched::Coming { .. });
+				each(fetched);
+				if goes_on {
+					self.reads.borrow_mut().insert(id, (fetch, each));
+				}
+			}
+			Incoming::List(frame) => {
+				let id = frame.id.clone();
+				if let Some(n) = Calls::number(&id) {
+					self.proven(n);
+				}
+				let Some((mut listing, mut each)) = self.lists.borrow_mut().remove(&id) else { return };
+				let listed = listing.take(frame);
+				let goes_on = matches!(listed, Listed::Coming { .. });
+				each(listed);
+				if goes_on {
+					self.lists.borrow_mut().insert(id, (listing, each));
+				}
+			}
+			Incoming::Changed(changed) => {
+				let listeners: Watchers = self.watches.borrow().get(&changed.path).cloned().unwrap_or_default();
+				for (_, listener) in listeners {
+					listener(&changed);
+				}
 			}
 		}
 	}

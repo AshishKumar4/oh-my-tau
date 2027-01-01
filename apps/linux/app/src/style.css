@@ -747,3 +747,73 @@ toastoverlay > toast {
 .failed {
   color: var(--bad);
 }
+
+/* Files of a computer, in a part. */
+.files-head {
+  padding: 6px 10px 6px 8px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--line);
+}
+.files-title {
+  font-weight: 700;
+}
+.files-gone {
+  padding: 6px 14px;
+  color: var(--warning);
+  background-color: color-mix(in srgb, var(--warning) 10%, var(--page));
+}
+.files-progress {
+  padding: 6px 14px;
+  border-top: 1px solid var(--line);
+}
+.files-columns {
+  padding: 4px 14px 2px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.files-column {
+  padding: 2px 4px;
+  min-height: 24px;
+}
+.files-list {
+  background: none;
+}
+.files-list > row {
+  padding: 5px 14px;
+}
+.files-row image {
+  color: var(--quiet);
+}
+.files-reading {
+  margin: 18px 28px 40px 28px;
+}
+.files-code {
+  font-family: monospace;
+  font-size: 0.95em;
+  background-color: var(--page);
+}
+.files-code text {
+  background-color: var(--page);
+}
+gutter.files-gutter {
+  background-color: var(--page);
+}
+.files-pages {
+  background-color: color-mix(in srgb, var(--ink) 8%, var(--page));
+}
+.files-pages > row {
+  padding: 12px 24px;
+  background: none;
+}
+.files-page {
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+.files-picture {
+  margin: 16px;
+}
+.files-table {
+  background-color: var(--page);
+}
+button.open-file {
+  padding: 0 8px;
+  min-height: 22px;
+}

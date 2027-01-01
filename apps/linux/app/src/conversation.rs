@@ -67,6 +67,8 @@ pub struct ConversationView {
 	composer: gtk::TextView,
 	placeholder: gtk::Label,
 	model: gtk::Label,
+	/// Opens the session's folder beside the conversation, where the computer shows its files.
+	files: gtk::Button,
 	stop: gtk::Button,
 	note: gtk::Label,
 	question: adw::Bin,
@@ -119,9 +121,12 @@ impl ConversationView {
 		model.set_valign(gtk::Align::Start);
 		let stop = gtk::Button::builder().icon_name("media-playback-stop-symbolic").tooltip_text("Stop").css_classes(["circular", "destructive-action"]).valign(gtk::Align::Center).visible(false).build();
 		let bar = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(10).css_classes(["composer"]).build();
+		// The session's folder, one click from its conversation: it opens beside it.
+		let files = gtk::Button::builder().icon_name("folder-symbolic").tooltip_text("Files of this session (Ctrl+Shift+O)").css_classes(["flat", "circular", "files-button"]).valign(gtk::Align::Start).action_name("files.folder").visible(false).build();
 		bar.append(&mark);
 		bar.append(&field);
 		bar.append(&model);
+		bar.append(&files);
 		bar.append(&stop);
 		let note = text_label("", &["composer-note"]);
 		note.set_visible(false);
@@ -167,6 +172,7 @@ impl ConversationView {
 			composer,
 			placeholder,
 			model,
+			files,
 			stop,
 			note,
 			question,
@@ -840,6 +846,7 @@ impl ConversationView {
 		});
 		self.model.set_label(conversation.status().model.as_ref().map(|model| model.name.as_str()).or(session.as_ref().and_then(|session| session.model.as_deref())).unwrap_or(""));
 		self.stop.set_visible(conversation.is_working());
+		self.files.set_visible(self.computer.has("files"));
 		let state = self.computer.state();
 		// What shows is from before while the computer has not told what is now: it stands there pale.
 		let is_live = conversation.has_ended() || state == State::Live && conversation.state().shows_now;

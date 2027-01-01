@@ -56,6 +56,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
 	("win.focus-down", &["<Control><Alt>Down"]),
 	("win.only", &["<Control><Shift>Return"]),
 	("win.close-part", &["<Control><Shift>w"]),
+	("win.files", &["<Control><Shift>o"]),
 	("app.preferences", &["<Control>comma"]),
 	("app.shortcuts", &["<Control>question"]),
 	("app.quit", &["<Control>q"]),
@@ -704,6 +705,7 @@ impl Window {
 			("only", Box::new(|window: &Rc<Window>| window.deck.toggle_zoom())),
 			("close-part", Box::new(|window: &Rc<Window>| window.deck.close_focused())),
 			("sidebar", Box::new(|window: &Rc<Window>| window.toggle_sidebar())),
+			("files", Box::new(|window: &Rc<Window>| window.deck.open_folder_of(&window.deck.focused()))),
 		];
 		for (name, run) in actions {
 			let action = gio::SimpleAction::new(name, None);
@@ -805,6 +807,7 @@ pub fn shortcuts_dialog() -> adw::ShortcutsDialog {
 				("Close the part", "<Control><Shift>w"),
 				("Sidebar or tiles", "<Control>b"),
 				("Conversation or terminal", "<Control><Shift>j"),
+				("Files of the session's folder", "<Control><Shift>o"),
 			],
 		),
 		(
