@@ -17,14 +17,10 @@ import type {
 	AgentReply,
 	AgentSettings,
 	AgentStart,
-	AgentToolCall,
-	FileChange,
 	Question,
 	StartAgent,
-	TodoItem,
 	TurnEndReason,
 } from "../agent";
-import { sessionPath, unifiedDiff } from "../diff";
 import { type ClaudeEvent, ClaudeClient, type ClaudeStartOptions } from "../wire/claude/client";
 import { findClaude } from "../wire/claude/program";
 import {
@@ -36,12 +32,9 @@ import {
 	type ClaudePermissionResult,
 	type ClaudeStreamMessage,
 	type ClaudeUsage,
-	textBlock,
-	thinkingBlock,
-	toolResultBlock,
-	toolUseBlock,
 } from "../wire/claude/protocol";
 import { endOfTurn, readConversation, readTitle, typedInputs } from "./claude-transcript";
+import { ClaudeTranslator, ompTool, textOf } from "./claude-translate";
 
 const CAPABILITIES: AgentCapabilities = {
 	steer: true,
@@ -80,24 +73,6 @@ export function claudeAgent(start: AgentStart, program: string): Agent {
 	return new ClaudeAgent(start, program);
 }
 
-// Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
-const bashInput = type({ command: "string" });
-const readInput = type({ file_path: "string", "offset?": "number", "limit?": "number" });
-const writeInput = type({ file_path: "string", content: "string" });
-const pathInput = type({ file_path: "string" });
-const notebookInput = type({ notebook_path: "string" });
-const searchInput = type({ pattern: "string", "path?": "string" });
-const queryInput = type({ query: "string" });
-const urlInput = type({ url: "string" });
-const todoInput = type({
-	todos: type({ content: "string", status: "'pending' | 'in_progress' | 'completed'" }).array(),
-});
-const taskUpdateInput = type({
-	taskId: "string",
-	"subject?": "string",
-	"status?": "'pending' | 'in_progress' | 'completed' | 'deleted'",
-});
-const taskCreated = type({ task: { id: "string", subject: "string" } });
 const planInput = type({ plan: "string" });
 const questionInput = type({
 	questions: type({
@@ -107,105 +82,6 @@ const questionInput = type({
 		options: type({ label: "string", "description?": "string" }).array(),
 	}).array(),
 });
-const patched = type({
-	filePath: "string",
-	"type?": "'create' | 'update'",
-	structuredPatch: type({
-		oldStart: "number",
-		oldLines: "number",
-		newStart: "number",
-		newLines: "number",
-		lines: "string[]",
-	}).array(),
-});
-const searched = type({ results: "unknown[]" });
-const searchHits = type({ content: type({ title: "string", url: "string" }).array() });
-
-/** Claude's tools that reach the user otherwise than as a card: as a form (the question, the plan) or as the plan. */
-const NOT_CARDS: Record<string, true> = {
-	AskUserQuestion: true,
-	ExitPlanMode: true,
-	TodoWrite: true,
-	TaskCreate: true,
-	TaskUpdate: true,
-	TaskList: true,
-	TaskGet: true,
-};
-
-/** The omp tool a Claude Code tool stands for, with that tool's arguments; its own name and input otherwise. */
-function ompTool(name: string, input: Record<string, unknown>): AgentToolCall {
-	const decoded = <T>(schema: (data: unknown) => T | InstanceType<typeof type.errors>): T | undefined => {
-		const value = schema(input);
-		return value instanceof type.errors ? undefined : value;
-	};
-	switch (name) {
-		case "Bash": {
-			const bash = decoded(bashInput);
-			if (bash) return { tool: "bash", args: { command: bash.command } };
-			break;
-		}
-		case "Read": {
-			const read = decoded(readInput);
-			if (!read) break;
-			const start = read.offset ?? 1;
-			const selector =
-				read.offset === undefined && read.limit === undefined
-					? ""
-					: `:${start}-${read.limit === undefined ? "" : start + read.limit - 1}`;
-			return { tool: "read", args: { path: `${read.file_path}${selector}` } };
-		}
-		case "Write": {
-			const write = decoded(writeInput);
-			if (write) return { tool: "write", args: { path: write.file_path, content: write.content } };
-			break;
-		}
-		case "Edit":
-		case "MultiEdit": {
-			const edit = decoded(pathInput);
-			if (edit) return { tool: "edit", args: { path: edit.file_path } };
-			break;
-		}
-		case "NotebookEdit": {
-			const edit = decoded(notebookInput);
-			if (edit) return { tool: "edit", args: { path: edit.notebook_path } };
-			break;
-		}
-		case "Grep":
-		case "Glob": {
-			const search = decoded(searchInput);
-			if (search) {
-				return {
-					tool: name === "Grep" ? "grep" : "find",
-					args: { pattern: search.pattern, ...(search.path && { path: search.path }) },
-				};
-			}
-			break;
-		}
-		case "WebSearch": {
-			const search = decoded(queryInput);
-			if (search) return { tool: "web_search", args: { query: search.query } };
-			break;
-		}
-		case "WebFetch": {
-			const fetch = decoded(urlInput);
-			if (fetch) return { tool: "fetch", args: { url: fetch.url } };
-			break;
-		}
-	}
-	return { tool: name, args: input };
-}
-
-function textOf(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map(block => {
-			const text = textBlock(block);
-			return text instanceof type.errors ? "" : text.text;
-		})
-		.join("");
-}
-
 /** Context the conversation fills: what the model read for its last reply. */
 /**
  * What the apps call a model: "Opus 5.6", as Claude Code's description of it begins. Its default is named as the
@@ -320,12 +196,10 @@ class ClaudeAgent implements Agent {
 	/** Inputs sent and not taken yet, by the uuid they went with, oldest first. */
 	readonly #pending = new Map<string, Pending>();
 	readonly #asks = new Map<string, Ask>();
-	/** Tool calls by id: their own name, for the result. */
-	readonly #calls = new Map<string, { name: string; input: Record<string, unknown> }>();
+	/** Its messages as omp tells them: the calls that run, the plan. */
+	readonly #translate: ClaudeTranslator;
 	/** Subagents by the call that started them, and their task ids. */
 	readonly #subagentOfTask = new Map<string, string>();
-	/** Claude's task list (TaskCreate, TaskUpdate), by task id. */
-	readonly #tasks = new Map<string, TodoItem>();
 	/** Replies whose text and thinking came as deltas: their assistant messages repeat them. */
 	readonly #streamed = new Set<string>();
 	#compacting = false;
@@ -336,6 +210,7 @@ class ClaudeAgent implements Agent {
 	constructor(start: AgentStart, binary: string) {
 		this.#start = start;
 		this.#binary = binary;
+		this.#translate = new ClaudeTranslator(start.cwd, event => this.#emit(event));
 	}
 
 	get #configDir(): string {
@@ -948,96 +823,15 @@ class ClaudeAgent implements Agent {
 			return;
 		}
 		if (message.error && this.#turn) this.#turn.error = said || message.error;
-		for (const block of message.message.content) {
-			const text = textBlock(block);
-			if (!(text instanceof type.errors)) {
-				if (!streamed && text.text) this.#emit({ type: "text", delta: text.text, ...(subagent && { subagent }) });
-				continue;
-			}
-			const thinking = thinkingBlock(block);
-			if (!(thinking instanceof type.errors)) {
-				if (!streamed && thinking.thinking) {
-					this.#emit({ type: "thinking", delta: thinking.thinking, ...(subagent && { subagent }) });
-				}
-				continue;
-			}
-			const call = toolUseBlock(block);
-			if (!(call instanceof type.errors)) this.#toolStart(call.id, call.name, call.input, subagent);
-		}
-	}
-
-	#toolStart(id: string, name: string, input: Record<string, unknown>, subagent: string | undefined): void {
-		this.#calls.set(id, { name, input });
-		if (!Object.hasOwn(NOT_CARDS, name)) {
-			this.#emit({ type: "tool_start", call: id, ...ompTool(name, input), ...(subagent && { subagent }) });
-			return;
-		}
-		if (name === "TodoWrite") {
-			const todos = todoInput(input);
-			if (!(todos instanceof type.errors)) {
-				this.#emit({ type: "plan", todos: todos.todos.map(todo => ({ text: todo.content, status: todo.status })) });
-			}
-			return;
-		}
-		if (name === "TaskUpdate") {
-			const update = taskUpdateInput(input);
-			if (update instanceof type.errors) return;
-			const task = this.#tasks.get(update.taskId);
-			if (update.status === "deleted") this.#tasks.delete(update.taskId);
-			else if (task)
-				this.#tasks.set(update.taskId, { text: update.subject ?? task.text, status: update.status ?? task.status });
-			this.#emit({ type: "plan", todos: [...this.#tasks.values()] });
-		}
+		this.#translate.blocks(message.message.content, subagent, streamed);
 	}
 
 	#results(message: Extract<ClaudeMessage, { type: "user" }>): void {
-		const { content } = message.message;
-		if (!Array.isArray(content)) return;
-		const subagent = message.parent_tool_use_id ?? undefined;
-		for (const block of content) {
-			const result = toolResultBlock(block);
-			if (result instanceof type.errors) continue;
-			const call = this.#calls.get(result.tool_use_id);
-			this.#calls.delete(result.tool_use_id);
-			if (!call) continue;
-			if (Object.hasOwn(NOT_CARDS, call.name)) {
-				const created = call.name === "TaskCreate" ? taskCreated(message.tool_use_result) : undefined;
-				if (created && !(created instanceof type.errors)) {
-					this.#tasks.set(created.task.id, { text: created.task.subject, status: "pending" });
-					this.#emit({ type: "plan", todos: [...this.#tasks.values()] });
-				}
-				continue;
-			}
-			const shown = ompTool(call.name, call.input);
-			const changes: FileChange[] = [];
-			const patch = patched(message.tool_use_result);
-			if (!(patch instanceof type.errors) && patch.structuredPatch.length > 0) {
-				const file = sessionPath(this.#start.cwd, patch.filePath);
-				changes.push({
-					path: file,
-					kind: patch.type === "create" ? "add" : "update",
-					diff: unifiedDiff(file, patch.structuredPatch),
-				});
-			}
-			const sources: { title: string; url: string }[] = [];
-			const search = shown.tool === "web_search" ? searched(message.tool_use_result) : undefined;
-			if (search && !(search instanceof type.errors)) {
-				for (const item of search.results) {
-					const hits = searchHits(item);
-					if (!(hits instanceof type.errors))
-						sources.push(...hits.content.map(hit => ({ title: hit.title, url: hit.url })));
-				}
-			}
-			this.#emit({
-				type: "tool_end",
-				call: result.tool_use_id,
-				output: textOf(result.content),
-				isError: result.is_error ?? false,
-				...(changes.length > 0 && { changes }),
-				...(sources.length > 0 && { sources }),
-				...(subagent && { subagent }),
-			});
-		}
+		this.#translate.results(
+			message.message.content,
+			message.tool_use_result,
+			message.parent_tool_use_id ?? undefined,
+		);
 	}
 
 	/** Tells the conversation's title when Claude has one that was not told yet. */
@@ -1058,7 +852,7 @@ class ClaudeAgent implements Agent {
 			ask.resolve(ask.reply({ type: "cancel" }));
 		}
 		this.#streamed.clear();
-		this.#calls.clear();
+		this.#translate.endTurn();
 		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
 		const next = this.#nextSettings;
 		this.#nextSettings = undefined;
