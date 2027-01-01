@@ -40,7 +40,7 @@ import type {
 	Question,
 	TurnEndReason,
 } from "../agent";
-import { diffTexts } from "../diff";
+import { diffTexts, sessionPath } from "../diff";
 import { AcpClient } from "../wire/acp/client";
 
 /** How a turn ended, as the agent's own words told it where ACP has no field for it. */
@@ -61,6 +61,8 @@ export interface AcpAgentSpec {
 	isBusy(error: unknown): boolean;
 	/** The error says the agent is signed out. */
 	isSignedOut(error: unknown): boolean;
+	/** What the user does when it is: one sentence. */
+	readonly signIn: string;
 	/** Reads the last line the agent wrote in a turn for how the turn ended. */
 	turnNotice(lastLine: string): AcpTurnNotice | undefined;
 	/** Every account's home sees the same conversations. */
@@ -77,10 +79,25 @@ interface Ask {
 	resolve(reply: AgentReply): void;
 }
 
+/** Updates only a turn tells: the first one says the agent took the prompt. Others tell the session's state. */
+const TURN_UPDATES: Record<string, true> = {
+	user_message_chunk: true,
+	agent_message_chunk: true,
+	agent_thought_chunk: true,
+	tool_call: true,
+	tool_call_update: true,
+	plan: true,
+};
+
 interface Turn {
 	id: string;
 	/** The prompt whose answer ends the turn: the last one sent into it. */
 	prompt: number;
+	/**
+	 * Begins the turn once the agent took its first prompt: at the first update of the turn, a request of it, or the
+	 * prompt's answer. Undefined once begun.
+	 */
+	begin?: () => void;
 	/** The last line of text the agent wrote. */
 	line: string;
 	reason?: TurnEndReason;
@@ -164,9 +181,9 @@ class AcpAgent implements Agent {
 			onUpdate: notification => this.#queue(() => this.#update(notification)),
 			onPermission: (request, signal) => this.#permission(request, signal),
 			onElicitation: (request, signal) => this.#elicitation(request, signal),
-			onExit: (code, stderr) =>
+			onExit: code =>
 				this.#queue(async () => {
-					const error = code === 0 ? undefined : stderr || `${this.#spec.name} exited with code ${code}`;
+					const error = code === 0 ? undefined : `${this.#spec.name} exited with code ${code}`;
 					if (this.#turn) this.#endTurn("failed", error ?? `${this.#spec.name} ended during the turn`);
 					this.#client = undefined;
 					this.#emit({ type: "exit", ...(error && { error }) });
@@ -226,8 +243,9 @@ class AcpAgent implements Agent {
 		if (this.#turn) throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
 		const turn: Turn = { id: crypto.randomUUID(), prompt: 0, line: "" };
 		this.#turn = turn;
-		this.#emit({ type: "turn_start", turn: turn.id });
-		this.#send(turn, input);
+		const outcome = await this.#send(turn, input);
+		if (outcome === "refused") throw new Error(`${this.#spec.name} did not take the prompt now`);
+		if (outcome !== "taken") throw outcome;
 	}
 
 	async steer(input: AgentInput): Promise<boolean> {
@@ -331,7 +349,7 @@ class AcpAgent implements Agent {
 		try {
 			return await request();
 		} catch (error) {
-			if (this.#spec.isSignedOut(error)) this.#emit({ type: "signed_out", message: String(error) });
+			if (this.#spec.isSignedOut(error)) this.#emit({ type: "signed_out", message: this.#spec.signIn });
 			throw error;
 		}
 	}
@@ -361,11 +379,11 @@ class AcpAgent implements Agent {
 	}
 
 	/**
-	 * Sends `input` as the turn's prompt. Resolves `taken` once the agent took it (`input` told): at once for the
-	 * turn's first prompt, and for a steer when the prompt it replaced answers. `refused` when the agent would not
-	 * take it now, `failed` when it will not.
+	 * Sends `input` as the turn's prompt. Resolves `taken` once the agent took it (`input` told): for the turn's first
+	 * prompt when the turn begins ({@link Turn.begin}), for a steer when the prompt it replaced answers. `refused`
+	 * when the agent would not take it now; the error when it will not.
 	 */
-	#send(turn: Turn, input: AgentInput): Promise<"taken" | "refused" | "failed"> {
+	#send(turn: Turn, input: AgentInput): Promise<"taken" | "refused" | Error> {
 		const { connection } = this.#open();
 		const prompt = ++this.#prompts;
 		const replaced = turn.prompt;
@@ -374,26 +392,45 @@ class AcpAgent implements Agent {
 			...(input.images ?? []).map(image => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
 			{ type: "text", text: input.text },
 		];
-		const outcome = Promise.withResolvers<"taken" | "refused" | "failed">();
+		const outcome = Promise.withResolvers<"taken" | "refused" | Error>();
 		const taken = () => {
 			this.#emit({ type: "input", id: input.id });
 			outcome.resolve("taken");
 		};
-		if (replaced === 0) taken();
-		else this.#replacements.set(replaced, { taken, failed: () => outcome.resolve("failed") });
+		if (replaced === 0) {
+			turn.begin = () => {
+				turn.begin = undefined;
+				this.#emit({ type: "turn_start", turn: turn.id });
+				taken();
+			};
+		} else {
+			this.#replacements.set(replaced, {
+				taken,
+				failed: () => outcome.resolve(new Error(`The turn ended before ${this.#spec.name} took it`)),
+			});
+		}
 		connection.prompt({ sessionId: this.#conversation(), prompt: blocks }).then(
 			response => this.#queue(() => this.#answeredPrompt(turn, prompt, response)),
 			error =>
 				this.#queue(() => {
+					const said = error instanceof Error ? error : new Error(`${this.#spec.name} refused the prompt`);
 					if (replaced !== 0 && this.#replacements.delete(replaced)) {
 						turn.prompt = replaced;
-						outcome.resolve(this.#spec.isBusy(error) ? "refused" : "failed");
+						outcome.resolve(this.#spec.isBusy(error) ? "refused" : said);
 						return;
 					}
 					if (this.#turn !== turn || turn.prompt !== prompt) return;
 					const signedOut = this.#spec.isSignedOut(error);
-					if (signedOut) this.#emit({ type: "signed_out", message: String(error) });
-					this.#endTurn(signedOut ? "signed_out" : "failed", String(error));
+					if (signedOut) this.#emit({ type: "signed_out", message: this.#spec.signIn });
+					const message = signedOut ? this.#spec.signIn : said.message;
+					if (turn.begin) {
+						// Refused before the agent took it: no turn began, and the prompt's caller hears why.
+						turn.begin = undefined;
+						this.#turn = undefined;
+						outcome.resolve(new Error(message));
+						return;
+					}
+					this.#endTurn(signedOut ? "signed_out" : "failed", message);
 				}),
 		);
 		return outcome.promise;
@@ -407,6 +444,7 @@ class AcpAgent implements Agent {
 			return;
 		}
 		if (this.#turn !== turn || turn.prompt !== prompt) return;
+		turn.begin?.();
 		const usage = response.usage;
 		if (usage) {
 			this.#emit({
@@ -460,6 +498,7 @@ class AcpAgent implements Agent {
 			this.#load(update);
 			return;
 		}
+		if (Object.hasOwn(TURN_UPDATES, update.sessionUpdate)) this.#turn?.begin?.();
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 				if (update.content.type === "text" && update.content.text) {
@@ -504,6 +543,9 @@ class AcpAgent implements Agent {
 			case "available_commands_update":
 				this.#commands = update.availableCommands;
 				return;
+			case "session_info_update":
+				if (update.title) this.#emit({ type: "title", title: update.title });
+				return;
 			case "current_mode_update":
 				if (this.#modes) this.#modes = { ...this.#modes, currentModeId: update.currentModeId };
 				return;
@@ -512,18 +554,23 @@ class AcpAgent implements Agent {
 		}
 	}
 
-	/** While a conversation loads, the agent tells it again: only the user's words are kept, for `inputs`. */
+	/** While a conversation loads, the agent tells it again: the user's words and pictures are kept, for `inputs`. */
 	#load(update: SessionUpdate): void {
-		if (update.sessionUpdate !== "user_message_chunk" || update.content.type !== "text") return;
+		if (update.sessionUpdate !== "user_message_chunk") return;
+		const { content } = update;
+		if (content.type !== "text" && content.type !== "image") return;
 		const inputs = this.#loading;
 		if (!inputs) return;
 		const last = inputs.at(-1);
 		// Chunks of one message share its id, where the agent tells one.
-		if (last && update.messageId && this.#loadingMessage === update.messageId) {
-			inputs[inputs.length - 1] = { text: last.text + update.content.text };
-		} else {
-			inputs.push({ text: update.content.text });
-		}
+		const same = last !== undefined && update.messageId != null && this.#loadingMessage === update.messageId;
+		const held: HeldInput = same ? last : { text: "" };
+		const next: HeldInput =
+			content.type === "text"
+				? { ...held, text: held.text + content.text }
+				: { ...held, images: (held.images ?? 0) + 1 };
+		if (same) inputs[inputs.length - 1] = next;
+		else inputs.push(next);
 		this.#loadingMessage = update.messageId;
 	}
 
@@ -540,10 +587,11 @@ class AcpAgent implements Agent {
 		const changes: FileChange[] = [];
 		for (const item of update.content ?? []) {
 			if (item.type !== "diff") continue;
+			const file = sessionPath(this.#start.cwd, item.path);
 			changes.push({
-				path: item.path,
+				path: file,
 				kind: item.oldText == null ? "add" : "update",
-				diff: await diffTexts(item.path, item.oldText ?? "", item.newText),
+				diff: await diffTexts(file, item.oldText ?? "", item.newText),
 			});
 		}
 		const raw = update.rawOutput;
@@ -562,6 +610,8 @@ class AcpAgent implements Agent {
 	): Promise<RequestPermissionResponse> {
 		// The updates told before the request come first: the call it is for among them.
 		await this.#work;
+		// A request of the turn says the agent took its prompt.
+		this.#turn?.begin?.();
 		const pick = (kinds: readonly string[]): RequestPermissionResponse => {
 			for (const kind of kinds) {
 				const option = request.options.find(candidate => candidate.kind === kind);
@@ -593,6 +643,7 @@ class AcpAgent implements Agent {
 		signal: AbortSignal | undefined,
 	): Promise<CreateElicitationResponse> {
 		await this.#work;
+		this.#turn?.begin?.();
 		const properties = "requestedSchema" in request ? request.requestedSchema?.properties : undefined;
 		if (request.mode !== "form" || !properties) {
 			const url = "url" in request ? request.url : undefined;

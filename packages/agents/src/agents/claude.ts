@@ -24,12 +24,13 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
-import { unifiedDiff } from "../diff";
+import { sessionPath, unifiedDiff } from "../diff";
 import { type ClaudeEvent, ClaudeClient, type ClaudeStartOptions } from "../wire/claude/client";
 import { findClaude } from "../wire/claude/program";
 import {
 	type ClaudeEffort,
 	type ClaudeMessage,
+	type ClaudeModelInfo,
 	type ClaudePermissionMode,
 	type ClaudePermissionRequest,
 	type ClaudePermissionResult,
@@ -40,7 +41,7 @@ import {
 	toolResultBlock,
 	toolUseBlock,
 } from "../wire/claude/protocol";
-import { endOfTurn, readConversation, typedInputs } from "./claude-transcript";
+import { endOfTurn, readConversation, readTitle, typedInputs } from "./claude-transcript";
 
 const CAPABILITIES: AgentCapabilities = {
 	steer: true,
@@ -56,6 +57,9 @@ const CAPABILITIES: AgentCapabilities = {
 	plan: true,
 	approvals: true,
 };
+
+/** The provider of Omoi Agent whose accounts Claude Code runs on. */
+const ANTHROPIC = "anthropic";
 
 const CLAUDE_EFFORTS: Record<string, ClaudeEffort> = {
 	low: "low",
@@ -203,6 +207,17 @@ function textOf(content: unknown): string {
 }
 
 /** Context the conversation fills: what the model read for its last reply. */
+/**
+ * What the apps call a model: "Opus 5.6", as Claude Code's description of it begins. Its default is named as the
+ * model it stands for now; a model it does not describe, by its own name.
+ */
+function modelName(model: ClaudeModelInfo, models: readonly ClaudeModelInfo[]): string {
+	const described = (info: ClaudeModelInfo) => info.description?.split(" · ")[0] || info.displayName;
+	if (model !== models[0]) return described(model);
+	const same = models.find(other => other !== model && other.resolvedModel === model.resolvedModel);
+	return model.resolvedModel !== undefined && same ? described(same) : model.displayName;
+}
+
 function contextTokens(usage: ClaudeUsage | undefined): number | undefined {
 	if (!usage) return undefined;
 	const filled =
@@ -210,39 +225,52 @@ function contextTokens(usage: ClaudeUsage | undefined): number | undefined {
 	return filled > 0 ? filled : undefined;
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
- * The UUID a message of the session goes to Claude with: it names the conversation and carries the message's
- * number, so the number reads back from Claude's saved conversation. A number that is not one gets a UUID of its own.
+ * A v8 UUID that carries an id which is not a UUID: these four digits, the id's length in bytes, then its bytes.
+ * Digit 12 is the version (8) and digit 16 the variant (8); every other digit is the id's.
  */
-function inputUuid(conversation: string, id: string): string {
-	const bytes = new Bun.CryptoHasher("sha256").update(conversation).digest().subarray(0, 16);
-	if (/^\d{1,15}$/.test(id)) {
-		let number = BigInt(id);
-		for (let index = 15; index >= 9; index--) {
-			bytes[index] = Number(number & 0xffn);
-			number >>= 8n;
-		}
-	} else {
-		bytes.set(new Bun.CryptoHasher("sha256").update(`${conversation}\0${id}`).digest().subarray(9, 16), 9);
+const PACKED_MARK = "0e1d";
+const PACKED_DIGITS = [...Array(32).keys()].filter(
+	digit => digit >= PACKED_MARK.length && digit !== 12 && digit !== 16,
+);
+/** The bytes an id that is not a UUID can have: the digits left after its length. */
+const PACKED_BYTES = Math.floor((PACKED_DIGITS.length - 1) / 2);
+
+/**
+ * The UUID a message of the session goes to Claude with, so that its id reads back as it went from the saved
+ * conversation ({@link inputId}): a UUID id is that UUID; a short one is carried in one.
+ */
+export function inputUuid(id: string): string {
+	if (UUID.test(id)) return id;
+	const bytes = Buffer.from(id);
+	if (bytes.length > PACKED_BYTES) {
+		throw new Error(`Claude Code keeps a message's id as a UUID: "${id}" is not one, nor short enough to go in one`);
 	}
-	bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x80;
-	bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-	const hex = bytes.toString("hex");
+	const digits = [...PACKED_MARK, "8".repeat(32 - PACKED_MARK.length)].join("").split("");
+	const carried = `${bytes.length.toString(16)}${bytes.toString("hex")}`.padEnd(PACKED_DIGITS.length, "0");
+	PACKED_DIGITS.forEach((digit, index) => {
+		digits[digit] = carried[index] ?? "0";
+	});
+	const hex = digits.join("");
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** The message number {@link inputUuid} put in `uuid` for this conversation; undefined for another UUID. */
-function inputNumber(conversation: string, uuid: string): string | undefined {
-	const hex = uuid.replaceAll("-", "");
-	if (hex.length !== 32) return undefined;
-	const mine = inputUuid(conversation, "0").replaceAll("-", "");
-	if (hex.slice(0, 18) !== mine.slice(0, 18)) return undefined;
-	return BigInt(`0x${hex.slice(18)}`).toString();
+/** The id a message went with, from the UUID Claude keeps it under ({@link inputUuid}). */
+export function inputId(uuid: string): string {
+	const hex = uuid.replaceAll("-", "").toLowerCase();
+	if (!hex.startsWith(PACKED_MARK) || hex[12] !== "8" || hex[16] !== "8") return uuid;
+	const carried = PACKED_DIGITS.map(digit => hex[digit]).join("");
+	const length = Number.parseInt(carried.slice(0, 1), 16);
+	if (length > PACKED_BYTES) return uuid;
+	return Buffer.from(carried.slice(1, 1 + 2 * length), "hex").toString();
 }
 
 interface Pending {
 	/** The session's number of the input. */
 	id: string;
+	/** Sent into a running turn. */
+	steer: boolean;
 	resolve(taken: boolean): void;
 }
 
@@ -280,6 +308,13 @@ class ClaudeAgent implements Agent {
 	/** Settings that wait for the running turn's end. */
 	#nextSettings: AgentSettings | undefined;
 	#turn: Turn | undefined;
+	/**
+	 * The uuids of messages taken as steers: they belong to the turn they went into. Known while this agent runs; of a
+	 * conversation it went on with, each message before began a turn.
+	 */
+	readonly #steered = new Set<string>();
+	/** The title last told. */
+	#title: string | undefined;
 	/** Commands of Claude's own sent without a turn of the session's (`/compact`), oldest first. */
 	readonly #quiet: string[] = [];
 	/** Inputs sent and not taken yet, by the uuid they went with, oldest first. */
@@ -314,28 +349,33 @@ class ClaudeAgent implements Agent {
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.#stopProcess();
 		this.#settings = settings;
+		this.#steered.clear();
 		const id = conversation ?? crypto.randomUUID();
 		this.#conversation = id;
 		this.#saved = conversation !== undefined;
 		this.#client = await this.#run(conversation ? { resume: conversation } : { sessionId: id });
 		const chain = conversation ? await readConversation(this.#configDir, this.#start.cwd, conversation) : [];
+		if (conversation) await this.#tellTitle(conversation);
+		// Its models come default first.
+		const model = settings.model ?? this.#client.info.models?.[0]?.value;
 		return {
 			id,
-			...(settings.model && { model: settings.model }),
+			...(model && { model }),
 			...(settings.effort && { effort: settings.effort }),
-			inputs: typedInputs(chain)
-				.slice(-20)
-				.map(input => {
-					const number = inputNumber(id, input.uuid);
-					return number === undefined ? { text: input.text } : { id: number, text: input.text };
-				}),
+			// The whole branch, from the conversation's first message.
+			inputs: typedInputs(chain).map(input => ({
+				id: inputId(input.uuid),
+				text: input.text,
+				...(input.images > 0 && { images: input.images }),
+			})),
+			inputsFrom: 0,
 		};
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
 		if (this.#turn) throw new Error("Claude Code is in a turn; steer it or wait for its end");
 		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process.
-		const renewed = await this.#start.credentials?.oauthToken();
+		const renewed = await this.#start.credentials?.oauthToken(ANTHROPIC);
 		if (this.#client && renewed !== undefined && renewed !== this.#oauthToken) {
 			const conversation = this.#conversationId();
 			await this.#stopProcess();
@@ -398,12 +438,13 @@ class ClaudeAgent implements Agent {
 		const probe = this.#client ? undefined : await this.#run({}, false);
 		const client = this.#client ?? probe;
 		try {
-			return (client?.info.models ?? []).map(model => ({
+			const models = client?.info.models ?? [];
+			return models.map(model => ({
 				id: model.value,
-				name: model.displayName,
+				name: modelName(model, models),
 				efforts: model.supportedEffortLevels ?? [],
 				images: true,
-				isDefault: model.value === "default",
+				isDefault: model === models[0],
 			}));
 		} finally {
 			await probe?.close();
@@ -413,7 +454,9 @@ class ClaudeAgent implements Agent {
 	async fork(turn: string | undefined): Promise<string> {
 		const from = this.#conversationId();
 		const id = crypto.randomUUID();
-		const at = turn ? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn) : undefined;
+		const at = turn
+			? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn, this.#steered)
+			: undefined;
 		await this.#keep({ resume: from, fork: true, sessionId: id, ...(at && { resumeAt: at }) });
 		if ((await readConversation(this.#configDir, this.#start.cwd, id)).length === 0) {
 			throw new Error("Claude Code did not save the copy of the conversation");
@@ -423,7 +466,7 @@ class ClaudeAgent implements Agent {
 
 	async rewind(turn: string): Promise<void> {
 		const conversation = this.#conversationId();
-		const at = endOfTurn(await readConversation(this.#configDir, this.#start.cwd, conversation), turn);
+		const at = endOfTurn(await readConversation(this.#configDir, this.#start.cwd, conversation), turn, this.#steered);
 		if (!at) return;
 		await this.#stopProcess();
 		await this.#keep({ resume: conversation, resumeAt: at });
@@ -468,7 +511,7 @@ class ClaudeAgent implements Agent {
 							reject(new Error(event.errors?.join("\n") || event.result || "Claude Code refused"));
 						else resolve();
 					} else if (event.type === "exit") {
-						reject(new Error(event.stderr || `Claude Code exited with code ${event.code}`));
+						reject(new Error(`Claude Code exited with code ${event.code}`));
 					}
 				},
 			},
@@ -487,7 +530,7 @@ class ClaudeAgent implements Agent {
 		const { model, effort, mode } = this.#settings;
 		const claudeEffort = effort === undefined ? undefined : CLAUDE_EFFORTS[effort];
 		const { credentials } = this.#start;
-		const oauthToken = await credentials?.oauthToken();
+		const oauthToken = await credentials?.oauthToken(ANTHROPIC);
 		const token = {};
 		if (live) {
 			this.#live = token;
@@ -496,7 +539,8 @@ class ClaudeAgent implements Agent {
 		}
 		return ClaudeClient.start({
 			...(oauthToken !== undefined && { oauthToken }),
-			...(credentials && { onTokenRefresh: () => credentials.oauthToken() }),
+			...(oauthToken !== undefined &&
+				credentials && { onTokenRefresh: async () => (await credentials.oauthToken(ANTHROPIC)) ?? null }),
 			binary: this.#binary,
 			cwd: this.#start.cwd,
 			...(this.#start.home && { configDir: this.#start.home }),
@@ -531,9 +575,9 @@ class ClaudeAgent implements Agent {
 
 	/** Sends an input and resolves once Claude took it: true, or false when it never will. */
 	#send(client: ClaudeClient, input: AgentInput, priority: "next" | undefined): Promise<boolean> {
-		const uuid = inputUuid(this.#conversationId(), input.id);
+		const uuid = inputUuid(input.id);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
-		this.#pending.set(uuid, { id: input.id, resolve });
+		this.#pending.set(uuid, { id: input.id, steer: priority === "next", resolve });
 		client
 			.send({
 				text: input.text,
@@ -551,6 +595,8 @@ class ClaudeAgent implements Agent {
 		const pending = this.#pending.get(uuid);
 		if (!pending) return;
 		this.#pending.delete(uuid);
+		// A steer taken into the running turn belongs to it; one that began a turn names that turn.
+		if (taken && pending.steer && this.#turn?.id !== uuid) this.#steered.add(uuid);
 		if (taken) this.#emit({ type: "input", id: pending.id });
 		pending.resolve(taken);
 	}
@@ -657,7 +703,7 @@ class ClaudeAgent implements Agent {
 				if (event.frame === "result") this.#endTurn("failed", event.problem);
 				return;
 			case "exit": {
-				const error = event.code === 0 ? undefined : event.stderr || `Claude Code exited with code ${event.code}`;
+				const error = event.code === 0 ? undefined : `Claude Code exited with code ${event.code}`;
 				if (this.#turn) this.#endTurn("failed", error ?? "Claude Code ended during the turn");
 				for (const uuid of this.#pending.keys()) this.#settle(uuid, false);
 				this.#client = undefined;
@@ -747,6 +793,10 @@ class ClaudeAgent implements Agent {
 				const error =
 					message.is_error && !stopped ? message.errors?.join("\n") || message.result || undefined : undefined;
 				this.#endTurn(reason, this.#turn?.error ?? error);
+				// Claude names the conversation as it goes, in its saved conversation only.
+				void this.#tellTitle(this.#conversationId()).catch(cause =>
+					this.#emit({ type: "notice", level: "warning", message: `Claude Code's title: ${String(cause)}` }),
+				);
 				return;
 			}
 			case "rate_limit_event": {
@@ -960,10 +1010,11 @@ class ClaudeAgent implements Agent {
 			const changes: FileChange[] = [];
 			const patch = patched(message.tool_use_result);
 			if (!(patch instanceof type.errors) && patch.structuredPatch.length > 0) {
+				const file = sessionPath(this.#start.cwd, patch.filePath);
 				changes.push({
-					path: patch.filePath,
+					path: file,
 					kind: patch.type === "create" ? "add" : "update",
-					diff: unifiedDiff(patch.filePath, patch.structuredPatch),
+					diff: unifiedDiff(file, patch.structuredPatch),
 				});
 			}
 			const sources: { title: string; url: string }[] = [];
@@ -985,6 +1036,14 @@ class ClaudeAgent implements Agent {
 				...(subagent && { subagent }),
 			});
 		}
+	}
+
+	/** Tells the conversation's title when Claude has one that was not told yet. */
+	async #tellTitle(conversation: string): Promise<void> {
+		const title = await readTitle(this.#configDir, this.#start.cwd, conversation);
+		if (title === undefined || title === this.#title) return;
+		this.#title = title;
+		this.#emit({ type: "title", title });
 	}
 
 	#endTurn(reason: TurnEndReason, error: string | undefined): void {

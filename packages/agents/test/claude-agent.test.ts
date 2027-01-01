@@ -32,7 +32,11 @@ async function start(
 		{
 			cwd: dir.path(),
 			home,
-			...(options.token && { credentials: { oauthToken: options.token } }),
+			...(options.token && {
+				credentials: {
+					oauthToken: async (provider: string) => (provider === "anthropic" ? options.token?.() : undefined),
+				},
+			}),
 			onEvent: event => {
 				events.push(event);
 				wake?.();
@@ -82,7 +86,8 @@ describe("Claude Code as an agent", () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		const run = await start(dir, { account: "ada@example.com" });
 		const conversation = await run.agent.open(undefined, ASK);
-		expect(conversation.inputs).toEqual([]);
+		// The model Claude runs without one chosen: its default, first of its models.
+		expect(conversation).toMatchObject({ model: "default", inputs: [], inputsFrom: 0 });
 
 		const prompted = run.agent.prompt({ id: "1", text: "work" });
 		const permission = await run.next(is("permission"));
@@ -105,11 +110,8 @@ describe("Claude Code as an agent", () => {
 		const ends = turn.flatMap(event => (event.type === "tool_end" ? [event] : []));
 		expect(ends[0]).toMatchObject({ output: "a.txt\nb.txt", isError: false });
 		expect(ends[1]?.changes).toEqual([
-			{
-				path: path.join(dir.path(), "a.txt"),
-				kind: "update",
-				diff: `--- a/${path.join(dir.path(), "a.txt")}\n+++ b/${path.join(dir.path(), "a.txt")}\n@@ -1,1 +1,1 @@\n-one\n+two`,
-			},
+			// A file in the session's folder is named relative to it.
+			{ path: "a.txt", kind: "update", diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+two" },
 		]);
 		expect(turn.find(event => event.type === "plan")).toEqual({
 			type: "plan",
@@ -134,9 +136,14 @@ describe("Claude Code as an agent", () => {
 		const second = await run.turn();
 		expect(text(second)).toStartWith("Working with claude-standin-2 at high.");
 		expect(second.some(event => event.type === "permission")).toBe(false);
-		expect((await run.agent.models()).map(model => [model.id, model.efforts])).toEqual([
-			["default", ["low", "medium", "high"]],
-			["claude-standin-2", []],
+		// Named as the apps show them: the default as the model it stands for.
+		expect((await run.agent.models()).map(model => [model.id, model.name, model.efforts, model.isDefault])).toEqual([
+			["default", "Standin 1", ["low", "medium", "high"], true],
+			["standin", "Standin 1", ["low", "medium", "high"], false],
+			["claude-standin-2", "Standin 2", [], false],
+		]);
+		expect(run.events.filter(event => event.type === "title")).toEqual([
+			{ type: "title", title: "A stand-in's work" },
 		]);
 		await run.agent.close();
 		expect(run.events.some(event => event.type === "exit")).toBe(false);
@@ -266,23 +273,29 @@ describe("Claude Code as an agent", () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		const first = await start(dir, { account: "ada@example.com" });
 		const { id } = await first.agent.open(undefined, ASK);
-		for (const [number, words] of [
-			["1", "one"],
-			["2", "two"],
-			["3", "three"],
-		]) {
-			await first.agent.prompt({ id: number, text: words });
-			await first.turn();
-		}
+		// The apps' ids are UUIDs; a short one of another kind comes back as well.
+		const one = crypto.randomUUID();
+		const three = crypto.randomUUID();
+		await first.agent.prompt({ id: one, text: "one" });
+		await first.turn();
+		await first.agent.prompt({ id: "2", text: "two" });
+		await first.turn();
+		await first.agent.prompt({
+			id: three,
+			text: "",
+			images: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
+		});
+		await first.turn();
 		await first.agent.close();
 
 		const again = await start(dir, { account: "ada@example.com" });
 		const resumed = await again.agent.open(id, ASK);
 		expect(resumed.inputs).toEqual([
-			{ id: "1", text: "one" },
+			{ id: one, text: "one" },
 			{ id: "2", text: "two" },
-			{ id: "3", text: "three" },
+			{ id: three, text: "", images: 1 },
 		]);
+		expect(resumed.inputsFrom).toBe(0);
 
 		// A copy up to the first turn; the conversation itself goes back to it.
 		const firstTurn = first.events.find(event => event.type === "turn_start");
@@ -294,12 +307,34 @@ describe("Claude Code as an agent", () => {
 		await again.agent.close();
 
 		const reopened = await start(dir, { account: "ada@example.com" });
-		expect((await reopened.agent.open(id, ASK)).inputs?.map(input => input.text)).toEqual(["one", "four"]);
+		expect((await reopened.agent.open(id, ASK)).inputs).toEqual([
+			{ id: one, text: "one" },
+			{ id: "4", text: "four" },
+		]);
 		await reopened.agent.close();
 		const forked = await start(dir, { account: "ada@example.com" });
 		const opened = await forked.agent.open(copy, ASK);
 		expect(opened.id).toBe(copy);
 		expect(opened.inputs?.map(input => input.text)).toEqual(["one"]);
+		await forked.agent.close();
+	});
+
+	it("copies a conversation up to a turn with the steer that went into it", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		await run.agent.open(undefined, ASK);
+		await run.agent.prompt({ id: "1", text: "wait" });
+		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
+		await run.turn();
+		await run.agent.prompt({ id: "3", text: "three" });
+		await run.turn();
+		const first = run.events.find(event => event.type === "turn_start");
+		if (first?.type !== "turn_start") throw new Error("No first turn");
+		const copy = await run.agent.fork(first.turn);
+		await run.agent.close();
+
+		const forked = await start(dir, { account: "ada@example.com" });
+		expect((await forked.agent.open(copy, ASK)).inputs?.map(input => input.text)).toEqual(["wait", "also this"]);
 		await forked.agent.close();
 	});
 

@@ -1,0 +1,764 @@
+/**
+ * An agent over pi's RPC mode: pi itself, or an omp that is not Omoi, which speaks the same protocol with more of its
+ * own. One process runs one conversation. What differs between the two comes in an {@link RpcAgentSpec}.
+ */
+import { type } from "@oh-my-pi/omptype";
+import type {
+	Agent,
+	AgentCapabilities,
+	AgentCommand,
+	AgentConversation,
+	AgentEvent,
+	AgentInput,
+	AgentModel,
+	AgentReply,
+	AgentSettings,
+	AgentStart,
+	AgentToolCall,
+	TurnEndReason,
+} from "../agent";
+import { sessionPath } from "../diff";
+import { frameProblem } from "../wire/process";
+import { type PiClientEvent, PiClient } from "../wire/pi/client";
+import {
+	type PiEvent,
+	type PiUiRequest,
+	piCommands,
+	piEntries,
+	piForkMessages,
+	piLevels,
+	piModels,
+	piState,
+	piStats,
+	textPart,
+} from "../wire/pi/protocol";
+
+/** What sets pi and an omp that is not Omoi apart. */
+export interface RpcAgentSpec {
+	readonly kind: string;
+	readonly name: string;
+	readonly capabilities: AgentCapabilities;
+	/** Arguments after `--mode rpc` that go on with a conversation. */
+	resume(conversation: string): string[];
+	/** The omp tool a call stands for. */
+	tool(name: string, args: Record<string, unknown>): AgentToolCall;
+	/** The command that lists the user's messages of the branch with their entries. */
+	readonly userMessages: "get_fork_messages" | "get_branch_messages";
+	/** The command that lists its own commands. */
+	readonly commands: "get_commands" | "get_available_commands";
+	/**
+	 * Where a prompt's turn ends: at `agent_settled` (pi), or at the `prompt_result` of its command (omp).
+	 */
+	readonly endsAt: "agent_settled" | "prompt_result";
+	/**
+	 * How `fork {entryId}` cuts: before the user's message it names (pi), or after the entry it names, so a copy up to
+	 * a turn ends at the entry before the next turn's message (omp).
+	 */
+	readonly forkCuts: "before" | "after";
+	/** Stops the run; the steers it had not taken yet come back: how many. */
+	stop(client: PiClient): Promise<number>;
+	/** Takes back the steers it holds and did not take in the turn that ended: the session keeps them. */
+	dropQueue(client: PiClient): Promise<void>;
+	/** Extra framing the agent speaks (omp's protocol 2). */
+	readonly framing?: "v2";
+	/** Models that reason take these efforts; the current model tells its own. */
+	readonly reasoningLevels: readonly string[];
+	/** It tells its subagents when asked (omp). */
+	readonly subagents: boolean;
+	/** How it runs on Omoi Agent's accounts; on its own sign-in only without. */
+	readonly accounts?: RpcAccounts;
+}
+
+/** How a program runs on the access tokens of Omoi Agent's accounts in place of its own sign-in. */
+export interface RpcAccounts {
+	/** The providers whose access token the program takes as is. */
+	readonly providers: readonly string[];
+	/** What runs the program on `tokens` (provider → access token), until `close`. */
+	prepare(tokens: ReadonlyMap<string, string>): Promise<RpcAccountRun>;
+}
+
+export interface RpcAccountRun {
+	readonly env: Record<string, string>;
+	close(): Promise<void>;
+}
+
+function sameTokens(a: ReadonlyMap<string, string> | undefined, b: ReadonlyMap<string, string> | undefined): boolean {
+	return a?.size === b?.size && [...(a ?? [])].every(([provider, token]) => b?.get(provider) === token);
+}
+
+/** An agent over pi's RPC at `program`. */
+export function rpcAgent(spec: RpcAgentSpec, start: AgentStart, program: string): Agent {
+	return new RpcAgent(spec, start, program);
+}
+
+const patched = type({ patch: "string" });
+
+function textOf(content: string | readonly unknown[] | undefined): string {
+	if (typeof content === "string") return content;
+	return (content ?? [])
+		.map(part => {
+			const text = textPart(part);
+			return text instanceof type.errors ? "" : text.text;
+		})
+		.join("");
+}
+
+const providerBody = type({ "error?": type({ message: "string" }).or("string"), "message?": "string" });
+
+/** The message of the provider's JSON body an error quotes after the program's own words, and those words. */
+function quotedError(raw: string): { said: string; message: string } | undefined {
+	const at = raw.indexOf("{");
+	if (at < 0) return undefined;
+	let quoted: unknown;
+	try {
+		quoted = JSON.parse(raw.slice(at));
+	} catch {
+		// Not a quoted body: a brace of the text itself.
+		return undefined;
+	}
+	const body = providerBody(quoted);
+	if (body instanceof type.errors) return undefined;
+	const message = typeof body.error === "string" ? body.error : (body.error?.message ?? body.message);
+	return message === undefined ? undefined : { said: raw.slice(0, at).replace(/[\s:,-]+$/, ""), message };
+}
+
+/** A provider's error as one sentence: the program's words, then the message of the JSON body it quotes. */
+export function errorSentence(raw: string): string {
+	const quoted = quotedError(raw);
+	if (!quoted) return raw;
+	return quoted.said ? `${quoted.said}: ${quoted.message}` : quoted.message;
+}
+
+/** `data` as `schema` reads it; an answer that does not read is the agent's fault, told as such. */
+export function decode<T>(
+	schema: (data: unknown) => T | InstanceType<typeof type.errors>,
+	data: unknown,
+	what: string,
+): T {
+	const decoded = schema(data);
+	if (decoded instanceof type.errors)
+		throw new Error(`The agent's ${what} did not read as expected: ${frameProblem(decoded)}`);
+	return decoded;
+}
+
+interface Turn {
+	id: string;
+	/** The prompt that starts the turn, until the agent tells its message: then it took it. */
+	prompt?: { id: string; taken: PromiseWithResolvers<void> };
+	/** The prompt command's id, which omp's `prompt_result` names. */
+	request?: string;
+	stopping: boolean;
+	reason?: TurnEndReason;
+	error?: string;
+}
+
+class RpcAgent implements Agent {
+	readonly #spec: RpcAgentSpec;
+	readonly #start: AgentStart;
+	readonly #binary: string;
+	#client: PiClient | undefined;
+	/** The accounts of Omoi Agent the process runs on; its own sign-in when undefined. */
+	#account: (RpcAccountRun & { tokens: ReadonlyMap<string, string> }) | undefined;
+	#conversation: string | undefined;
+	#turn: Turn | undefined;
+	/** The user's messages the conversation holds: a turn is named by the number of its first. */
+	#typed = 0;
+	/** The numbers of the messages taken as steers: they belong to the turn before them. */
+	readonly #steered = new Set<number>();
+	/** Steers the agent took into its queue and has not told yet, oldest first. */
+	readonly #steers: { id: string; resolve(taken: boolean): void }[] = [];
+	readonly #asks = new Map<string, (reply: AgentReply) => void>();
+	/** Calls running: the output told so far, and the file an edit or a write changes. */
+	readonly #calls = new Map<string, { output: string; path?: string }>();
+	/** Turn ends and usage wait for the agent's stats; events after them stay in order. */
+	#work: Promise<void> = Promise.resolve();
+	/** omp's subagents by the index its progress names them by. */
+	readonly #subagents = new Map<number, string>();
+
+	constructor(spec: RpcAgentSpec, start: AgentStart, binary: string) {
+		this.#spec = spec;
+		this.#start = start;
+		this.#binary = binary;
+	}
+
+	get kind(): string {
+		return this.#spec.kind;
+	}
+
+	get name(): string {
+		return this.#spec.name;
+	}
+
+	get capabilities(): AgentCapabilities {
+		return this.#spec.capabilities;
+	}
+
+	#emit(event: AgentEvent): void {
+		this.#start.onEvent(event);
+	}
+
+	#open(): PiClient {
+		if (!this.#client) throw new Error("No conversation is open");
+		return this.#client;
+	}
+
+	/** A process on `args`; a live one tells its events while it is the agent's process. */
+	#run(args: readonly string[], live: boolean): PiClient {
+		const client: PiClient = new PiClient({
+			binary: this.#binary,
+			name: this.#spec.name,
+			cwd: this.#start.cwd,
+			args,
+			env: { ...Bun.env, ...this.#account?.env },
+			...(this.#spec.framing && { framing: this.#spec.framing }),
+			onEvent: event => {
+				if (live) this.#queue(() => (client === this.#client ? this.#receive(event) : undefined));
+			},
+			onUiRequest: request => {
+				if (live) this.#queue(() => (client === this.#client ? this.#ask(request) : undefined));
+			},
+		});
+		return client;
+	}
+
+	#queue(work: () => Promise<void> | void): void {
+		this.#work = this.#work.then(work).catch(error => {
+			this.#emit({ type: "notice", level: "error", message: `${this.#spec.name}: ${String(error)}` });
+		});
+	}
+
+	/** Starts the process on the conversation, on the accounts of `tokens` or on its own sign-in. */
+	async #launch(conversation: string | undefined, tokens: ReadonlyMap<string, string> | undefined): Promise<PiClient> {
+		const accounts = this.#spec.accounts;
+		if (accounts && tokens?.size) this.#account = { tokens, ...(await accounts.prepare(tokens)) };
+		const client = this.#run(conversation ? this.#spec.resume(conversation) : [], true);
+		this.#client = client;
+		this.#conversation = decode(piState, await client.request({ type: "get_state" }), "state").sessionId;
+		if (this.#spec.subagents) await client.request({ type: "set_subagent_subscription", level: "progress" });
+		return client;
+	}
+
+	/** The tokens of the accounts Omoi Agent has of the providers the program takes them for. */
+	async #tokens(): Promise<Map<string, string>> {
+		const tokens = new Map<string, string>();
+		const credentials = this.#start.credentials;
+		if (!credentials) return tokens;
+		for (const provider of this.#spec.accounts?.providers ?? []) {
+			const token = await credentials.oauthToken(provider);
+			if (token !== undefined) tokens.set(provider, token);
+		}
+		return tokens;
+	}
+
+	/**
+	 * Runs the process on the accounts of Omoi Agent when it has one of `provider`'s (the model's when undefined), and
+	 * on its own sign-in when it has not: anew, on the same conversation, when that changed or a token was renewed.
+	 */
+	async #onAccount(provider: string | undefined): Promise<PiClient> {
+		const client = this.#open();
+		if (!this.#spec.accounts || !this.#start.credentials) return client;
+		const runs = provider ?? decode(piState, await client.request({ type: "get_state" }), "state").model?.provider;
+		const tokens = await this.#tokens();
+		const wanted = runs !== undefined && tokens.has(runs) ? tokens : undefined;
+		if (sameTokens(wanted, this.#account?.tokens)) return client;
+		const conversation = this.#conversation;
+		await this.#shut();
+		return this.#launch(conversation, wanted);
+	}
+
+	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
+		await this.close();
+		await this.#launch(conversation, await this.#tokens());
+		await this.configure(settings);
+		const client = await this.#onAccount(undefined);
+		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
+		this.#typed = held.messages.length;
+		this.#steered.clear();
+		const now = decode(piState, await client.request({ type: "get_state" }), "state");
+		return {
+			id: now.sessionId,
+			...(now.model && { model: `${now.model.provider}/${now.model.id}` }),
+			...(now.thinkingLevel && { effort: now.thinkingLevel }),
+			inputs: held.messages.map(message => ({ text: message.text })),
+			// The user's messages of the whole branch.
+			inputsFrom: 0,
+		};
+	}
+
+	async prompt(input: AgentInput): Promise<void> {
+		if (this.#turn) throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
+		// Between turns: a renewed token runs on.
+		const client = await this.#onAccount(undefined);
+		const turn: Turn = {
+			id: String(this.#typed + 1),
+			prompt: { id: input.id, taken: Promise.withResolvers<void>() },
+			request: crypto.randomUUID(),
+			stopping: false,
+		};
+		this.#turn = turn;
+		try {
+			await client.request(
+				{ type: "prompt", message: input.text, ...(input.images && { images: [...input.images] }) },
+				turn.request,
+			);
+		} catch (error) {
+			if (this.#turn === turn) this.#turn = undefined;
+			throw error;
+		}
+		await turn.prompt?.taken.promise;
+	}
+
+	async steer(input: AgentInput): Promise<boolean> {
+		const client = this.#open();
+		if (!this.#turn) return false;
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		// Known before the agent answers: the turn may end first, and then it answers no.
+		const steer = { id: input.id, resolve };
+		this.#steers.push(steer);
+		try {
+			await client.request({
+				type: "steer",
+				message: input.text,
+				...(input.images && { images: [...input.images] }),
+			});
+		} catch (error) {
+			const at = this.#steers.indexOf(steer);
+			if (at >= 0) this.#steers.splice(at, 1);
+			throw error;
+		}
+		return promise;
+	}
+
+	async stop(): Promise<void> {
+		const turn = this.#turn;
+		if (!turn || !this.#client) return;
+		turn.stopping = true;
+		// Steers still queued are not taken: they go back to the session. They are the newest ones.
+		const restored = await this.#spec.stop(this.#client);
+		for (const steer of this.#steers.splice(this.#steers.length - restored)) steer.resolve(false);
+	}
+
+	answer(request: string, reply: AgentReply): void {
+		const ask = this.#asks.get(request);
+		if (!ask) return;
+		this.#asks.delete(request);
+		ask(reply);
+	}
+
+	async configure(settings: AgentSettings): Promise<void> {
+		let client = this.#open();
+		if (settings.model) {
+			const slash = settings.model.indexOf("/");
+			const provider = settings.model.slice(0, slash);
+			// The process runs on the sign-in of the model's provider: another provider may need another process.
+			client = await this.#onAccount(provider);
+			await client.request({ type: "set_model", provider, modelId: settings.model.slice(slash + 1) });
+		}
+		if (settings.effort) await client.request({ type: "set_thinking_level", level: settings.effort });
+	}
+
+	async models(): Promise<readonly AgentModel[]> {
+		const client = this.#open();
+		const [models, levels, state] = await Promise.all([
+			client.request({ type: "get_available_models" }),
+			client.request({ type: "get_available_thinking_levels" }),
+			client.request({ type: "get_state" }),
+		]);
+		const current = decode(piState, state, "state").model;
+		const currentLevels = decode(piLevels, levels, "thinking levels").levels.filter(level => level !== "off");
+		return decode(piModels, models, "models").models.map(model => {
+			const isCurrent = current?.provider === model.provider && current.id === model.id;
+			return {
+				id: `${model.provider}/${model.id}`,
+				name: model.name ?? model.id,
+				efforts: isCurrent ? currentLevels : model.reasoning ? [...this.#spec.reasoningLevels] : [],
+				images: model.input?.includes("image") ?? false,
+				isDefault: isCurrent,
+			};
+		});
+	}
+
+	async commands(): Promise<readonly AgentCommand[]> {
+		const { commands } = decode(piCommands, await this.#open().request({ type: this.#spec.commands }), "commands");
+		return commands.map(command => ({
+			name: command.name,
+			...(command.description && { description: command.description }),
+		}));
+	}
+
+	async compact(): Promise<void> {
+		await this.#open().request({ type: "compact" });
+	}
+
+	async fork(turn: string | undefined): Promise<string> {
+		const conversation = this.#conversation;
+		if (!conversation) throw new Error("No conversation is open");
+		// A fork moves the process it runs in onto the copy: a second one does it, and this one stays.
+		const copy = this.#run(this.#spec.resume(conversation), false);
+		try {
+			const next = turn === undefined ? undefined : await this.#nextTurn(copy, turn);
+			if (!next) await copy.request({ type: "clone" });
+			else if (this.#spec.forkCuts === "before") await copy.request({ type: "fork", entryId: next.entry });
+			else await copy.request({ type: "fork", entryId: await this.#entryBefore(copy, next.entry) });
+			return decode(piState, await copy.request({ type: "get_state" }), "state").sessionId;
+		} finally {
+			await copy.close();
+		}
+	}
+
+	async rewind(turn: string): Promise<void> {
+		if (!this.#spec.capabilities.rewind) throw new Error(`${this.#spec.name} cannot go back to a turn in place`);
+		const client = this.#open();
+		const next = await this.#nextTurn(client, turn);
+		if (!next) return;
+		// Going to a message of the user leaves the conversation where it was before it: at the end of `turn`.
+		await client.request({ type: "navigate_tree", entryId: next.entry });
+		this.#typed = next.number - 1;
+		for (const number of this.#steered) if (number > this.#typed) this.#steered.delete(number);
+	}
+
+	/**
+	 * The user's message that began the turn after `turn`, by its number and entry; undefined when `turn` is the last.
+	 * A message taken as a steer belongs to its turn. Which ones were is known while this agent runs; of a conversation
+	 * it went on with, each message before counts as a turn's.
+	 */
+	async #nextTurn(client: PiClient, turn: string): Promise<{ number: number; entry: string } | undefined> {
+		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
+		for (let number = Number(turn) + 1; number <= held.messages.length; number++) {
+			const message = held.messages[number - 1];
+			if (message && !this.#steered.has(number)) return { number, entry: message.entryId };
+		}
+		return undefined;
+	}
+
+	async #entryBefore(client: PiClient, entry: string): Promise<string> {
+		const { entries } = decode(piEntries, await client.request({ type: "get_entries" }), "entries");
+		const parent = entries.find(candidate => candidate.id === entry)?.parentId;
+		if (!parent) throw new Error(`${this.#spec.name} holds nothing before that turn`);
+		return parent;
+	}
+
+	async close(): Promise<void> {
+		for (const request of this.#asks.keys()) this.answer(request, { type: "cancel" });
+		if (this.#turn) this.#endTurn("stopped", undefined);
+		for (const steer of this.#steers.splice(0)) steer.resolve(false);
+		await this.#shut();
+	}
+
+	/** Ends the process and what ran it on an account. */
+	async #shut(): Promise<void> {
+		const client = this.#client;
+		const account = this.#account;
+		this.#client = undefined;
+		this.#account = undefined;
+		await client?.close();
+		await account?.close();
+	}
+
+	#ask(request: PiUiRequest): void {
+		const title = request.title ?? request.message ?? `${this.#spec.name} asks`;
+		switch (request.method) {
+			case "notify":
+				this.#emit({
+					type: "notice",
+					level: request.notifyType === "error" ? "error" : request.notifyType === "warning" ? "warning" : "info",
+					message: request.message ?? title,
+				});
+				return;
+			case "select":
+			case "confirm":
+			case "input":
+			case "editor":
+				break;
+			default:
+				return;
+		}
+		const options =
+			request.method === "select"
+				? (request.options ?? []).map(label => ({ label }))
+				: request.method === "confirm"
+					? [{ label: "Yes" }, { label: "No" }]
+					: [];
+		this.#emit({
+			type: "question",
+			request: request.id,
+			questions: [
+				{
+					id: request.id,
+					header: title,
+					question: request.message ?? title,
+					options,
+					multiple: false,
+					other: options.length === 0,
+					secret: false,
+				},
+			],
+		});
+		const client = this.#client;
+		this.#asks.set(request.id, reply => {
+			const value = reply.type === "answers" ? reply.answers[request.id]?.[0] : undefined;
+			void client?.answer(
+				request.id,
+				value === undefined
+					? { cancelled: true }
+					: request.method === "confirm"
+						? { confirmed: value === "Yes" }
+						: { value },
+			);
+		});
+	}
+
+	async #receive(event: PiClientEvent): Promise<void> {
+		switch (event.type) {
+			case "fault":
+				this.#emit({
+					type: "notice",
+					level: "error",
+					message: `${this.#spec.name} said something Omoi could not read (${event.frame}): ${event.problem}`,
+				});
+				return;
+			case "exit": {
+				const error = event.code === 0 ? undefined : `${this.#spec.name} exited with code ${event.code}`;
+				this.#client = undefined;
+				if (this.#turn) this.#endTurn("failed", error ?? `${this.#spec.name} ended during the turn`);
+				for (const steer of this.#steers.splice(0)) steer.resolve(false);
+				this.#emit({ type: "exit", ...(error && { error }) });
+				return;
+			}
+			default:
+				await this.#event(event);
+		}
+	}
+
+	async #event(event: PiEvent): Promise<void> {
+		const turn = this.#turn;
+		switch (event.type) {
+			case "agent_start":
+				// A run of steers left queued when the last one ended.
+				if (!turn) {
+					this.#turn = { id: String(this.#typed + 1), stopping: false };
+					this.#emit({ type: "turn_start", turn: this.#turn.id });
+				}
+				return;
+			case "message_end": {
+				const { message } = event;
+				if (message.role === "user") {
+					// pi took the prompt: the turn begins here, the user's message first.
+					const prompt = turn?.prompt;
+					if (turn && prompt) {
+						turn.prompt = undefined;
+						this.#typed++;
+						this.#emit({ type: "turn_start", turn: turn.id });
+						this.#emit({ type: "input", id: prompt.id });
+						prompt.taken.resolve();
+						return;
+					}
+					const steer = this.#steers.shift();
+					if (!steer) return;
+					this.#typed++;
+					this.#steered.add(this.#typed);
+					this.#emit({ type: "input", id: steer.id });
+					steer.resolve(true);
+					return;
+				}
+				if (message.role !== "assistant") return;
+				const usage = message.usage;
+				if (usage) {
+					this.#emit({
+						type: "usage",
+						spent: {
+							input: usage.input,
+							output: usage.output,
+							cacheRead: usage.cacheRead ?? 0,
+							cacheWrite: usage.cacheWrite ?? 0,
+						},
+						...(usage.cost?.total !== undefined && { cost: usage.cost.total }),
+					});
+				}
+				if (!turn) return;
+				if (message.stopReason === "aborted") turn.reason = "stopped";
+				else if (message.stopReason === "length") turn.reason = "length";
+				else if (message.stopReason === "error") {
+					turn.reason = "failed";
+					const raw = message.errorMessage;
+					turn.error = raw === undefined ? undefined : errorSentence(raw);
+					// pi's own sign-in ran out (its words, from pi-ai's auth): the user signs in again in pi.
+					const provider = raw && /^OAuth refresh failed for ([\w.-]+)/.exec(raw)?.[1];
+					if (raw && provider) {
+						turn.reason = "signed_out";
+						const why = quotedError(raw)?.message;
+						this.#emit({
+							type: "signed_out",
+							message: `${this.#spec.name} is signed out of ${provider}${why ? `: ${why}` : ""}. Run ${this.#spec.kind} in a terminal and sign in again with /login.`,
+						});
+					}
+				} else turn.reason = undefined;
+				return;
+			}
+			case "message_update": {
+				const { type: kind, delta } = event.assistantMessageEvent;
+				if (!delta) return;
+				if (kind === "text_delta") this.#emit({ type: "text", delta });
+				else if (kind === "thinking_delta") this.#emit({ type: "thinking", delta });
+				return;
+			}
+			case "tool_execution_start": {
+				const call = this.#spec.tool(event.toolName, event.args ?? {});
+				const path = call.tool === "edit" || call.tool === "write" ? call.args.path : undefined;
+				this.#calls.set(event.toolCallId, { output: "", ...(typeof path === "string" && { path }) });
+				this.#emit({ type: "tool_start", call: event.toolCallId, ...call });
+				return;
+			}
+			case "tool_execution_update": {
+				const output = textOf(event.partialResult?.content);
+				const call = this.#calls.get(event.toolCallId);
+				if (call && output.length > call.output.length && output.startsWith(call.output)) {
+					this.#emit({ type: "tool_output", call: event.toolCallId, delta: output.slice(call.output.length) });
+					call.output = output;
+				}
+				return;
+			}
+			case "tool_execution_end": {
+				const called = this.#calls.get(event.toolCallId)?.path;
+				const path = called === undefined ? undefined : sessionPath(this.#start.cwd, called);
+				this.#calls.delete(event.toolCallId);
+				// An edit tells its change as a unified patch (pi).
+				const patch = patched(event.result?.details);
+				this.#emit({
+					type: "tool_end",
+					call: event.toolCallId,
+					output: textOf(event.result?.content),
+					isError: event.isError ?? false,
+					...(path &&
+						!(patch instanceof type.errors) && {
+							changes: [{ path, kind: "update" as const, diff: patch.patch }],
+						}),
+				});
+				return;
+			}
+			case "compaction_start":
+			case "auto_compaction_start":
+			case "manual_compaction_start":
+				this.#emit({ type: "compaction", phase: "start" });
+				return;
+			case "compaction_end":
+			case "auto_compaction_end":
+			case "manual_compaction_end":
+				this.#emit({ type: "compaction", phase: "end" });
+				if (event.errorMessage) this.#emit({ type: "notice", level: "warning", message: event.errorMessage });
+				return;
+			case "auto_retry_start":
+				this.#emit({
+					type: "retry",
+					attempt: event.attempt,
+					of: event.maxAttempts,
+					message: event.errorMessage ? errorSentence(event.errorMessage) : `${this.#spec.name} tries again`,
+				});
+				return;
+			case "prompt_result": {
+				if (!turn || this.#spec.endsAt !== "prompt_result" || event.id !== turn.request) return;
+				const status = event.error?.httpStatus;
+				if (status === 429) {
+					this.#emit({
+						type: "rate_limited",
+						message: event.error?.message ?? `${this.#spec.name} is rate limited`,
+					});
+					turn.reason = "limit";
+				} else if (status === 401 || status === 403) {
+					this.#emit({ type: "signed_out", message: event.error?.message ?? `${this.#spec.name} is signed out` });
+					turn.reason = "signed_out";
+				}
+				await this.#settle(
+					turn,
+					event.status === "aborted" ? "stopped" : event.status === "error" ? "failed" : undefined,
+					event.error?.message,
+				);
+				return;
+			}
+			case "subagent_lifecycle": {
+				const { payload } = event;
+				if (payload.status === "started") {
+					this.#subagents.set(payload.index, payload.id);
+					this.#emit({
+						type: "subagent_start",
+						id: payload.id,
+						name: payload.agent,
+						...(payload.description && { task: payload.description }),
+						...(payload.parentToolCallId && { call: payload.parentToolCallId }),
+					});
+					return;
+				}
+				this.#subagents.delete(payload.index);
+				this.#emit({
+					type: "subagent_end",
+					id: payload.id,
+					status: payload.status === "completed" ? "done" : payload.status === "aborted" ? "stopped" : "failed",
+				});
+				return;
+			}
+			case "subagent_progress": {
+				const id = this.#subagents.get(event.payload.index);
+				const { progress } = event.payload;
+				if (!id) return;
+				this.#emit({
+					type: "subagent_progress",
+					id,
+					...(progress.lastIntent && { summary: progress.lastIntent }),
+					...(progress.currentTool && { tool: progress.currentTool }),
+					...(progress.tokens !== undefined && { tokens: progress.tokens }),
+					...(progress.toolCount !== undefined && { toolUses: progress.toolCount }),
+				});
+				return;
+			}
+			case "agent_settled":
+				if (turn && this.#spec.endsAt === "agent_settled") await this.#settle(turn, undefined, undefined);
+				return;
+			case "agent_end":
+				// A run of steers that no prompt began ends where omp says it yielded.
+				if (turn && !turn.request && event.yielded && this.#spec.endsAt === "prompt_result") {
+					await this.#settle(turn, undefined, undefined);
+				}
+				return;
+		}
+	}
+
+	/** Ends the turn with what the conversation fills now; `reason` and `error` override what the replies told. */
+	async #settle(turn: Turn, reason: TurnEndReason | undefined, error: string | undefined): Promise<void> {
+		try {
+			const usage = decode(piStats, await this.#open().request({ type: "get_session_stats" }), "stats").contextUsage;
+			if (usage) {
+				this.#emit({
+					type: "usage",
+					...(usage.tokens != null && { contextTokens: usage.tokens }),
+					contextWindow: usage.contextWindow,
+				});
+			}
+		} finally {
+			// The turn ends whatever the stats did. Steers it did not take answer no, once the agent holds none of them.
+			const left = this.#steers.splice(0);
+			try {
+				if (left.length > 0 && this.#client) await this.#spec.dropQueue(this.#client);
+			} finally {
+				for (const steer of left) steer.resolve(false);
+				this.#endTurn(turn.stopping ? "stopped" : (turn.reason ?? reason ?? "done"), error ?? turn.error);
+			}
+		}
+	}
+
+	#endTurn(reason: TurnEndReason, error: string | undefined): void {
+		const turn = this.#turn;
+		if (!turn) return;
+		this.#turn = undefined;
+		if (turn.prompt) {
+			// It never began: the prompt's caller hears why.
+			turn.prompt.taken.reject(new Error(error ?? `${this.#spec.name} ended before it took the prompt`));
+			return;
+		}
+		for (const request of this.#asks.keys()) {
+			this.#emit({ type: "request_closed", request });
+			this.answer(request, { type: "cancel" });
+		}
+		this.#calls.clear();
+		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
+	}
+}

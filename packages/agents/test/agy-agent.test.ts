@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
 import { agyAgent, findAgy } from "../src/agents/agy";
@@ -101,10 +100,9 @@ describe("agy as an agent over ACP", () => {
 		expect(
 			turn.filter(event => event.type === "tool_output").map(event => event.type === "tool_output" && event.delta),
 		).toEqual(["a.txt\n", "b.txt\n"]);
-		const file = path.join(dir.path(), "a.txt");
 		expect(turn.find(event => event.type === "tool_end" && event.call === "call-2")).toMatchObject({
 			isError: false,
-			changes: [{ path: file, kind: "update", diff: `--- a/${file}\n+++ b/${file}\n@@ -1,1 +1,1 @@\n-one\n+two` }],
+			changes: [{ path: "a.txt", kind: "update", diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+two" }],
 		});
 		expect(turn.find(event => event.type === "plan")).toEqual({
 			type: "plan",
@@ -124,7 +122,7 @@ describe("agy as an agent over ACP", () => {
 	it("steers, stops, asks its question, and tells a quota line and a sign-out as such", async () => {
 		await using dir = await TempDir.create("@agy-agent-");
 		const run = await start(dir);
-		await run.agent.open(undefined, { mode: { approval: "yolo", plan: false } });
+		const opened = await run.agent.open(undefined, { mode: { approval: "yolo", plan: false } });
 
 		await run.agent.prompt({ id: "1", text: "wait" });
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
@@ -164,11 +162,16 @@ describe("agy as an agent over ACP", () => {
 		});
 		expect(limited.at(-1)).toMatchObject({ type: "turn_end", reason: "limit" });
 
-		await run.agent.prompt({ id: "6", text: "signout" });
-		const out = await run.turn();
-		expect(out.some(event => event.type === "signed_out")).toBe(true);
-		expect(out.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
+		// agy refuses it before it takes it: a refused prompt, no turn, and the conversation does not hold it.
+		const before = run.events.length;
+		await expect(run.agent.prompt({ id: "6", text: "signout" })).rejects.toThrow();
+		const refused = run.events.slice(before);
+		expect(refused.map(event => event.type)).toEqual(["signed_out"]);
 		await run.agent.close();
+		const again = await start(dir);
+		const held = await again.agent.open(opened.id, { mode: { approval: "yolo", plan: false } });
+		expect(held.inputs?.map(input => input.text)).toEqual(["wait", "also this", "wait", "ask", "limit"]);
+		await again.agent.close();
 	});
 
 	it("resumes a conversation in another process on the same home, with the words it holds, and copies it", async () => {

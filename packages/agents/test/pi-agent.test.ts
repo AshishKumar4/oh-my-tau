@@ -1,12 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
-import { piAgent } from "../src/agents/pi";
+import * as fs from "node:fs/promises";
+import type { Agent, AgentCredentials, AgentEvent, AgentSettings, AgentStart } from "../src/agent";
+import { findOmp, ompAgent } from "../src/agents/omp";
+import { type PiFolders, piAgent } from "../src/agents/pi";
 import { findPi } from "../src/wire/pi/program";
 import { standinProgram } from "./standins/launch";
 
 const SETTINGS: AgentSettings = { mode: { approval: "ask", plan: false } };
+/** pi's own folder and Omoi's folders for it, in the test's. */
+const FOLDERS = (dir: TempDir): PiFolders => ({ own: dir.join("pi-own"), homes: dir.join("pi-homes") });
 
 function is<K extends AgentEvent["type"]>(kind: K) {
 	return (event: AgentEvent): event is Extract<AgentEvent, { type: K }> => event.type === kind;
@@ -19,7 +23,14 @@ interface Run {
 	turn(): Promise<AgentEvent[]>;
 }
 
-async function start(dir: TempDir): Promise<Run> {
+interface StartOptions {
+	/** The stand-in to run, in its dialect. */
+	program?: "pi" | "omp";
+	credentials?: AgentCredentials;
+	folders?: PiFolders;
+}
+
+async function start(dir: TempDir, options: StartOptions = {}): Promise<Run> {
 	const events: AgentEvent[] = [];
 	let read = 0;
 	let turnFrom = 0;
@@ -33,16 +44,17 @@ async function start(dir: TempDir): Promise<Run> {
 			await promise;
 		}
 	};
-	const agent = piAgent(
-		{
-			cwd: dir.path(),
-			onEvent: event => {
-				events.push(event);
-				wake?.();
-			},
+	const begin: AgentStart = {
+		cwd: dir.path(),
+		onEvent: event => {
+			events.push(event);
+			wake?.();
 		},
-		await standinProgram(dir.path(), "pi"),
-	);
+		...(options.credentials && { credentials: options.credentials }),
+	};
+	const program = await standinProgram(dir.path(), options.program ?? "pi");
+	const agent =
+		options.program === "omp" ? ompAgent(begin, program) : piAgent(begin, program, options.folders ?? FOLDERS(dir));
 	return {
 		agent,
 		events,
@@ -95,7 +107,7 @@ describe("pi as an agent over its RPC", () => {
 		});
 		const file = path.join(dir.path(), "a.txt");
 		expect(turn.find(event => event.type === "tool_end" && event.call === "t2")).toMatchObject({
-			changes: [{ path: file, kind: "update", diff: `--- ${file}\n+++ ${file}\n@@ -1 +1 @@\n-one\n+two\n` }],
+			changes: [{ path: "a.txt", kind: "update", diff: `--- ${file}\n+++ ${file}\n@@ -1 +1 @@\n-one\n+two\n` }],
 		});
 		expect(turn.filter(event => event.type === "usage").at(-1)).toEqual({
 			type: "usage",
@@ -133,8 +145,17 @@ describe("pi as an agent over its RPC", () => {
 			header: "Pick a color",
 			options: [{ label: "Red" }, { label: "Blue" }],
 		});
+		// A steer while the dialog is open, which the run ends without taking: it answers no.
+		const meanwhile = run.agent.steer({ id: "4b", text: "meanwhile" });
 		run.agent.answer(question.request, { type: "answers", answers: { [question.request]: ["Blue"] } });
-		expect(text(await run.turn())).toBe("You chose Blue.");
+		const asked = await run.turn();
+		expect(text(asked)).toBe("You chose Blue.");
+		expect(await meanwhile).toBe(false);
+		expect(asked.filter(event => event.type === "input")).toEqual([{ type: "input", id: "4" }]);
+
+		// Stats that fail leave no turn open.
+		await run.agent.prompt({ id: "4c", text: "nostats" });
+		expect((await run.turn()).at(-1)).toMatchObject({ type: "turn_end", reason: "done" });
 
 		await run.agent.prompt({ id: "5", text: "fail" });
 		expect((await run.turn()).at(-1)).toMatchObject({
@@ -142,7 +163,37 @@ describe("pi as an agent over its RPC", () => {
 			reason: "failed",
 			error: "429 Too Many Requests",
 		});
+
+		// Its own sign-in ran out: signed out, with the provider's sentence, and what to do.
+		await run.agent.prompt({ id: "6", text: "signout" });
+		const out = await run.turn();
+		expect(out.find(event => event.type === "signed_out")).toMatchObject({
+			message: expect.stringContaining("Your refresh token has expired."),
+		});
+		expect(out.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
+		expect(JSON.stringify(out)).not.toContain('{"error"');
 		await run.agent.close();
+	});
+
+	it("tells an end in its own words: nothing pi printed reaches an event, and pi gets no other agent's sign-in", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const previous = Bun.env.CLAUDE_CODE_OAUTH_TOKEN;
+		Bun.env.CLAUDE_CODE_OAUTH_TOKEN = "synthetic-claude-sign-in";
+		try {
+			const run = await start(dir);
+			await run.agent.open(undefined, SETTINGS);
+			await run.agent.prompt({ id: "1", text: "key" });
+			expect(text(await run.turn())).toBe("Key: own");
+
+			await run.agent.prompt({ id: "2", text: "crash" });
+			const ended = await run.turn();
+			expect(ended.at(-1)).toMatchObject({ type: "turn_end", reason: "failed" });
+			expect(await run.next(is("exit"))).toEqual({ type: "exit", error: "pi exited with code 3" });
+			expect(JSON.stringify(run.events)).not.toContain("crash-marker");
+		} finally {
+			if (previous === undefined) delete Bun.env.CLAUDE_CODE_OAUTH_TOKEN;
+			else Bun.env.CLAUDE_CODE_OAUTH_TOKEN = previous;
+		}
 	});
 
 	it("resumes a conversation with the words it holds, and copies it up to a turn", async () => {
@@ -169,8 +220,43 @@ describe("pi as an agent over its RPC", () => {
 		await again.agent.prompt({ id: "4", text: "four" });
 		expect((await again.turn())[0]).toEqual({ type: "turn_start", turn: "4" });
 		expect((await again.agent.open(copy, SETTINGS)).inputs).toEqual([{ text: "one" }, { text: "two" }]);
+		// A conversation pi does not hold yet begins under its id.
+		expect(await again.agent.open("a-new-one", SETTINGS)).toMatchObject({ id: "a-new-one", inputs: [] });
 		await again.agent.close();
-		await expect(again.agent.open("no-such-session", SETTINGS)).rejects.toThrow("No session found");
+	});
+
+	it("runs on Omoi Agent's token for the model's provider, in a folder of links to pi's own, and on its own sign-in otherwise", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const folders = FOLDERS(dir);
+		await fs.mkdir(path.join(folders.own, "sessions"), { recursive: true });
+		await Bun.write(path.join(folders.own, "settings.json"), "{}");
+		await Bun.write(path.join(folders.own, "auth.json"), "{}");
+		let token = "token-1";
+		const credentials: AgentCredentials = {
+			oauthToken: async provider => (provider === "anthropic" ? token : undefined),
+		};
+		const run = await start(dir, { credentials, folders });
+		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });
+		await run.agent.prompt({ id: "1", text: "key" });
+		expect(text(await run.turn())).toBe("Key: token-1, links sessions settings.json");
+
+		// Renewed between turns: a new process on the same conversation.
+		token = "token-2";
+		await run.agent.prompt({ id: "2", text: "key" });
+		expect(text(await run.turn())).toBe("Key: token-2, links sessions settings.json");
+
+		// A provider Omoi Agent has no account of runs on pi's own sign-in.
+		await run.agent.configure({ ...SETTINGS, model: "standin/model-a" });
+		await run.agent.prompt({ id: "3", text: "key" });
+		const own = await run.turn();
+		expect(text(own)).toBe("Key: own");
+		expect(own[0]).toEqual({ type: "turn_start", turn: "3" });
+		await run.agent.close();
+		expect(await fs.readdir(folders.homes)).toEqual([]);
+
+		const again = await start(dir, { credentials, folders });
+		expect((await again.agent.open(id, SETTINGS)).inputs?.map(input => input.text)).toEqual(["key", "key", "key"]);
+		await again.agent.close();
 	});
 
 	it("is found on PATH and tells when it is too old", async () => {
@@ -185,5 +271,75 @@ describe("pi as an agent over its RPC", () => {
 		await Bun.write(old.join("pi"), "#!/bin/sh\necho 0.52.0\n");
 		await Bun.$`chmod 755 ${old.join("pi")}`;
 		expect(await findPi({ env: { PATH: old.path() } })).toMatchObject({ found: false, reason: "too_old" });
+	});
+});
+
+describe("an omp that is not Omoi, over the same RPC", () => {
+	it("runs a turn to its prompt's result with its subagent, and ends one on the provider's limit", async () => {
+		await using dir = await TempDir.create("@omp-agent-");
+		const run = await start(dir, { program: "omp" });
+		await run.agent.open(undefined, SETTINGS);
+		expect(await run.agent.commands()).toEqual([{ name: "review", description: "Review" }]);
+
+		await run.agent.prompt({ id: "1", text: "work" });
+		const turn = await run.turn();
+		expect(turn.filter(event => event.type.startsWith("subagent_"))).toEqual([
+			{ type: "subagent_start", id: "s1", name: "explore", task: "Look around", call: "t3" },
+			{ type: "subagent_progress", id: "s1", summary: "Reading", tool: "read", tokens: 900, toolUses: 2 },
+			{ type: "subagent_end", id: "s1", status: "done" },
+		]);
+		expect(turn.find(event => event.type === "tool_start" && event.call === "t1")).toMatchObject({
+			tool: "bash",
+			args: { command: "ls" },
+		});
+		expect(turn.at(-1)).toEqual({ type: "turn_end", turn: "1", reason: "done" });
+
+		await run.agent.prompt({ id: "2", text: "fail" });
+		const limited = await run.turn();
+		expect(limited.some(event => event.type === "rate_limited")).toBe(true);
+		expect(limited.at(-1)).toMatchObject({ type: "turn_end", turn: "2", reason: "limit" });
+		await run.agent.close();
+	});
+
+	it("steers and stops a turn, copies the conversation up to a turn, and goes back to one in place", async () => {
+		await using dir = await TempDir.create("@omp-agent-");
+		const run = await start(dir, { program: "omp" });
+		const { id } = await run.agent.open(undefined, SETTINGS);
+		await run.agent.prompt({ id: "1", text: "wait" });
+		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
+		expect(text(await run.turn())).toBe("Waiting.Heard: also this");
+		await run.agent.prompt({ id: "3", text: "wait" });
+		await run.agent.stop();
+		expect((await run.turn()).at(-1)).toMatchObject({ type: "turn_end", turn: "3", reason: "stopped" });
+
+		// Turn 1 holds "wait" and its steer; turn 3 the second "wait".
+		const copy = await run.agent.fork("1");
+		await run.agent.rewind("1");
+		await run.agent.prompt({ id: "4", text: "four" });
+		expect((await run.turn())[0]).toEqual({ type: "turn_start", turn: "3" });
+		await run.agent.close();
+
+		const again = await start(dir, { program: "omp" });
+		expect((await again.agent.open(id, SETTINGS)).inputs?.map(input => input.text)).toEqual([
+			"wait",
+			"also this",
+			"four",
+		]);
+		expect((await again.agent.open(copy, SETTINGS)).inputs?.map(input => input.text)).toEqual(["wait", "also this"]);
+		await again.agent.close();
+	});
+
+	it("is found on PATH past Omoi's own omp", async () => {
+		await using omoi = await TempDir.create("@omp-agent-");
+		await standinProgram(omoi.path(), "omp");
+		await fs.symlink(omoi.join("omp"), omoi.join("omoi"));
+		await using other = await TempDir.create("@omp-agent-");
+		await standinProgram(other.path(), "omp");
+		expect(await findOmp({ env: { PATH: `${omoi.path()}:${other.path()}` } })).toEqual({
+			found: true,
+			path: other.join("omp"),
+			version: "19.4.5",
+		});
+		expect(await findOmp({ env: { PATH: omoi.path() } })).toMatchObject({ found: false, reason: "missing" });
 	});
 });

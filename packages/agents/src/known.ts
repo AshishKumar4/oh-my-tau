@@ -41,6 +41,12 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 		find: () => import("./wire/pi/program").then(({ findPi }) => findPi()),
 		load: () => import("./agents/pi").then(({ startPi }) => startPi),
 	},
+	{
+		kind: "omp",
+		name: "Oh My Pi",
+		find: () => import("./agents/omp").then(({ findOmp }) => findOmp()),
+		load: () => import("./agents/omp").then(({ startOmp }) => startOmp),
+	},
 ];
 
 /** An agent as the apps offer it. */

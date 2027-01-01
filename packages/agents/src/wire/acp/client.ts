@@ -28,8 +28,8 @@ export interface AcpStartOptions {
 		request: CreateElicitationRequest,
 		signal: AbortSignal | undefined,
 	): Promise<CreateElicitationResponse>;
-	/** The program ended; `stderr` is the end of what it wrote there. Nothing follows. */
-	onExit(code: number, stderr: string): void;
+	/** The program ended. Nothing follows. */
+	onExit(code: number): void;
 }
 
 export class AcpClient {
@@ -51,7 +51,7 @@ export class AcpClient {
 			ndJsonStream(input, program.stdout),
 		);
 		void program.exited.then(code => {
-			if (!this.#closing) options.onExit(code, program.stderr);
+			if (!this.#closing) options.onExit(code);
 		});
 	}
 
@@ -81,7 +81,7 @@ export class AcpClient {
 		}
 		await client.close();
 		if ("code" in first) {
-			throw new Error(client.#program.stderr || `The agent exited with code ${first.code} as it started`);
+			throw new Error(`The agent exited with code ${first.code} as it started`);
 		}
 		throw first.error;
 	}
@@ -94,11 +94,6 @@ export class AcpClient {
 
 	get pid(): number {
 		return this.#program.pid;
-	}
-
-	/** The end of what the agent wrote to stderr, to say why a request failed. */
-	get stderr(): string {
-		return this.#program.stderr;
 	}
 
 	/** Stops the program; no exit is told for it. */

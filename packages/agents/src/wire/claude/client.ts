@@ -5,7 +5,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
-import { AgentProgram } from "../process";
+import { AgentProgram, frameProblem, programEnvironment } from "../process";
 import {
 	type ClaudeContextUsage,
 	type ClaudeEffort,
@@ -65,11 +65,10 @@ export interface ClaudeFault {
 	problem: string;
 }
 
-/** The program ended; nothing follows. `stderr` is the end of what it wrote there. */
+/** The program ended; nothing follows. */
 export interface ClaudeExit {
 	type: "exit";
 	code: number;
-	stderr: string;
 }
 
 export type ClaudeEvent = ClaudeMessage | ClaudeFault | ClaudeExit;
@@ -176,7 +175,8 @@ export class ClaudeClient {
 						type: "image" as const,
 						source: { type: "base64" as const, media_type: image.mimeType, data: image.data },
 					})),
-					{ type: "text" as const, text: input.text },
+					// Pictures alone go without words.
+					...(input.text ? [{ type: "text" as const, text: input.text }] : []),
 				]
 			: input.text;
 		return this.#program.writeLine({
@@ -278,7 +278,7 @@ export class ClaudeClient {
 			for (const pending of this.#pending.values()) pending.reject(error);
 			this.#pending.clear();
 			for (const controller of this.#answering.values()) controller.abort();
-			this.#options.onEvent({ type: "exit", code, stderr: this.#program.stderr });
+			this.#options.onEvent({ type: "exit", code });
 		}
 	}
 
@@ -286,7 +286,7 @@ export class ClaudeClient {
 		switch (frame.type) {
 			case "control_response": {
 				const decoded = controlResponse(frame);
-				if (decoded instanceof type.errors) return this.#fault(frame, decoded.summary);
+				if (decoded instanceof type.errors) return this.#fault(frame, frameProblem(decoded));
 				const { response } = decoded;
 				const pending = this.#pending.get(response.request_id);
 				if (!pending) return;
@@ -297,22 +297,22 @@ export class ClaudeClient {
 			}
 			case "control_request": {
 				const decoded = controlRequest(frame);
-				if (decoded instanceof type.errors) return this.#fault(frame, decoded.summary);
+				if (decoded instanceof type.errors) return this.#fault(frame, frameProblem(decoded));
 				void this.#answer(decoded);
 				return;
 			}
 			case "control_cancel_request": {
 				const decoded = controlCancel(frame);
-				if (decoded instanceof type.errors) return this.#fault(frame, decoded.summary);
+				if (decoded instanceof type.errors) return this.#fault(frame, frameProblem(decoded));
 				this.#answering.get(decoded.request_id)?.abort();
 				return;
 			}
 			case "stream_event": {
 				const envelope = streamEnvelope(frame);
-				if (envelope instanceof type.errors) return this.#fault(frame, envelope.summary);
+				if (envelope instanceof type.errors) return this.#fault(frame, frameProblem(envelope));
 				if (!isKnownStreamEvent(envelope.event)) return;
 				const event = streamEvent(envelope.event);
-				if (event instanceof type.errors) return this.#fault(frame, event.summary);
+				if (event instanceof type.errors) return this.#fault(frame, frameProblem(event));
 				this.#options.onEvent({ ...envelope, event });
 				return;
 			}
@@ -325,7 +325,7 @@ export class ClaudeClient {
 			return;
 		}
 		const message = claudeMessage(frame);
-		if (message instanceof type.errors) return this.#fault(frame, message.summary);
+		if (message instanceof type.errors) return this.#fault(frame, frameProblem(message));
 		this.#options.onEvent(message);
 	}
 
@@ -371,8 +371,7 @@ export class ClaudeClient {
 	}
 
 	#exitError(): Error {
-		const stderr = this.#program.stderr;
-		return new Error(stderr ? `Claude Code ended: ${stderr.split("\n").at(-1)}` : "Claude Code ended");
+		return new Error("Claude Code ended");
 	}
 }
 
@@ -380,7 +379,7 @@ export class ClaudeClient {
 function decode<T>(schema: (data: unknown) => T | InstanceType<typeof type.errors>, data: unknown, what: string): T {
 	const decoded = schema(data);
 	if (decoded instanceof type.errors)
-		throw new Error(`Claude Code's ${what} did not read as expected: ${decoded.summary}`);
+		throw new Error(`Claude Code's ${what} did not read as expected: ${frameProblem(decoded)}`);
 	return decoded;
 }
 
@@ -412,7 +411,11 @@ function claudeArguments(options: ClaudeStartOptions): string[] {
 }
 
 function claudeEnvironment(options: ClaudeStartOptions): Record<string, string | undefined> {
-	const env: Record<string, string | undefined> = { ...(options.env ?? Bun.env) };
+	const env: Record<string, string | undefined> = programEnvironment(
+		options.cwd,
+		["CLAUDE_CODE_OAUTH_TOKEN"],
+		options.env,
+	);
 	for (const name of HOST_SESSION_VARIABLES) delete env[name];
 	if (options.configDir) env.CLAUDE_CONFIG_DIR = options.configDir;
 	if (options.fileCheckpoints) env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING = "true";
