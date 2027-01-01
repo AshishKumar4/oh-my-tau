@@ -74,9 +74,12 @@ class SessionProcess {
 		return String(told.file);
 	}
 
-	tell(command: { mishap: Mishap } | { end: true } | { open: true }): void {
-		this.#child.stdin.write(`${JSON.stringify(command)}\n`);
+	/** Tells the stand-in `command`; settles once it is done, before anything more goes on the socket. */
+	async tell(command: { mishap: Mishap } | { end: true } | { open: true }): Promise<void> {
+		const id = crypto.randomUUID();
+		this.#child.stdin.write(`${JSON.stringify({ ...command, id })}\n`);
 		this.#child.stdin.flush();
+		await this.line(line => line.told === id);
 	}
 
 	/** Kills the process at once, as a crash does: nothing of it runs on. */
@@ -128,7 +131,7 @@ describe("a session process killed while a message is on its way", () => {
 		const first = new SessionProcess();
 		const client = await first.client();
 		await client.call({ type: "follow" });
-		first.tell({ mishap: "hangs" });
+		await first.tell({ mishap: "hangs" });
 		await client.call({ type: "prompt", message: "First words", submission: "m1" });
 		await first.line(hung("m1"));
 		const file = await first.file();
@@ -168,7 +171,7 @@ describe("a session process killed while a message is on its way", () => {
 		const first = new SessionProcess({ standIn: { tellsNoInputs: true } });
 		const client = await first.client();
 		await client.call({ type: "follow" });
-		first.tell({ mishap: "hangs" });
+		await first.tell({ mishap: "hangs" });
 		await client.call({ type: "prompt", message: "Maybe arrived", submission: "m1" });
 		await first.line(hung("m1"));
 		const file = await first.file();
@@ -188,7 +191,7 @@ describe("a session process killed while a message is on its way", () => {
 		const first = new SessionProcess();
 		const client = await first.client();
 		await client.call({ type: "follow" });
-		first.tell({ mishap: "hangs" });
+		await first.tell({ mishap: "hangs" });
 		await client.call({ type: "prompt", message: "On its way", submission: "m1" });
 		await first.line(hung("m1"));
 		const file = await first.file();
@@ -199,7 +202,7 @@ describe("a session process killed while a message is on its way", () => {
 		const again = await second.client();
 		again.send({ id: "resend-1", type: "prompt", message: "On its way", submission: "m1" });
 		again.send({ id: "follow-1", type: "follow" });
-		second.tell({ open: true });
+		await second.tell({ open: true });
 		const resent = await again.next(answerTo("resend-1"));
 		await again.next(answerTo("follow-1"));
 		expect(resent.success).toBe(true);
@@ -214,8 +217,8 @@ describe("a session process killed while a message is on its way", () => {
 		await client.call({ type: "follow" });
 		await client.call({ type: "prompt", message: "continue", submission: "m1" });
 		await client.next(entryOf("m1"));
-		first.tell({ end: true });
-		first.tell({ mishap: "hangsBefore" });
+		await first.tell({ end: true });
+		await first.tell({ mishap: "hangsBefore" });
 		await client.call({ type: "prompt", message: "continue", submission: "m2" });
 		await first.line(hung("m2"));
 		const file = await first.file();
@@ -226,8 +229,8 @@ describe("a session process killed while a message is on its way", () => {
 		const again = await second.client();
 		await again.call({ type: "follow" });
 		await again.next(brings("m2"));
-		second.tell({ end: true });
-		second.tell({ mishap: "hangs" });
+		await second.tell({ end: true });
+		await second.tell({ mishap: "hangs" });
 		await again.call({ type: "prompt", message: "continue", submission: "m3" });
 		await second.line(hung("m3"));
 		await second.kill();

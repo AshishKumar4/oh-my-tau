@@ -25,6 +25,7 @@ import type {
 } from "../agent";
 import { codexLaunch } from "../accounts/codex";
 import { CodexClient, CodexError } from "../wire/codex/client";
+import { frameProblem } from "../wire/process";
 import { findCodex } from "../wire/codex/program";
 import {
 	type CodexItem,
@@ -157,11 +158,11 @@ export class CodexAgent implements Agent {
 			binary,
 			cwd: start.cwd,
 			home: start.home,
-			env: { ...Bun.env, ...launch.env },
+			env: launch.env,
 			args: launch.args,
 			onNotification: (method, params) => this.#notified(method, params),
 			onRequest: (method, params, id) => this.#requested(method, params, String(id)),
-			onExit: (code, stderr) => this.#exited(code, stderr),
+			onExit: code => this.#exited(code),
 		});
 	}
 
@@ -691,12 +692,12 @@ export class CodexAgent implements Agent {
 		this.#emit({ type: "turn_end", turn: turn.id, reason, error: error?.message });
 	}
 
-	#exited(code: number, stderr: string): void {
+	#exited(code: number): void {
 		for (const sent of this.#sent.values()) sent.taken.reject(new Error(`Codex ended (exit code ${code})`));
 		this.#sent.clear();
 		this.#asked.clear();
 		this.#turn = undefined;
-		this.#emit({ type: "exit", ...(code !== 0 && { error: stderr.split("\n").at(-1) || `Codex ended with exit code ${code}` }) });
+		this.#emit({ type: "exit", ...(code !== 0 && { error: `Codex ended with exit code ${code}` }) });
 	}
 
 	/** A request of Codex's for the user, answered once the user replies. */
@@ -704,7 +705,7 @@ export class CodexAgent implements Agent {
 		switch (method) {
 			case "item/commandExecution/requestApproval": {
 				const decoded = commandApproval(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				return this.#ask(
 					request,
 					{ type: "permission", request, call: decoded.itemId, action: "command", title: decoded.command ?? "a command", reason: decoded.reason ?? undefined },
@@ -713,14 +714,14 @@ export class CodexAgent implements Agent {
 			}
 			case "item/fileChange/requestApproval": {
 				const decoded = fileChangeApproval(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const files = this.#changes.get(decoded.itemId) ?? [];
 				const title = files.length > 0 ? files.join(", ") : (decoded.grantRoot ?? "files");
 				return this.#ask(request, { type: "permission", request, call: decoded.itemId, action: "edit", title, reason: decoded.reason ?? undefined }, decision);
 			}
 			case "item/permissions/requestApproval": {
 				const decoded = permissionsApproval(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const asked = [decoded.permissions.network ? "the network" : "", decoded.permissions.fileSystem ? "more of the file system" : ""].filter(Boolean);
 				return this.#ask(
 					request,
@@ -733,7 +734,7 @@ export class CodexAgent implements Agent {
 			}
 			case "item/tool/requestUserInput": {
 				const decoded = userInputRequest(params);
-				if (decoded instanceof type.errors) return Promise.reject(new Error(decoded.summary));
+				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const questions = decoded.questions.map(
 					(question): Question => ({
 						id: question.id,

@@ -5,8 +5,8 @@
  *
  * argv[2], as JSON: `{ cwd, sessionDir, file?, endpoint, store, standIn? }`. On stdin: `{ "mishap": … }` for the
  * next input sent, `{ "end": true }` to end the running turn, `{ "open": true }` to let a slow `open` answer.
- * On stdout: `{ "state": … }` each time the session tells its state, the first once it serves; `{ "hung": id }` when
- * a mishap left an input hanging.
+ * Each command carries an `id`, told back as `{ "told": id }` once it is done. On stdout: `{ "state": … }` each time
+ * the session tells its state, the first once it serves; `{ "hung": id }` when a mishap left an input hanging.
  */
 import { isRecord, readLines } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -47,6 +47,8 @@ void (async () => {
 		}
 		if (command.end === true) agent?.end();
 		if (command.open === true) opening.resolve();
+		// Done before the test sends anything more on the socket, which is another way in.
+		say({ told: command.id });
 	}
 })();
 
