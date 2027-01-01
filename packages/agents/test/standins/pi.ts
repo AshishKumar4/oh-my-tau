@@ -27,6 +27,31 @@ interface Saved {
 	abandoned: { id: string; parentId: string | null; type: string; message: object }[];
 	model: { provider: string; id: string };
 	thinking: string;
+	/** pi's: the last entry of its session file. */
+	leaf?: string;
+}
+
+/** pi's session file, as pi writes it: a header, then each message as it ended, on its branch. */
+const sessionFile = (id: string) => path.join(dir, `${id}.jsonl`);
+function keep(message: Record<string, unknown>) {
+	if (omp) return;
+	const file = sessionFile(session.id);
+	if (!fs.existsSync(file)) {
+		fs.mkdirSync(dir, { recursive: true });
+		const header = {
+			type: "session",
+			version: 3,
+			id: session.id,
+			timestamp: new Date().toISOString(),
+			cwd: process.cwd(),
+		};
+		fs.writeFileSync(file, `${JSON.stringify(header)}\n`);
+	}
+	const id = crypto.randomUUID().slice(0, 8);
+	const entry = { type: "message", id, parentId: session.leaf ?? null, timestamp: new Date().toISOString(), message };
+	fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+	session.leaf = id;
+	save(session);
 }
 
 const save = (saved: Saved) => {
@@ -126,6 +151,7 @@ const uiAnswers = new Map<string, (value: Record<string, unknown>) => void>();
 function addUser(text: string, images = 0) {
 	session.users.push({ entryId: crypto.randomUUID().slice(0, 8), text, images });
 	save(session);
+	keep({ role: "user", content: content(text, images) });
 	write({ type: "message_start", message: { role: "user", content: content(text, images) } });
 	write({ type: "message_end", message: { role: "user", content: content(text, images) } });
 }
@@ -136,16 +162,15 @@ function say(text: string, stopReason = "stop", errorMessage?: string) {
 	for (const piece of text.match(/.{1,5}/gs) ?? []) {
 		write({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: piece } });
 	}
-	write({
-		type: "message_end",
-		message: {
-			role: "assistant",
-			content: [{ type: "text", text }],
-			stopReason,
-			...(errorMessage && { errorMessage }),
-			usage: { input: 100, output: 20, cacheRead: 50, cacheWrite: 0, totalTokens: 170, cost: { total: 0.002 } },
-		},
-	});
+	const message = {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		stopReason,
+		...(errorMessage && { errorMessage }),
+		usage: { input: 100, output: 20, cacheRead: 50, cacheWrite: 0, totalTokens: 170, cost: { total: 0.002 } },
+	};
+	keep(message);
+	write({ type: "message_end", message });
 }
 
 async function next(): Promise<string | undefined> {
@@ -312,6 +337,7 @@ process.stdin.on("data", chunk => {
 					model: session.model,
 					thinkingLevel: session.thinking,
 					isStreaming: run !== undefined,
+					...(fs.existsSync(sessionFile(session.id)) && { sessionFile: sessionFile(session.id) }),
 				});
 				break;
 			case "set_model":

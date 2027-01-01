@@ -47,13 +47,17 @@ export class TurnLife {
 		return true;
 	}
 
-	/** The turn ends: told when it began, its prompt refused when it did not. True the one time it does. */
-	end(reason: TurnEndReason, error: string | undefined): boolean {
+	/**
+	 * The turn ends: told when it began, its prompt refused when it did not. True the one time it does. `cursor`: where
+	 * the program's saved conversation stands now.
+	 */
+	end(reason: TurnEndReason, error: string | undefined, cursor?: string): boolean {
 		if (this.#state === "over") return false;
 		const began = this.#state === "running";
 		this.#state = "over";
-		if (began) this.#emit({ type: "turn_end", turn: this.id, reason, ...(error && { error }) });
-		else this.#taken.reject(new Error(error ?? "The agent ended before it took the prompt"));
+		if (began) {
+			this.#emit({ type: "turn_end", turn: this.id, reason, ...(error && { error }), ...(cursor && { cursor }) });
+		} else this.#taken.reject(new Error(error ?? "The agent ended before it took the prompt"));
 		return true;
 	}
 }

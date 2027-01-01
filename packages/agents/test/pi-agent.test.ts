@@ -127,7 +127,7 @@ describe("pi as an agent over its RPC", () => {
 			contextTokens: 4200,
 			contextWindow: 128000,
 		});
-		expect(turn.at(-1)).toEqual({ type: "turn_end", turn: "1", reason: "done" });
+		expect(turn.at(-1)).toEqual({ type: "turn_end", turn: "1", reason: "done", cursor: expect.any(String) });
 
 		await run.agent.compact();
 		expect(await run.next(is("compaction"))).toEqual({ type: "compaction", phase: "start" });
@@ -229,13 +229,17 @@ describe("pi as an agent over its RPC", () => {
 		await using dir = await TempDir.create("@pi-agent-");
 		const first = await start(dir);
 		const { id } = await first.agent.open(undefined, SETTINGS);
+		const file = path.join(dir.path(), ".pi-sessions", `${id}.jsonl`);
 		for (const [number, words] of [
 			["1", "one"],
 			["2", "two"],
 			["3", "three"],
 		]) {
 			await first.agent.prompt({ id: number, text: words });
-			await first.turn();
+			// Each turn's end tells where pi's file stands: its answer, the file's last entry.
+			const end = (await first.turn()).at(-1);
+			const last = (await Bun.file(file).text()).trim().split("\n").at(-1);
+			expect(end).toMatchObject({ type: "turn_end", cursor: JSON.parse(last ?? "{}").id });
 		}
 		const copy = await first.agent.fork(id, "2");
 		await first.agent.close();

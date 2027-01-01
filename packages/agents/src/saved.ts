@@ -6,18 +6,20 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { agentTranscripts } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AgentEvent, AgentKind } from "./agent";
-import { claudeHistory, claudeLink } from "./agents/claude-translate";
+import { claudeHistory, claudeLink, claudeStep } from "./agents/claude-translate";
 import { CodexAgent } from "./agents/codex";
-import { piHistory, piLink } from "./agents/pi";
-import { jsonRecords, type Link, type TimedEvent } from "./history";
+import { piHistory, piLink, piStep } from "./agents/pi";
+import { ends, jsonRecords, records, standing, type TimedEvent, WentBack } from "./history";
 import { Steps } from "./session/steps";
 import { findCodex } from "./wire/codex/program";
+import { LINE_ENTRY, readRecord } from "./session/line";
 import { AGENT_SESSION_ENTRY, type AgentSessionRecord } from "./session/session";
 import { transcriptFile, typedMessage } from "./agents/claude-transcript";
 import { piSessionsDir } from "./wire/pi/program";
@@ -49,16 +51,14 @@ export interface SavedSource {
 	/** The conversation of the program's id `id`, when it keeps one. */
 	find(id: string): Promise<SavedConversation | undefined>;
 	/**
-	 * The conversation of the program's id `id` as its agent tells its turns; `after`: an earlier reading's cursor, or
-	 * {@link cursor}'s. It throws when `after` is no longer on the conversation's branch: the program went back.
+	 * The conversation of the program's id `id` as its agent tells its turns, a turn still running at its end without
+	 * its `turn_end`; `after`: an earlier reading's cursor, or {@link cursor}'s. It throws {@link WentBack} when `after` is
+	 * no longer on the conversation's branch.
 	 */
 	history(id: string, cwd: string, after?: string): AsyncIterable<TimedEvent>;
 	/** Where the conversation of the program's id `id` stands now: the cursor a reading of all of it would end at. */
 	cursor(id: string, cwd: string): Promise<string | undefined>;
 }
-
-/** How much of a conversation file's start and of its end is read to list it. */
-const WINDOW = 64 * 1024;
 
 function firstLine(text: string | undefined): string | undefined {
 	const line = text
@@ -118,47 +118,21 @@ async function rows(
 }
 
 /** The records of a JSONL file's start and of its end, whole lines only; the same record is not read twice. */
-/** The id of the last record `link` links: from the file's ends, or all of it when they hold none. */
-async function lastLinked(file: string, link: Link): Promise<string | undefined> {
+/** The turn a Codex rollout's record tells ended (it finished, or was stopped). */
+function codexTurnEnded(record: Record<string, unknown>): string | undefined {
+	const said = record.type === "event_msg" && isRecord(record.payload) ? record.payload : undefined;
+	const ended = said?.type === "task_complete" || said?.type === "turn_aborted";
+	return ended && typeof said.turn_id === "string" ? said.turn_id : undefined;
+}
+
+/** Where a Codex rollout stands: its last turn that ended. Read from the file's end; all of it when that tells none. */
+async function codexStanding(file: string): Promise<string | undefined> {
 	const { head, tail } = await ends(file);
-	const near = [...head, ...tail].findLast(record => link(record) !== undefined);
-	if (near) return link(near)?.id;
+	const near = [...head, ...tail].findLast(record => codexTurnEnded(record) !== undefined);
+	if (near) return codexTurnEnded(near);
 	let last: string | undefined;
-	for await (const record of jsonRecords(file)) last = link(record)?.id ?? last;
+	for await (const record of jsonRecords(file)) last = codexTurnEnded(record) ?? last;
 	return last;
-}
-
-async function ends(file: string): Promise<{ head: Record<string, unknown>[]; tail: Record<string, unknown>[] }> {
-	const handle = await fs.open(file);
-	try {
-		const { size } = await handle.stat();
-		const head = Buffer.alloc(Math.min(size, WINDOW));
-		await handle.read(head, 0, head.length, 0);
-		const tailStart = Math.max(head.length, size - WINDOW);
-		const tail = Buffer.alloc(size - tailStart);
-		await handle.read(tail, 0, tail.length, tailStart);
-		const headLines = head.toString("utf8").split("\n");
-		// A window's cut line is no record: the head's last when the file goes on, the tail's first when it starts within.
-		if (head.length < size) headLines.pop();
-		const tailLines = tail.toString("utf8").split("\n");
-		if (tailStart > head.length) tailLines.shift();
-		return { head: records(headLines), tail: records(tailLines) };
-	} finally {
-		await handle.close();
-	}
-}
-
-function records(lines: readonly string[]): Record<string, unknown>[] {
-	return lines.flatMap(line => {
-		if (!line.trim()) return [];
-		try {
-			const value: unknown = JSON.parse(line);
-			return isRecord(value) ? [value] : [];
-		} catch {
-			// The program is writing that line now.
-			return [];
-		}
-	});
 }
 
 function timeOf(value: unknown): number | undefined {
@@ -254,7 +228,7 @@ export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.hom
 		async cursor(id, cwd) {
 			const file = await transcriptFile(root, cwd, id);
 			if (!file) throw new Error(`Claude Code keeps no conversation ${id}`);
-			return lastLinked(file, claudeLink);
+			return standing(file, claudeLink, claudeStep);
 		},
 	};
 }
@@ -298,32 +272,55 @@ async function codexRow(
 	modified: number,
 	names: Map<string, string>,
 ): Promise<SavedConversation | undefined> {
-	const { head } = await ends(file);
-	const meta = head[0];
-	const payload = meta?.type === "session_meta" && isRecord(meta.payload) ? meta.payload : undefined;
-	if (typeof payload?.id !== "string" || typeof payload.cwd !== "string") return undefined;
-	// A thread another program ran: `codex exec`, Codex as an MCP server, a subagent of another thread.
-	if (payload.source === "exec" || payload.source === "mcp" || isRecord(payload.source)) return undefined;
-	let first: string | undefined;
-	for (const record of head) {
-		const said = isRecord(record.payload) ? record.payload : undefined;
-		if (record.type === "event_msg" && said?.type === "user_message" && typeof said.message === "string") {
-			first = said.message;
-			break;
-		}
+	const records = jsonRecords(file);
+	try {
+		const { value: meta } = await records.next();
+		const payload = meta?.type === "session_meta" && isRecord(meta.payload) ? meta.payload : undefined;
+		if (typeof payload?.id !== "string" || typeof payload.cwd !== "string") return undefined;
+		// A thread another program ran: `codex exec`, Codex as an MCP server, a subagent of another thread.
+		if (payload.source === "exec" || payload.source === "mcp" || isRecord(payload.source)) return undefined;
+		const created = timeOf(payload.timestamp);
+		return row(
+			"codex",
+			{
+				id: payload.id,
+				cwd: payload.cwd,
+				title: names.get(payload.id),
+				first: await codexFirst(records),
+				...(created !== undefined && { created }),
+			},
+			modified,
+		);
+	} finally {
+		await records.return(undefined);
 	}
-	const created = timeOf(payload.timestamp);
-	return row(
-		"codex",
-		{
-			id: payload.id,
-			cwd: payload.cwd,
-			title: names.get(payload.id),
-			first,
-			...(created !== undefined && { created }),
-		},
-		modified,
-	);
+}
+
+const codexText = type({ type: "'text'", text: "string" });
+
+/**
+ * The first message the user typed, of a Codex rollout's records: the CLI's `user_message` event, or the app server's
+ * completed `UserMessage` item. Read up to the model's first answer: it comes before that, when at all.
+ */
+async function codexFirst(records: AsyncGenerator<Record<string, unknown>>): Promise<string | undefined> {
+	for await (const record of records) {
+		const said = isRecord(record.payload) ? record.payload : undefined;
+		if (!said) continue;
+		if (record.type === "event_msg" && said.type === "user_message" && typeof said.message === "string") {
+			return said.message;
+		}
+		const item = said.type === "item_completed" && isRecord(said.item) ? said.item : undefined;
+		if (record.type === "event_msg" && item?.type === "UserMessage" && Array.isArray(item.content)) {
+			return item.content
+				.flatMap(part => {
+					const words = codexText(part);
+					return words instanceof type.errors ? [] : [words.text];
+				})
+				.join("");
+		}
+		if (record.type === "response_item" && said.type === "message" && said.role === "assistant") return undefined;
+	}
+	return undefined;
 }
 
 /** Codex's rollouts: `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`, and the archived ones. */
@@ -365,10 +362,9 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 		},
 		async *history(id, cwd, after) {
 			const told = await codexThread(root, id, cwd);
-			if (after !== undefined && !told.some(({ event }) => event.type === "turn_end" && event.turn === after)) {
-				throw new Error("Codex's thread went back before what Omoi took of it");
-			}
-			// A turn is read whole: the cursor is the last turn read, and a later reading goes on after it.
+			const ended = new Set(told.flatMap(({ event }) => (event.type === "turn_end" ? [event.turn] : [])));
+			if (after !== undefined && !ended.has(after)) throw new WentBack("Codex");
+			// The cursor is a turn that ended: a later reading goes on after it. A turn still running has none.
 			let turn = "";
 			let reached = after === undefined;
 			for (const { at, event } of told) {
@@ -377,13 +373,13 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 					reached = event.type === "turn_end" && event.turn === after;
 					continue;
 				}
-				yield { at, event, cursor: turn };
+				yield { at, event, ...(ended.has(turn) && { cursor: turn }) };
 			}
 		},
-		async cursor(id, cwd) {
-			let turn: string | undefined;
-			for (const { event } of await codexThread(root, id, cwd)) if (event.type === "turn_start") turn = event.turn;
-			return turn;
+		async cursor(id) {
+			const file = (await codexRollouts(root)).find(rollout => rolloutId(rollout) === id);
+			if (!file) throw new Error(`Codex keeps no thread ${id}`);
+			return codexStanding(file);
 		},
 	};
 }
@@ -457,12 +453,17 @@ export function piSaved(sessions = piSessionsDir()): SavedSource {
 		async cursor(id) {
 			const [file] = await files(name => piId(name) === id);
 			if (!file) throw new Error(`pi keeps no conversation ${id}`);
-			return lastLinked(file, piLink);
+			return standing(file, piLink, piStep);
 		},
 	};
 }
 
 const SOURCES = (): SavedSource[] => [claudeSaved(), codexSaved(), piSaved()];
+
+/** Where Omoi reads the saved conversations of the agent `kind` from, in the program's own folders. */
+export function savedSource(kind: AgentKind): SavedSource | undefined {
+	return SOURCES().find(source => source.agent === kind);
+}
 
 /** What a transcript of ours told of the conversations it went on with, while the file stays the same. */
 const oursByFile = new Map<string, { modified: number; conversations: readonly string[] }>();
@@ -543,9 +544,6 @@ export async function savedConversation(
 	return undefined;
 }
 
-/** The entry that tells what of a program's conversation a transcript of ours holds: where a next import goes on. */
-export const AGENT_IMPORT_ENTRY = "agent-import";
-
 /** The transcript of ours of id `sessionId`, in whichever project folder of `root` it lies. */
 async function transcriptOf(root: string, sessionId: string): Promise<string | undefined> {
 	for (const folder of await entries(root)) {
@@ -556,23 +554,29 @@ async function transcriptOf(root: string, sessionId: string): Promise<string | u
 	return undefined;
 }
 
-/** What the last import into a transcript read to; undefined when no import made it. */
-function lastImport(manager: SessionManager): { through?: string } | undefined {
-	const entries = manager.getEntriesView();
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry?.type !== "custom" || entry.customType !== AGENT_IMPORT_ENTRY || !isRecord(entry.data)) continue;
-		return typeof entry.data.through === "string" ? { through: entry.data.through } : {};
+/**
+ * The entries of `ids` in the transcript `file` at their message's time: the session stamps an entry with the time it
+ * writes it, and an imported one was said long before.
+ */
+async function stampAsSaid(file: string, ids: ReadonlySet<string>): Promise<void> {
+	const stamped: string[] = [];
+	for await (const entry of jsonRecords(file)) {
+		const { message } = entry;
+		const said = isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : undefined;
+		const ours = typeof entry.id === "string" && ids.has(entry.id);
+		stamped.push(
+			JSON.stringify(ours && said !== undefined ? { ...entry, timestamp: new Date(said).toISOString() } : entry),
+		);
 	}
-	return undefined;
+	await Bun.write(file, `${stamped.join("\n")}\n`);
 }
 
 /**
  * Makes a program's saved conversation a session of ours, to go on with in its agent: a transcript in the agent's
- * transcripts (`agentTranscripts`) holding its past turns as the session writes an agent's turns, each at the time it
- * happened, and the record that names the conversation, so the session opens that one. Its id is the conversation's
- * `sessionId`. Asked again, it adds what the program kept since. The transcript is written beside and moved in
- * whole: a cut in the middle leaves none or the one before.
+ * transcripts (`agentTranscripts`) holding its whole turns as the session writes an agent's turns, each at the time
+ * it happened, the record that names the conversation, so the session opens that one, and the record of where it read
+ * to, so the session reads on from there. Its id is the conversation's `sessionId`; a transcript of that id already
+ * there is left as it is. The transcript is written beside and moved in whole: a cut in the middle leaves none.
  */
 export async function importConversation(
 	saved: SavedConversation,
@@ -581,56 +585,45 @@ export async function importConversation(
 	const source = (options.sources ?? SOURCES()).find(candidate => candidate.agent === saved.agent);
 	if (!source) throw new Error(`Omoi reads no conversations of ${saved.agent}`);
 	const root = options.root ?? agentTranscripts(saved.agent);
+	if (await transcriptOf(root, saved.sessionId)) return saved.sessionId;
 	const storage = new FileSessionStorage();
-	const existing = await transcriptOf(root, saved.sessionId);
-	const dir = existing ? path.dirname(existing) : await computeDefaultSessionDirAsync(saved.cwd, storage, root);
+	const dir = await computeDefaultSessionDirAsync(saved.cwd, storage, root);
 	await fs.mkdir(dir, { recursive: true });
 	const stage = await fs.mkdtemp(path.join(dir, ".import-"));
 	try {
-		let manager: SessionManager;
-		let after: string | undefined;
-		if (existing) {
-			const staged = path.join(stage, path.basename(existing));
-			await fs.copyFile(existing, staged);
-			manager = await SessionManager.open(staged, stage, storage, { throwIfMissing: true });
-			const imported = lastImport(manager);
-			// A session of ours that was no import has nothing to take from the program.
-			if (!imported) {
-				await manager.close();
-				return saved.sessionId;
-			}
-			after = imported.through;
-		} else {
-			manager = SessionManager.create(saved.cwd, stage, storage, { sessionId: saved.sessionId });
-			const record: AgentSessionRecord = { agent: saved.agent, conversation: saved.id };
-			manager.appendCustomEntry(AGENT_SESSION_ENTRY, record);
-			if (saved.title) await manager.setSessionName(saved.title);
-		}
+		const manager = SessionManager.create(saved.cwd, stage, storage, { sessionId: saved.sessionId });
+		const record: AgentSessionRecord = { agent: saved.agent, conversation: saved.id };
+		manager.appendCustomEntry(AGENT_SESSION_ENTRY, record);
+		if (saved.title) await manager.setSessionName(saved.title);
 		let time = saved.created;
-		let through = after;
+		let through: string | undefined;
+		const imported = new Set<string>();
 		const steps = new Steps(
-			{ append: message => manager.appendMessage(message), emit: () => {}, streaming: () => {} },
+			{ append: message => imported.add(manager.appendMessage(message)), emit: () => {}, streaming: () => {} },
 			() => ({ provider: saved.agent, model: saved.agent }),
 			() => time,
 		);
-		for await (const { at, event, cursor } of source.history(saved.id, saved.cwd, after)) {
-			time = at;
-			steps.write(event);
-			through = cursor;
+		// Whole turns only: a turn still running at the end comes with the session's next reading.
+		let turn: TimedEvent[] = [];
+		for await (const told of source.history(saved.id, saved.cwd)) {
+			turn.push(told);
+			if (told.event.type !== "turn_end") continue;
+			for (const { at, event } of turn) {
+				time = at;
+				steps.write(event);
+			}
+			turn = [];
+			through = told.cursor ?? through;
 		}
-		if (existing && through === after) {
-			await manager.close();
-			return saved.sessionId;
-		}
-		manager.appendCustomEntry(AGENT_IMPORT_ENTRY, {
-			conversation: saved.id,
-			...(through !== undefined && { through }),
-		});
+		if (through !== undefined) manager.appendCustomEntry(LINE_ENTRY, readRecord(through));
+		// A conversation with no whole turn yet is a session too.
+		await manager.ensureOnDisk();
 		await manager.flush();
 		const file = manager.getSessionFile();
 		await manager.close();
 		if (!file) throw new Error("The imported conversation was not written");
-		await fs.rename(file, existing ?? path.join(dir, path.basename(file)));
+		await stampAsSaid(file, imported);
+		await fs.rename(file, path.join(dir, path.basename(file)));
 		return saved.sessionId;
 	} finally {
 		await fs.rm(stage, { recursive: true, force: true });

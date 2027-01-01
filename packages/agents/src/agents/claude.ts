@@ -6,6 +6,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type {
 	Agent,
 	AgentCapabilities,
@@ -172,6 +173,11 @@ interface Turn {
 	/** What ended it, once known: a limit, a sign-out. */
 	reason?: TurnEndReason;
 	error?: string;
+	/**
+	 * Its last message in Claude's transcript: the typed one, then each answer and each call's results, which Claude
+	 * tells with the uuid of their record (as `claudeStep` counts them).
+	 */
+	cursor?: string;
 }
 
 class ClaudeAgent implements Agent {
@@ -808,7 +814,7 @@ class ClaudeAgent implements Agent {
 					this.#turn = { id: this.#quiet.shift() ?? crypto.randomUUID(), quiet: true };
 				} else if (!this.#turn) {
 					const first = this.#pending.keys().next();
-					this.#turn = { id: first.done ? crypto.randomUUID() : first.value };
+					this.#turn = first.done ? { id: crypto.randomUUID() } : { id: first.value, cursor: first.value };
 					this.#emit({ type: "turn_start", turn: this.#turn.id });
 					// Claude starts a turn for the oldest message it holds.
 					if (!first.done) this.#settle(first.value, true);
@@ -896,6 +902,7 @@ class ClaudeAgent implements Agent {
 	#assistant(message: Extract<ClaudeMessage, { type: "assistant" }>): void {
 		this.#taken(message.user_message_uuids);
 		const subagent = message.parent_tool_use_id ?? undefined;
+		if (this.#turn && !subagent && message.uuid) this.#turn.cursor = message.uuid;
 		const streamed = message.message.id !== undefined && this.#streamed.has(message.message.id);
 		const said = textOf(message.message.content);
 		if (message.error === "authentication_failed" || message.error === "oauth_org_not_allowed") {
@@ -915,6 +922,9 @@ class ClaudeAgent implements Agent {
 	}
 
 	#results(message: Extract<ClaudeMessage, { type: "user" }>): void {
+		const { content } = message.message;
+		const results = Array.isArray(content) && content.some(block => isRecord(block) && block.type === "tool_result");
+		if (this.#turn && !message.parent_tool_use_id && message.uuid && results) this.#turn.cursor = message.uuid;
 		this.#translate.results(
 			message.message.content,
 			message.tool_use_result,
@@ -941,7 +951,13 @@ class ClaudeAgent implements Agent {
 		}
 		this.#streamed.clear();
 		this.#translate.endTurn();
-		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
+		this.#emit({
+			type: "turn_end",
+			turn: turn.id,
+			reason,
+			...(error && { error }),
+			...(turn.cursor && { cursor: turn.cursor }),
+		});
 		const next = this.#nextSettings;
 		this.#nextSettings = undefined;
 		if (next) {

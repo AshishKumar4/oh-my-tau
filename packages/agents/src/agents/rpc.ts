@@ -68,6 +68,8 @@ export interface RpcAgentSpec {
 	readonly subagents: boolean;
 	/** How it runs on Omoi Agent's accounts; on its own sign-in only without. */
 	readonly accounts?: RpcAccounts;
+	/** Where its saved conversation, the file `sessionFile`, stands once a turn ended; none where Omoi reads none of it. */
+	cursor?(sessionFile: string): Promise<string | undefined>;
 }
 
 /** How a program runs on the access tokens of Omoi Agent's accounts in place of its own sign-in. */
@@ -909,8 +911,10 @@ class RpcAgent implements Agent {
 
 	/** Ends the turn with what the conversation fills now; `reason` and `error` override what the replies told. */
 	async #settle(turn: Turn, reason: TurnEndReason | undefined, error: string | undefined): Promise<void> {
+		let cursor: string | undefined;
 		try {
-			const usage = decode(piStats, await this.#open().request({ type: "get_session_stats" }), "stats").contextUsage;
+			const client = this.#open();
+			const usage = decode(piStats, await client.request({ type: "get_session_stats" }), "stats").contextUsage;
 			if (usage) {
 				this.#emit({
 					type: "usage",
@@ -918,6 +922,10 @@ class RpcAgent implements Agent {
 					contextWindow: usage.contextWindow,
 				});
 			}
+			// It wrote the turn's entries as they came: its file holds the whole turn now.
+			const file =
+				this.#spec.cursor && decode(piState, await client.request({ type: "get_state" }), "state").sessionFile;
+			if (file && this.#spec.cursor) cursor = await this.#spec.cursor(file);
 		} finally {
 			// The turn ends whatever the stats did. Steers it did not take answer no, once the agent holds none of them.
 			const left = this.#steers.splice(0);
@@ -925,12 +933,12 @@ class RpcAgent implements Agent {
 				if (left.length > 0 && this.#client) await this.#spec.dropQueue(this.#client);
 			} finally {
 				for (const steer of left) steer.resolve(false);
-				this.#endTurn(turn.stopping ? "stopped" : (turn.reason ?? reason ?? "done"), error ?? turn.error);
+				this.#endTurn(turn.stopping ? "stopped" : (turn.reason ?? reason ?? "done"), error ?? turn.error, cursor);
 			}
 		}
 	}
 
-	#endTurn(reason: TurnEndReason, error: string | undefined): void {
+	#endTurn(reason: TurnEndReason, error: string | undefined, cursor?: string): void {
 		const turn = this.#turn;
 		if (!turn) return;
 		this.#turn = undefined;
@@ -942,6 +950,7 @@ class RpcAgent implements Agent {
 		turn.life.end(
 			reason,
 			error ?? (turn.life.running ? undefined : `${this.#spec.name} ended before it took the prompt`),
+			cursor,
 		);
 	}
 }

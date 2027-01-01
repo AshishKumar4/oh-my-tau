@@ -87,10 +87,18 @@ let model = flag("--model") ?? "claude-standin-1";
 let effort = flag("--effort") ?? "medium";
 let mode = flag("--permission-mode") ?? "default";
 
-const write = (frame: Record<string, unknown>) => {
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+const write = (told: Record<string, unknown>) => {
+	// As Claude: an answer's message tells why it stopped, at a call or at its end.
+	const said = told.type === "assistant" && isRecord(told.message) ? told.message : undefined;
+	const calls =
+		Array.isArray(said?.content) && said.content.some(block => isRecord(block) && block.type === "tool_use");
+	const frame = said ? { ...told, message: { stop_reason: calls ? "tool_use" : "end_turn", ...said } } : told;
 	process.stdout.write(`${JSON.stringify(frame)}\n`);
-	// As Claude: each message it tells is kept in the transcript too, a tool's result with what the tool told; a
-	// subagent's go to a transcript of its own.
+	// Each message it tells is kept in the transcript too, a tool's result with what the tool told; a subagent's go to
+	// a transcript of its own.
 	const message = frame.message;
 	if ((frame.type !== "assistant" && frame.type !== "user") || typeof frame.uuid !== "string") return;
 	if (typeof message !== "object" || message === null || frame.parent_tool_use_id) return;

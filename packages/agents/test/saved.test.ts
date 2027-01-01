@@ -5,8 +5,9 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentEvent } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { WentBack } from "../src/history";
+import { lastRead } from "../src/session/line";
 import {
-	AGENT_IMPORT_ENTRY,
 	claudeSaved,
 	codexSaved,
 	conversationsOfOurs,
@@ -20,18 +21,25 @@ import { standinProgram } from "./standins/launch";
 
 const YOLO = { mode: { approval: "yolo" as const, plan: false } };
 
+/** The one project folder of Claude's config folder `home`. */
+async function projectOf(home: string): Promise<string> {
+	const [project] = await fs.readdir(path.join(home, "projects"));
+	if (!project) throw new Error("Claude kept no project");
+	return project;
+}
+
 /** Runs Claude Code's stand-in on the config folder `home` until its turn for `text` ends. */
 async function claudeTurn(dir: TempDir, home: string, conversation: string | undefined, text: string) {
 	// Claude Code's own sign-in, as the stand-in keeps it.
 	await Bun.write(path.join(home, "standin-account"), "ada@example.com");
-	const ended = Promise.withResolvers<void>();
+	const ended = Promise.withResolvers<string | undefined>();
 	const inputs: string[] = [];
 	const agent = await claudeAgent(
 		{
 			cwd: dir.path(),
 			home,
 			onEvent: (event: AgentEvent) => {
-				if (event.type === "turn_end") ended.resolve();
+				if (event.type === "turn_end") ended.resolve(event.cursor);
 			},
 		},
 		await standinProgram(dir.path(), "claude"),
@@ -40,9 +48,9 @@ async function claudeTurn(dir: TempDir, home: string, conversation: string | und
 	const opened = await agent.open(conversation, YOLO);
 	for (const input of opened.inputs ?? []) inputs.push(input.text);
 	await agent.prompt({ id: crypto.randomUUID(), text });
-	await ended.promise;
+	const cursor = await ended.promise;
 	await agent.close();
-	return { id: opened.id, inputs };
+	return { id: opened.id, inputs, cursor };
 }
 
 describe("conversations the programs keep", () => {
@@ -199,85 +207,109 @@ describe("conversations the programs keep", () => {
 		).toEqual([]);
 	});
 
-	it("makes a Claude conversation a session of ours with its past turns as the session writes them, and adds what came after", async () => {
+	it("makes a Claude conversation a session of ours with its whole turns as the session writes them, and reads on after them", async () => {
 		await using dir = await TempDir.create("@saved-");
 		const home = dir.join("claude-home");
 		await fs.mkdir(home, { recursive: true });
 		await Bun.write(dir.join("a.txt"), "one\n");
-		await claudeTurn(dir, home, undefined, "work");
+		const worked = await claudeTurn(dir, home, undefined, "work");
 		const [row] = await claudeSaved(home).list(10);
 		if (!row) throw new Error("No conversation listed");
 		const root = dir.join("ours");
-		const sources = [claudeSaved(home)];
-		expect(await importConversation(row, { root, sources })).toBe(row.sessionId);
+		const source = claudeSaved(home);
+		// Where the live turn's end, the file's end and a reading of it all stand, they agree.
+		expect(worked.cursor).toBeString();
+		expect(await source.cursor(row.id, row.cwd)).toBe(worked.cursor);
+		expect((await Array.fromAsync(source.history(row.id, row.cwd))).at(-1)?.cursor).toBe(worked.cursor);
+		expect(await importConversation(row, { root, sources: [source] })).toBe(row.sessionId);
 
-		const read = async () => {
-			const [file] = await Array.fromAsync(new Bun.Glob(`*/*_${row.sessionId}.jsonl`).scan(root));
-			if (!file) throw new Error("No transcript");
-			const manager = await SessionManager.open(path.join(root, file), path.dirname(path.join(root, file)));
-			const entries = manager.getEntries();
-			await manager.close();
-			return { file: path.join(root, file), entries };
-		};
-		const first = await read();
-		const kinds = first.entries.map(entry =>
+		const [name] = await Array.fromAsync(new Bun.Glob(`*/*_${row.sessionId}.jsonl`).scan(root));
+		if (!name) throw new Error("No transcript");
+		const file = path.join(root, name);
+		const manager = await SessionManager.open(file, path.dirname(file));
+		const entries = manager.getEntries();
+		await manager.close();
+		const kinds = entries.map(entry =>
 			entry.type === "message" ? `${entry.message.role}` : entry.type === "custom" ? entry.customType : entry.type,
 		);
 		expect(kinds[0]).toBe("agent-session");
-		expect(kinds.at(-1)).toBe(AGENT_IMPORT_ENTRY);
-		const record = first.entries.find(entry => entry.type === "custom" && entry.customType === "agent-session");
+		const record = entries.find(entry => entry.type === "custom" && entry.customType === "agent-session");
 		expect(record?.type === "custom" && record.data).toEqual({ agent: "claude", conversation: row.id });
-		const messages = first.entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-		// The user's message at the time Claude kept it.
-		expect(messages[0]).toMatchObject({ role: "user", content: "work" });
-		const calls = messages.flatMap(message =>
+		// The session reads on from where the import read to.
+		expect(lastRead(entries)).toBe(worked.cursor);
+		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry] : []));
+		// The user's message, its entry too, at the time Claude kept it.
+		const kept = (await Bun.file(path.join(home, "projects", await projectOf(home), `${row.id}.jsonl`)).text())
+			.split("\n")
+			.flatMap(line => (line.includes('"content":"work"') ? [JSON.parse(line).timestamp] : []));
+		expect(messages[0]).toMatchObject({ timestamp: kept[0], message: { role: "user", content: "work" } });
+		expect(messages[0]?.message.timestamp).toBe(Date.parse(kept[0]));
+		const calls = messages.flatMap(({ message }) =>
 			message.role === "assistant"
 				? message.content.flatMap(block => (block.type === "toolCall" ? [block.name] : []))
 				: [],
 		);
 		expect(calls).toEqual(["bash", "edit"]);
-		const edited = messages.find(message => message.role === "toolResult" && message.toolName === "edit");
-		expect(edited?.role === "toolResult" && edited.details).toMatchObject({ perFileResults: [{ path: "a.txt" }] });
+		const edited = messages.find(({ message }) => message.role === "toolResult" && message.toolName === "edit");
+		expect(edited?.message.role === "toolResult" && edited.message.details).toMatchObject({
+			perFileResults: [{ path: "a.txt" }],
+		});
 		expect(await Array.fromAsync(new Bun.Glob("*/.import-*").scan({ cwd: root, onlyFiles: false }))).toEqual([]);
 
-		// What came after is added, nothing twice; asked with nothing new, the transcript stays as it is.
-		await claudeTurn(dir, home, row.id, "go on");
-		expect(await importConversation(row, { root, sources })).toBe(row.sessionId);
-		const second = await read();
-		const typed = second.entries.flatMap(entry =>
-			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+		// A transcript already there is left as it is: the session reads on itself.
+		const went = await claudeTurn(dir, home, row.id, "go on");
+		const before = await Bun.file(file).text();
+		expect(await importConversation(row, { root, sources: [source] })).toBe(row.sessionId);
+		expect(await Bun.file(file).text()).toBe(before);
+		const since = await Array.fromAsync(source.history(row.id, row.cwd, worked.cursor));
+		expect(since.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : []))).toEqual(["go on"]);
+		expect(since.at(-1)).toMatchObject({ event: { type: "turn_end" }, cursor: went.cursor });
+		expect(await Array.fromAsync(source.history(row.id, row.cwd, went.cursor))).toEqual([]);
+		await expect(Array.fromAsync(source.history(row.id, row.cwd, "gone"))).rejects.toBeInstanceOf(WentBack);
+
+		// A turn still running comes without its end and without a cursor, and the file stands where its last whole turn
+		// ended.
+		const transcript = path.join(home, "projects", await projectOf(home), `${row.id}.jsonl`);
+		const line = (fields: Record<string, unknown>) =>
+			`${JSON.stringify({ sessionId: row.id, cwd: row.cwd, ...fields })}\n`;
+		const typed = crypto.randomUUID();
+		await fs.appendFile(
+			transcript,
+			line({ type: "user", uuid: typed, parentUuid: went.cursor, message: { role: "user", content: "half" } }),
 		);
-		expect(typed).toEqual(["work", "go on"]);
-		const before = await Bun.file(second.file).text();
-		await importConversation(row, { root, sources });
-		expect(await Bun.file(second.file).text()).toBe(before);
+		const running = await Array.fromAsync(source.history(row.id, row.cwd, went.cursor));
+		expect(running.map(({ event }) => event.type)).toEqual(["turn_start", "user_message"]);
+		expect(running.some(told => told.cursor !== undefined)).toBe(false);
+		expect(await source.cursor(row.id, row.cwd)).toBe(went.cursor);
+		const answer = crypto.randomUUID();
+		await fs.appendFile(
+			transcript,
+			line({
+				type: "assistant",
+				uuid: answer,
+				parentUuid: typed,
+				message: { role: "assistant", content: [{ type: "text", text: "Whole." }], stop_reason: "end_turn" },
+			}),
+		);
+		const whole = await Array.fromAsync(source.history(row.id, row.cwd, went.cursor));
+		expect(whole.map(({ event }) => event.type)).toEqual(["turn_start", "user_message", "text", "turn_end"]);
+		expect(await source.cursor(row.id, row.cwd)).toBe(answer);
 
-		// Where the conversation stands: a reading from there takes only what comes after; one from a record no longer on
-		// its branch is refused.
-		const source = sources[0]!;
-		const standing = await source.cursor(row.id, row.cwd);
-		const all = await Array.fromAsync(source.history(row.id, row.cwd));
-		expect(standing).toBe(all.at(-1)?.cursor);
-		expect(await Array.fromAsync(source.history(row.id, row.cwd, standing))).toEqual([]);
-		await expect(Array.fromAsync(source.history(row.id, row.cwd, "gone"))).rejects.toThrow("went back");
-
-		// A reading cut in the middle leaves the transcript as it was.
-		await claudeTurn(dir, home, row.id, "more");
-		const since = await Array.fromAsync(source.history(row.id, row.cwd, standing));
-		expect(since.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : []))).toEqual(["more"]);
-		expect(since.at(-1)?.event.type).toBe("turn_end");
+		// A reading cut in the middle leaves no transcript.
 		const broken: SavedSource = {
-			...sources[0]!,
+			...source,
 			async *history(id, cwd, after) {
-				for await (const told of sources[0]!.history(id, cwd, after)) {
+				for await (const told of source.history(id, cwd, after)) {
 					yield told;
 					throw new Error("cut");
 				}
 			},
 		};
-		await expect(importConversation(row, { root, sources: [broken] })).rejects.toThrow("cut");
-		expect(await Bun.file(second.file).text()).toBe(before);
-		expect(await Array.fromAsync(new Bun.Glob("*/.import-*").scan({ cwd: root, onlyFiles: false }))).toEqual([]);
+		const other = dir.join("other");
+		await expect(importConversation(row, { root: other, sources: [broken] })).rejects.toThrow("cut");
+		expect(await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: other, onlyFiles: false }))).toEqual([
+			path.basename(path.dirname(file)),
+		]);
 	});
 
 	it("makes a pi conversation a session of ours: its pictures, its calls on omp's cards, its edits", async () => {
@@ -350,8 +382,11 @@ describe("conversations the programs keep", () => {
 		const [file] = await Array.fromAsync(new Bun.Glob(`*/*_${id}.jsonl`).scan(root));
 		if (!file) throw new Error("No transcript");
 		const manager = await SessionManager.open(path.join(root, file), path.dirname(path.join(root, file)));
-		const messages = manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const entries = manager.getEntries();
 		await manager.close();
+		expect(lastRead(entries)).toBe("a2");
+		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		expect(entries.find(entry => entry.type === "message")?.timestamp).toBe(at(1));
 		expect(messages[0]).toMatchObject({
 			role: "user",
 			content: [

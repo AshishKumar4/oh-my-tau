@@ -9,7 +9,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentEvent, AgentToolCall, FileChange, TodoItem, TurnEndReason } from "../agent";
 import { sessionPath, unifiedDiff } from "../diff";
 import { textBlock, thinkingBlock, toolResultBlock, toolUseBlock } from "../wire/claude/protocol";
-import { branchOf, jsonRecords, type Link, type TimedEvent } from "../history";
+import { branchOf, jsonRecords, type Link, type Step, type TimedEvent, TurnEnds, WentBack } from "../history";
 import { INTERRUPT_MARKERS, typedMessage } from "./claude-transcript";
 
 // Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
@@ -261,21 +261,48 @@ export const claudeLink: Link = record =>
 		? { id: record.uuid, parent: typeof record.parentUuid === "string" ? record.parentUuid : undefined }
 		: undefined;
 
+/** What a record of a Claude transcript is to its turns. */
+export function claudeStep(record: Record<string, unknown>): Step {
+	if (typedMessage(record)) return "typed";
+	const { message } = record;
+	if (!isRecord(message)) return undefined;
+	if (record.type === "assistant") {
+		// Claude waits for its calls after a `tool_use` stop; an older Claude wrote none while it streamed.
+		const stop = message.stop_reason;
+		return typeof stop === "string" && stop !== "tool_use" ? "end" : "work";
+	}
+	if (record.type !== "user") return undefined;
+	const { content } = message;
+	// Claude writes its words for a stopped turn as the user's.
+	const marker = typeof content === "string" ? content : Array.isArray(content) ? textOf(content) : "";
+	if (Object.hasOwn(INTERRUPT_MARKERS, marker)) return "closes";
+	const results = Array.isArray(content) && content.some(block => isRecord(block) && block.type === "tool_result");
+	return results ? "work" : undefined;
+}
+
 /**
- * Claude Code's saved conversation (its transcript file), as the live agent tells its turns: the current branch in
- * the order Claude wrote it, each event at its record's time. `after`: the record a reading before went to; only what
- * comes after it. The file is read twice, the second time along the branch only; only its records' ids stay in memory.
+ * Claude Code's saved conversation (its transcript file), as the live agent tells its turns: its turns on the current
+ * branch, in the order Claude wrote them, each event at its record's time; a turn still running at the end comes
+ * without its end. `after`: a cursor of a reading before; only what comes after it. The file is read twice, the
+ * second time along the branch only; only its records' ids and one turn's events stay in memory.
  */
 export async function* claudeHistory(file: string, cwd: string, after?: string): AsyncGenerator<TimedEvent> {
 	const branch = await branchOf(file, claudeLink);
-	if (after !== undefined && !branch.has(after)) {
-		throw new Error("Claude Code's conversation went back before what Omoi took of it");
-	}
-	let told: TimedEvent[] = [];
+	if (after !== undefined && !branch.has(after)) throw new WentBack("Claude Code");
 	let time = 0;
-	let cursor = after ?? "";
-	const translator = new ClaudeTranslator(cwd, event => told.push({ at: time, event, cursor }));
+	let told: { at: number; event: AgentEvent }[] = [];
+	const translator = new ClaudeTranslator(cwd, event => told.push({ at: time, event }));
 	let turn: { id: string; reason: TurnEndReason } | undefined;
+	const ends = new TurnEnds();
+	const ended = function* (): Generator<TimedEvent> {
+		const cursor = ends.cursor;
+		if (!turn || cursor === undefined) return;
+		translator.endTurn();
+		told.push({ at: time, event: { type: "turn_end", turn: turn.id, reason: turn.reason } });
+		for (const { at, event } of told) yield { at, event, cursor };
+		told = [];
+		turn = undefined;
+	};
 	let reached = after === undefined;
 	for await (const record of jsonRecords(file)) {
 		if (typeof record.uuid !== "string" || !branch.has(record.uuid)) continue;
@@ -283,34 +310,35 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 			reached = record.uuid === after;
 			continue;
 		}
-		cursor = record.uuid;
+		const step = claudeStep(record);
+		ends.take(record.uuid, step);
+		// A message typed: the turn before it is whole.
+		if (step === "typed") yield* ended();
 		const recorded = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
 		if (!Number.isNaN(recorded)) time = recorded;
-		const typed = typedMessage(record);
-		if (typed) {
-			if (turn) told.push({ at: time, event: { type: "turn_end", turn: turn.id, reason: turn.reason }, cursor });
+		if (step === undefined) continue;
+		if (!turn) {
+			// What Claude did after a reading's cursor, with no message typed (a hook's going on), is a turn of its own.
 			turn = { id: record.uuid, reason: "done" };
+			told.push({ at: time, event: { type: "turn_start", turn: turn.id } });
+		}
+		const { message } = record;
+		if (step === "typed") {
+			const typed = typedMessage(record);
 			const images = pictures(record);
-			told.push({ at: time, event: { type: "turn_start", turn: turn.id }, cursor });
 			told.push({
 				at: time,
-				event: { type: "user_message", text: typed.text, ...(images.length > 0 && { images }) },
-				cursor,
+				event: { type: "user_message", text: typed?.text ?? "", ...(images.length > 0 && { images }) },
 			});
-		} else if (record.type === "assistant" && isRecord(record.message) && Array.isArray(record.message.content)) {
-			translator.blocks(record.message.content, undefined, false);
-		} else if (record.type === "user" && isRecord(record.message)) {
-			const { content } = record.message;
-			const marker = typeof content === "string" ? content : Array.isArray(content) ? textOf(content) : "";
-			// Claude writes its words for a stopped turn as the user's.
-			if (turn && Object.hasOwn(INTERRUPT_MARKERS, marker)) turn.reason = "stopped";
-			else translator.results(content, record.toolUseResult, undefined);
+		} else if (step === "closes") {
+			turn.reason = "stopped";
+		} else if (isRecord(message) && record.type === "assistant" && Array.isArray(message.content)) {
+			translator.blocks(message.content, undefined, false);
+		} else if (isRecord(message)) {
+			translator.results(message.content, record.toolUseResult, undefined);
 		}
-		yield* told;
-		told = [];
 	}
-	if (turn) {
-		translator.endTurn();
-		yield { at: time, event: { type: "turn_end", turn: turn.id, reason: turn.reason }, cursor };
-	}
+	if (ends.whole) yield* ended();
+	// A turn still running: what it did so far, with no end and no cursor.
+	else for (const { at, event } of told) yield { at, event };
 }

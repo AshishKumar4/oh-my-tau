@@ -9,8 +9,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { getAgentDir, getModelDbPath, isRecord } from "@oh-my-pi/pi-utils";
-import type { Agent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
-import { branchOf, jsonRecords, type Link, type TimedEvent } from "../history";
+import type { Agent, AgentEvent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
+import { branchOf, jsonRecords, type Link, type Step, standing, type TimedEvent, TurnEnds, WentBack } from "../history";
 import { findPi, piAgentDir } from "../wire/pi/program";
 import { callEnd, callStart, decode, errorSentence, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
 
@@ -184,6 +184,8 @@ const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	},
 	reasoningLevels: ["minimal", "low", "medium", "high"],
 	subagents: false,
+	// pi writes its file once the turn's first answer came.
+	cursor: async file => ((await Bun.file(file).exists()) ? standing(file, piLink, piStep) : undefined),
 	accounts: {
 		providers: ["anthropic", "openai-codex"],
 		prepare: tokens => piOnTokens(folders, tokens),
@@ -228,67 +230,84 @@ export const piLink: Link = record =>
 		? { id: record.id, parent: typeof record.parentId === "string" ? record.parentId : undefined }
 		: undefined;
 
+/** What an entry of a pi session file is to its turns. */
+export function piStep(record: Record<string, unknown>): Step {
+	const { message } = record;
+	if (record.type !== "message" || !isRecord(message)) return undefined;
+	if (message.role === "user") return "typed";
+	if (message.role === "toolResult") return "work";
+	if (message.role === "assistant") return message.stopReason === "toolUse" ? "work" : "end";
+	return undefined;
+}
+
 /**
- * pi's saved conversation (its session file), as this agent tells its turns: the branch its last entry ends, in the
- * order pi wrote it, each event at its entry's time; `after`: the entry an earlier reading went to.
+ * pi's saved conversation (its session file), as this agent tells its turns: its turns on the branch its last entry
+ * ends, in the order pi wrote them, each event at its entry's time; a turn still running at the end comes without its
+ * end. `after`: a cursor of a reading before; only what comes after it.
  */
 export async function* piHistory(file: string, cwd: string, after?: string): AsyncGenerator<TimedEvent> {
 	const branch = await branchOf(file, piLink);
-	if (after !== undefined && !branch.has(after))
-		throw new Error("pi's conversation went back before what Omoi took of it");
+	if (after !== undefined && !branch.has(after)) throw new WentBack("pi");
 	const paths = new Map<string, string | undefined>();
 	let time = 0;
-	let cursor = after ?? "";
 	let number = 0;
 	let turn: { id: string; reason: TurnEndReason; error?: string } | undefined;
+	let told: { at: number; event: AgentEvent }[] = [];
+	const at = (event: AgentEvent) => told.push({ at: time, event });
+	const ends = new TurnEnds();
+	const ended = function* (): Generator<TimedEvent> {
+		const cursor = ends.cursor;
+		if (!turn || cursor === undefined) return;
+		at({ type: "turn_end", turn: turn.id, reason: turn.reason, ...(turn.error && { error: turn.error }) });
+		for (const one of told) yield { ...one, cursor };
+		told = [];
+		turn = undefined;
+	};
 	let reached = after === undefined;
-	const at = (event: TimedEvent["event"]): TimedEvent => ({ at: time, event, cursor });
 	for await (const record of jsonRecords(file)) {
 		if (typeof record.id !== "string" || !branch.has(record.id)) continue;
-		if (record.type === "message" && isRecord(record.message) && record.message.role === "user") number++;
+		const step = piStep(record);
+		if (step === "typed") number++;
 		if (!reached) {
 			reached = record.id === after;
 			continue;
 		}
-		cursor = record.id;
+		ends.take(record.id, step);
+		// A message typed: the turn before it is whole.
+		if (step === "typed") yield* ended();
 		const recorded = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
 		if (!Number.isNaN(recorded)) time = recorded;
-		if (record.type !== "message" || !isRecord(record.message)) continue;
 		const { message } = record;
-		if (message.role === "user") {
-			if (turn)
-				yield at({
-					type: "turn_end",
-					turn: turn.id,
-					reason: turn.reason,
-					...(turn.error && { error: turn.error }),
-				});
+		if (step === undefined || !isRecord(message)) continue;
+		if (!turn) {
 			turn = { id: String(number), reason: "done" };
+			at({ type: "turn_start", turn: turn.id });
+		}
+		if (step === "typed") {
 			const { text, images } = userSaid(message.content);
-			yield at({ type: "turn_start", turn: turn.id });
-			yield at({ type: "user_message", text, ...(images.length > 0 && { images }) });
+			at({ type: "user_message", text, ...(images.length > 0 && { images }) });
 		} else if (message.role === "assistant" && Array.isArray(message.content)) {
 			for (const part of message.content) {
 				const words = textPart(part);
-				if (!(words instanceof type.errors) && words.text) yield at({ type: "text", delta: words.text });
+				if (!(words instanceof type.errors) && words.text) at({ type: "text", delta: words.text });
 				const thought = thinkingPart(part);
 				if (!(thought instanceof type.errors) && thought.thinking)
-					yield at({ type: "thinking", delta: thought.thinking });
+					at({ type: "thinking", delta: thought.thinking });
 				const call = callPart(part);
 				if (call instanceof type.errors) continue;
 				const { started, path } = callStart(PI_TOOLS, call.id, call.name, call.arguments ?? {});
 				paths.set(call.id, path);
-				yield at(started);
+				at(started);
 			}
-			if (turn && message.stopReason === "aborted") turn.reason = "stopped";
-			if (turn && message.stopReason === "error") {
+			if (message.stopReason === "aborted") turn.reason = "stopped";
+			if (message.stopReason === "error") {
 				turn.reason = "failed";
 				if (typeof message.errorMessage === "string") turn.error = errorSentence(message.errorMessage);
 			}
 		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
 			const content =
 				typeof message.content === "string" || Array.isArray(message.content) ? message.content : undefined;
-			yield at(
+			at(
 				callEnd(
 					cwd,
 					message.toolCallId,
@@ -300,6 +319,7 @@ export async function* piHistory(file: string, cwd: string, after?: string): Asy
 			paths.delete(message.toolCallId);
 		}
 	}
-	if (turn)
-		yield at({ type: "turn_end", turn: turn.id, reason: turn.reason, ...(turn.error && { error: turn.error }) });
+	if (ends.whole) yield* ended();
+	// A turn still running: what it did so far, with no end and no cursor.
+	else for (const { at, event } of told) yield { at, event };
 }
