@@ -107,6 +107,24 @@ describe("a phone's outbox", () => {
 		expect(five.slice(0, -1).map(text => JSON.parse(text).f.n)).toEqual(Array.from({ length: 30 }, (_, n) => n));
 	});
 
+	it("lets pages go between screens that never stop, and a letter's screen before pages", () => {
+		const { outbox, out, pong } = phone();
+		const screen = (n: number, chars: number) => `{"v":"a","n":${n},"rows":"${"x".repeat(chars)}"}`;
+		for (let n = 0; n < 40; n++) outbox.send(page(n), "s:7");
+		let before = out.length;
+		// Several programs draw all the time: there is always a screen that could go.
+		for (let n = 0; n < 400; n++) outbox.send(screen(n, page(0).length), `v:${n % 4}`, { urgent: true });
+		while (out.slice(before).filter(text => text.startsWith('{"s"')).length < 20) pong(100);
+		const shares = out.slice(before).map(text => text.startsWith('{"s"'));
+		expect(shares.filter(isPage => !isPage).length).toBeLessThanOrEqual(21);
+		while (out.length < 440) pong(100);
+		for (let n = 0; n < 40; n++) outbox.send(page(n), "s:8");
+		before = out.length;
+		outbox.send(screen(900, 60), "v:9", { urgent: true });
+		pong(100);
+		expect(out[before]).toBe(screen(900, 60));
+	});
+
 	it("ends the connection of a phone that takes nothing while more waits than a socket holds", () => {
 		const box = phone();
 		const big = `{"t":"result","data":"${"x".repeat(1024 * 1024)}"}`;

@@ -6,7 +6,8 @@
  * - Frames keep their order within their stream (a session, a view, the list, the rest). A small frame goes before
  *   large ones of other streams, and so does a terminal's screen of any size, which the user types into; the list goes
  *   after those and before large ones; a large one goes as the line takes it. A stream whose frame waits holds its later
- *   frames behind it.
+ *   frames behind it. Screens that never stop, as of a program that draws all the time, leave the others their turn:
+ *   a frame goes before them once as many of their bytes as it has went before it.
  * - A stream the phone follows ahead of need (a session it warms, not on screen) gets what the line has left: its
  *   frames go after all others, until the phone looks at it.
  * - A change of the list or the terminals that still waits takes the next one in: what is sent is the newest state, so
@@ -54,6 +55,8 @@ export interface How {
 	barrier?: boolean;
 	/** It goes as a small frame does, however large: the screen of a terminal. */
 	urgent?: boolean;
+	/** Called once it went to the socket, and never when the connection ends before. */
+	sent?: () => void;
 }
 
 interface Waiting {
@@ -61,6 +64,7 @@ interface Waiting {
 	stream: string;
 	merge?: Merge;
 	urgent?: boolean;
+	sent?: () => void;
 	/** Of a stream followed ahead of need. */
 	later?: boolean;
 	/** Nothing queued behind it goes before it, of any stream: a session's end, which the list after it builds on. */
@@ -119,11 +123,6 @@ export class Outbox {
 		return this.#queue.reduce((bytes, { later, text }) => (later ? bytes : bytes + text.length), 0) < window;
 	}
 
-	/** Whether a frame of `stream` waits here. */
-	waits(stream: string): boolean {
-		return this.#queue.some(waiting => waiting.stream === stream);
-	}
-
 	/** Bytes that may be on their way now: twice what the line holds, once its pace is known. */
 	get window(): number {
 		const now = this.#now();
@@ -135,19 +134,8 @@ export class Outbox {
 
 	/** Streams followed ahead of need. */
 	readonly #later = new Set<string>();
-	/** Who waits for a stream to have nothing waiting here, by stream. */
-	readonly #whenSent = new Map<string, (() => void)[]>();
-
-	/**
-	 * Calls `then` once nothing of `stream` waits here any more: all of it went to the socket. A stream that sends one
-	 * frame at a time so has at most one waiting, and the line's pace is its pace.
-	 */
-	whenSent(stream: string, then: () => void): void {
-		if (!this.waits(stream)) return queueMicrotask(then);
-		const waiting = this.#whenSent.get(stream);
-		if (waiting) waiting.push(then);
-		else this.#whenSent.set(stream, [then]);
-	}
+	/** Bytes of screens that went before the list or the large frame that is next of the others. */
+	#overtaken = 0;
 
 	/** The phone follows `stream` ahead of need, or looks at it now: what of it waits goes as that says. */
 	later(stream: string, later: boolean): void {
@@ -158,7 +146,7 @@ export class Outbox {
 	}
 
 	/** Queues `text` of `stream`. */
-	send(text: string, stream: string, { merge, barrier, urgent }: How = {}): boolean {
+	send(text: string, stream: string, { merge, barrier, urgent, sent }: How = {}): boolean {
 		if (this.#closed) return false;
 		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
@@ -166,7 +154,7 @@ export class Outbox {
 			this.#queued += merged.length - last.text.length;
 			last.text = merged;
 		} else {
-			this.#queue.push({ text, stream, merge, barrier, urgent, later: this.#later.has(stream) || undefined });
+			this.#queue.push({ text, stream, merge, barrier, urgent, sent, later: this.#later.has(stream) || undefined });
 			this.#queued += text.length;
 		}
 		if (this.#queued > MOST_WAITING) {
@@ -225,16 +213,6 @@ export class Outbox {
 		clearTimeout(this.#patience);
 		this.#queue.length = 0;
 		this.#queued = 0;
-		// Nothing goes any more: who waited for a stream hears it from the end of the connection.
-		this.#whenSent.clear();
-	}
-
-	/** A frame of `stream` went: who waited for the stream hears it once none of it waits. */
-	#sentAll(stream: string): void {
-		const waiting = this.#whenSent.get(stream);
-		if (!waiting || this.waits(stream)) return;
-		this.#whenSent.delete(stream);
-		for (const then of waiting) queueMicrotask(then);
 	}
 
 	get #inFlight(): number {
@@ -276,7 +254,7 @@ export class Outbox {
 			if (sent === 0) return this.close();
 			this.#sent += waiting!.text.length;
 			if (sent < 0) this.#held = true;
-			this.#sentAll(waiting!.stream);
+			if (waiting!.sent) queueMicrotask(waiting!.sent);
 		}
 		this.#mark();
 		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
@@ -288,11 +266,12 @@ export class Outbox {
 
 	/**
 	 * The frame to send next, of those whose stream has nothing before it: the first small or urgent one, then the oldest
-	 * change of a list, then the oldest large one; those of streams followed ahead of need after all others.
+	 * change of a list, then the oldest large one; those of streams followed ahead of need after all others. A list or a
+	 * large one goes first once urgent ones of its size went before it.
 	 */
 	#next(): number {
 		const blocked = new Set<string>();
-		let [list, large, later] = [-1, -1, -1];
+		let [first, list, large, later] = [-1, -1, -1, -1];
 		for (let at = 0; at < this.#queue.length; at++) {
 			const waiting = this.#queue[at]!;
 			if (!blocked.has(waiting.stream)) {
@@ -300,13 +279,24 @@ export class Outbox {
 					if (later < 0) later = at;
 				} else if (waiting.merge) {
 					if (list < 0) list = at;
-				} else if (waiting.urgent || waiting.text.length < LARGE_FRAME) return at;
-				else if (large < 0) large = at;
+				} else if (waiting.urgent || waiting.text.length < LARGE_FRAME) {
+					if (first < 0) first = at;
+				} else if (large < 0) large = at;
 			}
 			blocked.add(waiting.stream);
 			if (waiting.barrier) break;
 		}
-		return [list, large, later].find(at => at >= 0) ?? 0;
+		const other = list >= 0 ? list : large;
+		if (first < 0 || other < 0) {
+			this.#overtaken = 0;
+			return [first, other, later].find(at => at >= 0) ?? 0;
+		}
+		if (this.#overtaken >= this.#queue[other]!.text.length) {
+			this.#overtaken = 0;
+			return other;
+		}
+		if (this.#queue[first]!.urgent) this.#overtaken += this.#queue[first]!.text.length;
+		return first;
 	}
 
 	/** A ping after the bytes sent since the last one, so the phone's pong confirms them. */

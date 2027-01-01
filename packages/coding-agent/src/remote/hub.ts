@@ -203,8 +203,6 @@ export type Send = (text: string, stream: string, how?: How) => boolean;
 /** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
 export interface Ahead {
 	later(stream: string, later: boolean): void;
-	waits(stream: string): boolean;
-	whenSent(stream: string, then: () => void): void;
 }
 
 const mergeSessions = mergeChanges("pid");
@@ -263,8 +261,8 @@ export class HubClient {
 	#closed: Promise<void> | undefined;
 	#flowing = true;
 	readonly #ahead: Ahead | undefined;
-	/** Views with more to show than went out: each goes on once its last step did. */
-	readonly #heldUp = new Set<PaneView>();
+	/** Of a transport without an outbox: who waits for a step to go, until it takes more. */
+	#untilDrained: (() => void)[] = [];
 
 	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
@@ -300,7 +298,7 @@ export class HubClient {
 				release = undefined;
 				clearTimeout(timer);
 				this.#holds--;
-				for (const each of this.#views.values()) each.drained();
+				for (const each of this.#views.values()) each.released();
 			};
 			return this.#hub.workspace.port(pane).run(command, pane, signal);
 		};
@@ -323,21 +321,14 @@ export class HubClient {
 		this.#sendText(JSON.stringify(frame), stream, how);
 	}
 
-	/** Whether nothing of `view` waits to go out. What other streams have waiting goes after it and never holds it up. */
-	takes(view: PaneView): boolean {
-		const ahead = this.#ahead;
-		// A transport without an outbox says with its last frame, or as it drains, whether it takes more.
-		if (!ahead) return this.#flowing;
-		const { stream } = streamOf({ v: view.v });
-		if (!ahead.waits(stream)) return true;
-		if (!this.#heldUp.has(view)) {
-			this.#heldUp.add(view);
-			ahead.whenSent(stream, () => {
-				this.#heldUp.delete(view);
-				view.drained();
-			});
-		}
-		return false;
+	/** A step of view `v`; `sent` is called once it is on its way. */
+	step(frame: Record<string, unknown>, sent: () => void): void {
+		const { stream, how } = streamOf(frame);
+		this.#sendText(JSON.stringify(frame), stream, { ...how, sent });
+		// A transport without an outbox says with each frame, or as it drains, whether it takes more.
+		if (this.#ahead) return;
+		if (this.#flowing) queueMicrotask(sent);
+		else this.#untilDrained.push(sent);
 	}
 
 	/**
@@ -404,7 +395,7 @@ export class HubClient {
 	drained(): void {
 		this.#flowing = true;
 		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
-		for (const view of this.#views.values()) view.drained();
+		for (const sent of this.#untilDrained.splice(0)) sent();
 	}
 
 	/** The client is gone; settles once the panes it looked at gave back what they changed. */
@@ -473,7 +464,12 @@ export class HubClient {
 		if (!Number.isInteger(from) || !Number.isInteger(to))
 			return this.send({ t: "result", id, error: "Name the lines" });
 		// Read when the answer goes: what the client numbers so is what the view's steps told it.
-		const answer = () => this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
+		// In the view's stream: its steps use the styles the lines bring.
+		const answer = () => {
+			const frame = { t: "result", id, data: view.lines(Number(from), Number(to)) };
+			const { stream, how } = streamOf({ v: view.v });
+			this.#sendText(JSON.stringify(frame), stream, how);
+		};
 		if (this.#flowing && this.#lines.length === 0) answer();
 		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
 		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });
