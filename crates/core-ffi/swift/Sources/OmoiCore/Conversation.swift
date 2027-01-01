@@ -164,6 +164,12 @@ public final class Conversation {
 	}
 
 	public func discard(_ id: String) { act { $0.discard(id: id) } }
+
+	/// Pins `text` word for word for the agent and every subagent (`/keep`), as a command typed in the message field goes.
+	public func pin(_ text: String) { act { $0.pin(id: UUID().uuidString, text: text) } }
+	/// Unpins the pin at `index` of the status's pins, by its place (`/kept drop`): until the pins change, or the session
+	/// answered without changing them, no other goes (`state.isUnpinning`).
+	public func unpin(_ index: Int) { act { $0.unpin(id: UUID().uuidString, index: UInt32(index)) } }
 	public func retry(_ id: String) { act { $0.retry(id: id) } }
 
 	/// Changes a message of ours that waits in the computer's line, where it stands (CONTRACT 3e): `done(true)` once it

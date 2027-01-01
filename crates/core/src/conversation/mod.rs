@@ -10,7 +10,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use omp_rpc::{
-	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowSnapshot, FollowStatus, GetEntryCommand, GetHistoryPageCommand,
+	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowPin, FollowSnapshot, FollowStatus, GetEntryCommand, GetHistoryPageCommand,
 	HistoryPage, LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification,
 	RpcResponse, encode_command,
 };
@@ -208,6 +208,9 @@ pub struct State {
 	/// its `ready` says so, after each follow. Neither until it came, nor elsewhere (`omp --mode rpc`, an older session).
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
+	/// An unpin went out and neither the pins changed nor the session answered it: the places of the others may move,
+	/// so no other goes meanwhile.
+	pub is_unpinning: bool,
 }
 
 /// What changed for the views, by kind: only this crosses to an app that keeps its own copy, never the whole
@@ -414,6 +417,8 @@ pub struct Conversation {
 	notices: Vec<Notice>,
 	/// Messages the conversation does not show yet, oldest first.
 	outbox: Vec<Pending>,
+	/// The unpin on its way, and the pins it went out for.
+	unpinning: Option<(String, Vec<FollowPin>)>,
 	is_current: bool,
 	has_ended: bool,
 	session_id: Option<String>,
@@ -528,6 +533,7 @@ impl Conversation {
 			tools: HashMap::new(),
 			notices: Vec::new(),
 			outbox: kept.outbox,
+			unpinning: None,
 			is_current: false,
 			has_ended: false,
 			session_id,
@@ -677,7 +683,33 @@ impl Conversation {
 			is_settled: self.is_settled(),
 			can_edit_waiting: self.edits_allowed,
 			can_remove_waiting: self.removes_allowed,
+			is_unpinning: self.is_unpinning(),
 		}
+	}
+
+	/// What the user pinned for the agents, in order; none in a session of an older omp.
+	pub fn pins(&self) -> &[FollowPin] {
+		self.status.pins.as_deref().unwrap_or_default()
+	}
+
+	fn is_unpinning(&self) -> bool {
+		self.unpinning.as_ref().is_some_and(|(id, pins)| pins == self.pins() && self.outbox.iter().any(|message| message.id == *id))
+	}
+
+	/// Pins `text` word for word for the agent and every subagent, as the command `/keep` typed in the message field
+	/// does. `id` is its number, as a message's.
+	pub fn pin(&mut self, id: String, text: &str) {
+		self.send(id, format!("/keep {text}"), Vec::new(), false);
+	}
+
+	/// Unpins the pin at `index` of `pins()` by its place, as `/kept drop` does. Until the pins change, or the session
+	/// answered without changing them, no other goes: its place may have moved.
+	pub fn unpin(&mut self, id: String, index: usize) {
+		if self.is_unpinning() || index >= self.pins().len() {
+			return;
+		}
+		self.unpinning = Some((id.clone(), self.pins().to_vec()));
+		self.send(id, format!("/kept drop {}", index + 1), Vec::new(), false);
 	}
 
 	/// Why what waits to go out is not on disk, when it is not: it is lost if the app ends before it goes.
@@ -888,15 +920,20 @@ impl Conversation {
 				self.edits_allowed = ready.supports_edit_queued_message == Some(true);
 				self.removes_allowed = ready.supports_remove_waiting_message == Some(true);
 			}
-			RpcNotification::RpcAgentEvent(RpcAgentEvent::Notice(notice)) => {
-				let keep = self.notices.len().saturating_sub(4);
-				self.notices.drain(..keep);
-				let id = self.notices.last().map_or(0, |last| last.id + 1);
-				self.notices.push(Notice { id, is_problem: notice.level != NotifyType::Info, text: notice.message });
-				self.changes.push(Change::Notices(self.notices.clone()));
-			}
+			RpcNotification::RpcAgentEvent(RpcAgentEvent::Notice(notice)) => self.notice(notice.level != NotifyType::Info, notice.message),
+			// What a command sent from here answered, as `/keep` tells what it kept: quiet, as the terminal shows it.
+			RpcNotification::CommandOutput(output) => self.notice(false, output.text.trim_end().to_owned()),
 			_ => {}
 		}
+	}
+
+	/// Something to know, after the last ones.
+	fn notice(&mut self, is_problem: bool, text: String) {
+		let keep = self.notices.len().saturating_sub(4);
+		self.notices.drain(..keep);
+		let id = self.notices.last().map_or(0, |last| last.id + 1);
+		self.notices.push(Notice { id, is_problem, text });
+		self.changes.push(Change::Notices(self.notices.clone()));
 	}
 
 	fn status_frame(&mut self, changes: Map<String, Value>) {

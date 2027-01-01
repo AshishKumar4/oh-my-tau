@@ -12,7 +12,7 @@ use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, 
 use omoi_core::list::{Section, Sign};
 use omoi_core::tally::{ChangedFile, Done, Tally};
 use omp_rpc::{
-	AgentMode, AgentModeApproval, ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
+	AgentMode, AgentModeApproval, ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowPin, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
 	SubagentStatus, TodoItem, TodoPhase, TodoStatus, UsageLimitLowPriority, UsageLimitState, UsageLimitWrapUp,
 };
 use serde_json::{Map, Value};
@@ -330,6 +330,7 @@ pub struct FollowStatus {
 	pub asking: Option<bool>,
 	pub can: Option<Vec<String>>,
 	pub mode: Option<AgentMode>,
+	pub pins: Option<Vec<FollowPin>>,
 	pub problem: Option<String>,
 }
 
@@ -452,6 +453,12 @@ pub struct FollowRetry {
 	pub of: i64,
 	pub at: f64,
 	pub error: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct FollowPin {
+	pub text: String,
+	pub at: f64,
 }
 
 #[uniffi::remote(Record)]
@@ -591,6 +598,8 @@ pub struct ConversationState {
 	/// The session's own process changes a waiting message, and takes one back, by its number: its `ready` says so.
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
+	/// An unpin went out and neither the pins changed nor the session answered it: no other goes meanwhile.
+	pub is_unpinning: bool,
 }
 
 impl From<conversation::State> for ConversationState {
@@ -606,6 +615,7 @@ impl From<conversation::State> for ConversationState {
 			is_settled: state.is_settled,
 			can_edit_waiting: state.can_edit_waiting,
 			can_remove_waiting: state.can_remove_waiting,
+			is_unpinning: state.is_unpinning,
 		}
 	}
 }
@@ -944,6 +954,17 @@ impl Core {
 
 	pub fn discard(&self, id: String) -> Update {
 		self.update(|core| core.discard(&id))
+	}
+
+	/// Pins `text` word for word for the agent and every subagent (`/keep`), as a command typed in the message field
+	/// goes; `id` is its number, as a message's.
+	pub fn pin(&self, id: String, text: String) -> Update {
+		self.update(|core| core.pin(id, &text))
+	}
+
+	/// Unpins the pin at `index` of the status's pins, by its place (`/kept drop`); none other until it is done.
+	pub fn unpin(&self, id: String, index: u32) -> Update {
+		self.update(|core| core.unpin(id, index as usize))
 	}
 
 	pub fn retry(&self, id: String) -> Update {

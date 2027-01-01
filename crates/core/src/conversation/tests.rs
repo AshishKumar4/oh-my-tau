@@ -503,6 +503,53 @@ fn a_frame_is_read_from_its_bytes() {
 	assert_eq!(conversation.entries().len(), 1);
 }
 
+/// What a command sent from here answered is a quiet notice, as the terminal shows it; what is pinned for the agents
+/// is in the status, whole, until the computer says none is.
+#[test]
+fn a_command_answers_quietly_and_the_pins_are_the_computers() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.receive(&mut conversation, json!({"type": "command_output", "text": "Kept: Never push.\nIt stays word for word through every compaction.\n"}));
+	let notice = conversation.notices().last().expect("a notice");
+	assert!(!notice.is_problem && notice.text == "Kept: Never push.\nIt stays word for word through every compaction.");
+	app.receive(&mut conversation, status(json!({"pins": [{"text": "Never push.\nAsk first.", "at": 1.0}, {"text": "Tests first.", "at": 2.0}]})));
+	let texts = |conversation: &Conversation| conversation.status().pins.iter().flatten().map(|pin| pin.text.clone()).collect::<Vec<_>>();
+	assert_eq!(texts(&conversation), ["Never push.\nAsk first.", "Tests first."]);
+	app.receive(&mut conversation, status(json!({"working": true})));
+	assert_eq!(texts(&conversation).len(), 2);
+	// A pin goes as the command typed in the message field goes, and the session answers a command that asks no agent.
+	let command = || Ok(json!({"agentInvoked": false}));
+	let sent = |app: &App| app.prompts().iter().map(|prompt| prompt.message.clone()).collect::<Vec<_>>();
+	conversation.pin(id(), "Tests first.\nAlways.");
+	app.run(&mut conversation);
+	assert_eq!(sent(&app), ["/keep Tests first.\nAlways."]);
+	app.answer(&mut conversation, command());
+	// An unpin goes by place: a second one waits for the pins it changes, as places move.
+	conversation.unpin(id(), 0);
+	app.run(&mut conversation);
+	assert!(conversation.state().is_unpinning);
+	conversation.unpin(id(), 0);
+	app.run(&mut conversation);
+	let unpins = |conversation: &Conversation| conversation.outbox().iter().filter(|message| message.text.starts_with("/kept")).count();
+	assert!(sent(&app) == ["/kept drop 1"] && unpins(&conversation) == 1);
+	app.receive(&mut conversation, status(json!({"pins": [{"text": "Tests first.", "at": 2.0}]})));
+	assert!(!conversation.state().is_unpinning);
+	app.answer(&mut conversation, command());
+	// Answered without a change, as when the place was gone: the others can go again.
+	conversation.unpin(id(), 0);
+	app.run(&mut conversation);
+	assert!(conversation.state().is_unpinning);
+	app.answer(&mut conversation, command());
+	assert!(!conversation.state().is_unpinning);
+	// No pin is at a place past the end.
+	conversation.unpin(id(), 5);
+	app.run(&mut conversation);
+	assert!(sent(&app).is_empty() && !conversation.state().is_unpinning);
+	app.receive(&mut conversation, status(json!({"pins": null})));
+	assert!(conversation.status().pins.is_none() && conversation.pins().is_empty());
+}
+
 /// The status is told whole only when it changed, and the agents are the computer's: whole in a snapshot and without
 /// `agentChanges`, else by id, with those that left named.
 #[test]
