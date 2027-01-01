@@ -44,6 +44,8 @@ export interface AgentCommand {
 	/** Without its slash: `review`. */
 	readonly name: string;
 	readonly description?: string;
+	/** A skill, or a prompt of the user's; a command of the program's own without it. */
+	readonly kind?: "skill" | "prompt";
 }
 
 /** A model as the agent offers it. */
@@ -276,6 +278,8 @@ export type AgentEvent =
 	 * in the conversation, and where the program keeps the id instead.
 	 */
 	| { readonly type: "input"; readonly id: string; readonly position?: number }
+	/** The agent's own commands changed: {@link Agent.commands} tells them anew. */
+	| { readonly type: "commands" }
 	/** The conversation's title as the agent names it; a name the user gave stays. */
 	| { readonly type: "title"; readonly title: string }
 	/** Input the session did not send: typed in the agent's own window. */

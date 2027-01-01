@@ -196,6 +196,7 @@ export class Session implements FollowedSession {
 	readonly #asking = new Map<string, AbortController>();
 	#closed = false;
 	readonly #statusListeners = new Set<() => void>();
+	readonly #commandListeners = new Set<() => void>();
 
 	constructor(options: SessionOptions) {
 		this.#options = options;
@@ -356,6 +357,12 @@ export class Session implements FollowedSession {
 	subscribe(listener: (event: AgentSessionEvent) => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Called when the agent's own commands changed. */
+	onCommandsChanged(listener: () => void): () => void {
+		this.#commandListeners.add(listener);
+		return () => this.#commandListeners.delete(listener);
 	}
 
 	onStatusChanged(listener: () => void): () => void {
@@ -1054,6 +1061,9 @@ export class Session implements FollowedSession {
 				// A token the provider refused in a turn is renewed first; the turn's end tells if that fails.
 				if (this.#turn && this.#renewsRefused()) return;
 				return this.#fault(event.message);
+			case "commands":
+				for (const listener of this.#commandListeners) listener();
+				return;
 			case "title":
 				if (event.title !== this.sessionManager.getSessionName())
 					void this.sessionManager.setSessionName(this.#redact(event.title), "auto");

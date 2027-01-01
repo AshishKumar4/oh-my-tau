@@ -255,7 +255,11 @@ describe("a Codex session", () => {
 			{ provider: "codex", id: "gpt-5.5-mini", name: "GPT-5.5 mini", thinking: ["low"], thinkingLevel: "low" },
 		]);
 		const commands = await client.call({ type: "get_available_commands" });
-		expect(commands.answer.data).toEqual({ commands: [{ name: "release", description: "Cut a release", source: "custom" }] });
+		expect(commands.answer.data).toEqual({ commands: [{ name: "release", description: "Cut a release", source: "skill" }] });
+		// Codex tells its skills changed: the clients hear the list anew.
+		await client.call({ type: "prompt", message: "skills" });
+		const update = await client.next(frame => frame.type === "available_commands_update");
+		expect(update.commands).toEqual([{ name: "release", description: "Cut a release", source: "skill" }]);
 		await client.call({ type: "prompt", message: "/release now" });
 		await client.next(liveEnd);
 		await client.call({ type: "prompt", message: "edit a.txt", submission: "m2" });
@@ -270,7 +274,7 @@ describe("a Codex session", () => {
 
 		const log = await running.log();
 		expect(requestsOf(log, "thread/compact/start")).toEqual([{ threadId: running.session.conversation }]);
-		const [release] = requestsOf(log, "turn/start");
+		const [, release] = requestsOf(log, "turn/start");
 		expect(release?.input).toEqual([
 			{ type: "skill", name: "release", path: "/skills/release/SKILL.md" },
 			{ type: "text", text: "now", text_elements: [] },
