@@ -3,6 +3,14 @@
  * starts and what the session process runs all come from here.
  */
 import type { AgentKind, StartAgent } from "./agent";
+import {
+	ACP_PROGRAMS,
+	type AcpProgram,
+	findAcpProgram,
+	type NamedAcpAgent,
+	namedAcpAgents,
+	startAcpProgram,
+} from "./agents/acp-programs";
 import type { FoundProgram } from "./wire/find";
 
 export interface KnownAgent {
@@ -49,6 +57,36 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 	},
 ];
 
+/** An agent that speaks ACP as it is, Omoi's or the user's. */
+function acpAgent(program: AcpProgram, env: Record<string, string | undefined>): KnownAgent {
+	const find = () => findAcpProgram(program, env);
+	return {
+		kind: program.id,
+		name: program.name,
+		find,
+		load: async () => async start => {
+			const found = await find();
+			if (!found.found) throw new Error(found.message);
+			return startAcpProgram(program, found.path)(start);
+		},
+	};
+}
+
+/** Where the agents are read from: the user's `acp.json`, and the environment their programs are found in. */
+export interface AgentPlaces {
+	readonly acpFile?: string;
+	readonly env?: Record<string, string | undefined>;
+}
+
+/** Every agent Omoi runs, read now: its own, the ACP agents it knows, and those of the user's `acp.json`. */
+function allAgents(places: AgentPlaces = {}): { agents: KnownAgent[]; named: NamedAcpAgent[] } {
+	const env = places.env ?? Bun.env;
+	const own = [...KNOWN_AGENTS, ...ACP_PROGRAMS.map(program => acpAgent(program, env))];
+	const named = namedAcpAgents(new Set(own.map(agent => agent.kind)), places.acpFile);
+	const theirs = named.flatMap(agent => (agent.program ? [acpAgent(agent.program, env)] : []));
+	return { agents: [...own, ...theirs], named };
+}
+
 /** An agent as the apps offer it. */
 export interface AgentOffer {
 	id: AgentKind;
@@ -57,22 +95,32 @@ export interface AgentOffer {
 	problem?: string;
 }
 
-export function knownAgent(kind: AgentKind): KnownAgent {
-	const known = KNOWN_AGENTS.find(agent => agent.kind === kind);
+export function knownAgent(kind: AgentKind, places?: AgentPlaces): KnownAgent {
+	const known = allAgents(places).agents.find(agent => agent.kind === kind);
 	if (!known) throw new Error(`Omoi knows no agent called ${kind}.`);
 	return known;
 }
 
 /** The name of an agent; of one Omoi does not know, its kind. */
-export function agentName(kind: AgentKind): string {
-	return KNOWN_AGENTS.find(agent => agent.kind === kind)?.name ?? kind;
+export function agentName(kind: AgentKind, places?: AgentPlaces): string {
+	return allAgents(places).agents.find(agent => agent.kind === kind)?.name ?? kind;
 }
 
-export function agentOffers(): Promise<AgentOffer[]> {
-	return Promise.all(
-		KNOWN_AGENTS.map(async ({ kind, name, find }) => {
+/**
+ * The agents to offer: Omoi's own, each with what keeps it from starting; an ACP agent Omoi knows only where it is
+ * installed, so that nobody is offered what they do not have; the user's, each with what is wrong with its entry.
+ */
+export async function agentOffers(places?: AgentPlaces): Promise<AgentOffer[]> {
+	const { agents, named } = allAgents(places);
+	const wrong = named.flatMap(agent =>
+		agent.problem ? [{ id: agent.id, name: agent.name, problem: agent.problem }] : [],
+	);
+	const offers = await Promise.all(
+		agents.map(async ({ kind, name, find }): Promise<AgentOffer | undefined> => {
 			const program = await find();
-			return program.found ? { id: kind, name } : { id: kind, name, problem: program.message };
+			if (program.found) return { id: kind, name };
+			return ACP_PROGRAMS.some(acp => acp.id === kind) ? undefined : { id: kind, name, problem: program.message };
 		}),
 	);
+	return [...offers.flatMap(offer => (offer ? [offer] : [])), ...wrong];
 }

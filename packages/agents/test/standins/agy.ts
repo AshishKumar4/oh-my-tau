@@ -111,7 +111,8 @@ new AgentSideConnection(
 			initialize: () => ({
 				protocolVersion: 1,
 				agentCapabilities: {
-					loadSession: true,
+					// `--no-load`: an ACP agent that loads no conversation again.
+					loadSession: !args.includes("--no-load"),
 					promptCapabilities: { image: true },
 					sessionCapabilities: { fork: {} },
 				},
@@ -245,6 +246,7 @@ new AgentSideConnection(
 								kind: "edit",
 								status: "completed",
 								rawInput: { Path: file, Content: "two\n" },
+								locations: [{ path: file }],
 								content: [{ type: "diff", path: file, oldText: "one\n", newText: "two\n" }],
 							});
 							await tell(sessionId, {

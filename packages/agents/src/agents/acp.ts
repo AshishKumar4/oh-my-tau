@@ -13,6 +13,7 @@ import {
 	type ElicitationContentValue,
 	type ElicitationPropertySchema,
 	type PromptResponse,
+	RequestError,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionConfigOption,
@@ -121,6 +122,40 @@ function imagesOfContent(content: readonly ToolCallContent[]): ImageContent[] {
 	);
 }
 
+/**
+ * The omp card a call of any ACP agent stands for, from what ACP says of every call: its kind, its title and the files
+ * it touches. An agent's own names for its tools are its own; where its kind tells nothing, the card is its title's.
+ */
+export function acpTool(call: ToolCall): AgentToolCall {
+	const file = call.locations?.[0]?.path;
+	const raw = isRecord(call.rawInput) ? call.rawInput : {};
+	switch (call.kind) {
+		case "execute":
+			return { tool: "bash", args: { command: typeof raw.command === "string" ? raw.command : call.title } };
+		case "read":
+			if (file) return { tool: "read", args: { path: file } };
+			break;
+		case "edit":
+		case "delete":
+		case "move":
+			if (file) return { tool: "edit", args: { path: file } };
+			break;
+		case "search":
+			return { tool: "grep", args: { pattern: call.title } };
+		case "fetch":
+			return { tool: "fetch", args: { url: typeof raw.url === "string" ? raw.url : call.title } };
+	}
+	return { tool: call.title, args: raw };
+}
+
+/** ACP's own word for a prompt the agent refused as it is not signed in: `auth_required`. */
+const AUTH_REQUIRED = -32000;
+
+/** The agent refused as it is not signed in, as ACP says it. */
+export function acpSignedOut(error: unknown): boolean {
+	return error instanceof RequestError && error.code === AUTH_REQUIRED;
+}
+
 const ACTIONS: Partial<Record<ToolKind, "command" | "edit" | "fetch" | "plan">> = {
 	execute: "command",
 	edit: "edit",
@@ -182,8 +217,13 @@ class AcpAgent implements Agent {
 
 	get capabilities(): AgentCapabilities {
 		if (!this.#capabilities) throw new Error(`${this.#spec.name} has not started`);
-		// Its modes come with a conversation.
-		return { ...this.#capabilities, plan: this.#modes?.availableModes.some(mode => mode.id === "plan") ?? false };
+		// Its modes, models and efforts come with a conversation, where it offers them.
+		return {
+			...this.#capabilities,
+			plan: this.#modes?.availableModes.some(mode => mode.id === "plan") ?? false,
+			models: this.#option("model")?.type === "select",
+			efforts: this.#option("thought_level")?.type === "select",
+		};
 	}
 
 	async begin(): Promise<void> {
@@ -211,9 +251,8 @@ class AcpAgent implements Agent {
 			fork: isRecord(sessions.fork),
 			rewind: false,
 			images: prompts.image === true,
-			// ACP tells models and efforts as a session's options; every ACP session may offer them.
-			models: true,
-			efforts: true,
+			models: false,
+			efforts: false,
 			movesAccounts: this.#spec.movesAccounts,
 			compact: false,
 			plan: false,
@@ -225,6 +264,9 @@ class AcpAgent implements Agent {
 		const { connection } = this.#open();
 		this.#settings = settings;
 		const setup = { cwd: this.#start.cwd, mcpServers: [] };
+		if (conversation && !this.capabilities.resume) {
+			throw new Error(`${this.#spec.name} cannot go on with a conversation it had before: it loads none again.`);
+		}
 		if (conversation) {
 			this.#loading = [];
 			const loaded = await this.#call(() => connection.loadSession({ ...setup, sessionId: conversation }));
