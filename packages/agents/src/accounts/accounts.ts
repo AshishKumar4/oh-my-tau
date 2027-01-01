@@ -45,18 +45,16 @@ export class SessionAccounts {
 
 	/**
 	 * The account to run on now, its token renewed first when it runs out soon; undefined where the store serves no
-	 * account of the provider (none stored, or a key from the environment or config serves it). With `renew`, the
-	 * token is renewed now: ahead of its end, or in place of the one the provider refused.
+	 * account of the provider (none stored, all held or set aside, or a key from the environment or config serves it).
+	 * With `model`, the store's holds of that model's family count too. With `renew`, the token is renewed now: ahead
+	 * of its end, or in place of the one the provider refused.
 	 */
-	async pick(renew?: Renewal): Promise<Account | undefined> {
-		const resolved = await this.#auth.keys.getWithCredential(
-			this.#provider,
-			this.#sessionId,
-			renew && {
-				forceRefresh: true,
-				...(renew.refused !== undefined && { refreshReason: "auth-recovery", rejectedAccessToken: renew.refused }),
-			},
-		);
+	async pick(renew?: Renewal, model?: string): Promise<Account | undefined> {
+		const resolved = await this.#auth.keys.getWithCredential(this.#provider, this.#sessionId, {
+			...(model !== undefined && { modelId: model }),
+			...(renew && { forceRefresh: true }),
+			...(renew?.refused !== undefined && { refreshReason: "auth-recovery", rejectedAccessToken: renew.refused }),
+		});
 		if (resolved?.credentialId === undefined) return undefined;
 		const row = this.#auth.credentials.list(this.#provider).find(stored => stored.id === resolved.credentialId);
 		if (!row) return undefined;
@@ -72,6 +70,11 @@ export class SessionAccounts {
 			expires: credential.expires,
 			...(credential.accountId !== undefined && { accountId: credential.accountId }),
 		};
+	}
+
+	/** Whether the store keeps accounts of the provider at all: without any, the program runs on its own sign-in. */
+	keeps(): boolean {
+		return this.#auth.credentials.has(this.#provider);
 	}
 
 	/** `account` met its limit: the store sets it aside as it does for Omoi Agent's sessions. */

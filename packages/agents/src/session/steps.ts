@@ -29,7 +29,6 @@ export interface StepOrigin {
 }
 
 interface RunningCall {
-	readonly step: AssistantMessage;
 	readonly name: string;
 	readonly args: Readonly<Record<string, unknown>>;
 	output: string;
@@ -63,19 +62,12 @@ export class Steps {
 	#step: AssistantMessage | undefined;
 	/** The calls that run, by the agent's id of each. */
 	readonly #running = new Map<string, RunningCall>();
-	/** Results of calls whose step is not written yet. */
-	readonly #held = new Map<AssistantMessage, ToolResultMessage[]>();
 	/** What was spent before the next step begins. */
 	#spent: { use: TokenUse; cost: number } | undefined;
 
 	constructor(sink: StepSink, origin: () => StepOrigin) {
 		this.#sink = sink;
 		this.#origin = origin;
-	}
-
-	/** Whether a call runs: its result is still to come. */
-	get isRunningCalls(): boolean {
-		return this.#running.size > 0;
 	}
 
 	text(delta: string): void {
@@ -86,6 +78,10 @@ export class Steps {
 		this.#append("thinking", delta);
 	}
 
+	/**
+	 * A call begins: its step is written now, with what it said before, as omp writes a step before it runs its calls:
+	 * whoever reads the transcript or the session's entries knows what runs, and on what.
+	 */
 	toolStart(call: string, tool: AgentToolCall): void {
 		const step = this.#open();
 		const block: ToolCall = { type: "toolCall", id: call, name: tool.tool, arguments: { ...tool.args } };
@@ -93,8 +89,9 @@ export class Steps {
 		const contentIndex = step.content.length - 1;
 		this.#update(step, { type: "toolcall_start", contentIndex, partial: step });
 		this.#update(step, { type: "toolcall_end", contentIndex, toolCall: block, partial: step });
-		this.#running.set(call, { step, name: tool.tool, args: tool.args, output: "" });
+		this.#running.set(call, { name: tool.tool, args: tool.args, output: "" });
 		this.#sink.emit({ type: "tool_execution_start", toolCallId: call, toolName: tool.tool, args: { ...tool.args } });
+		this.close();
 	}
 
 	toolOutput(call: string, delta: string): void {
@@ -130,9 +127,7 @@ export class Steps {
 			result: { content: result.content, details: result.details },
 			isError: end.isError,
 		});
-		const held = this.#held.get(running.step);
-		if (held) held.push(result);
-		else this.#sink.append(result);
+		this.#sink.append(result);
 	}
 
 	spent(use: TokenUse, cost: number): void {
@@ -146,8 +141,8 @@ export class Steps {
 	}
 
 	/**
-	 * Writes the step being written, and the results its calls have: input the agent takes goes after it. Its calls
-	 * that still run keep running; their results follow when they end.
+	 * Writes the step being written: input the agent takes goes after it. Calls that still run keep running; their
+	 * results follow when they end.
 	 */
 	close(end: StepEnd = { reason: "stop" }): void {
 		const step = this.#step;
@@ -158,9 +153,6 @@ export class Steps {
 		if (end.reason === "error") step.errorMessage = end.message;
 		this.#sink.streaming(null);
 		this.#sink.append(step);
-		const held = this.#held.get(step) ?? [];
-		this.#held.delete(step);
-		for (const result of held) this.#sink.append(result);
 	}
 
 	/**
@@ -201,18 +193,10 @@ export class Steps {
 		this.#update(step, { type: "thinking_delta", contentIndex: step.content.length - 1, delta, partial: step });
 	}
 
-	/**
-	 * The step new output goes in. A step whose calls all ended is written first: the model answers their results in
-	 * a new one, as omp's own steps go.
-	 */
+	/** The step new output goes in: the one being written, else a new one. */
 	#open(): AssistantMessage {
 		const current = this.#step;
-		if (current) {
-			const hasCalls = current.content.some(block => block.type === "toolCall");
-			const runs = [...this.#running.values()].some(running => running.step === current);
-			if (!hasCalls || runs) return current;
-			this.close();
-		}
+		if (current) return current;
 		const { provider, model } = this.#origin();
 		const step: AssistantMessage = {
 			role: "assistant",
@@ -228,7 +212,6 @@ export class Steps {
 		this.#spent = undefined;
 		if (spent) addSpent(step.usage, spent.use, spent.cost);
 		this.#step = step;
-		this.#held.set(step, []);
 		this.#sink.streaming(step);
 		this.#sink.emit({ type: "message_start", message: step });
 		return step;

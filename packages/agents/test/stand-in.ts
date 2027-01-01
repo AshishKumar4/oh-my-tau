@@ -15,6 +15,7 @@ import type {
 	AgentReply,
 	AgentSettings,
 	HeldInput,
+	TurnEndReason,
 } from "../src/agent";
 
 /**
@@ -220,7 +221,7 @@ export class StandIn implements Agent {
 	}
 
 	/** Ends the running turn. */
-	end(reason: "done" | "stopped" | "failed" = "done", error?: string): void {
+	end(reason: TurnEndReason = "done", error?: string): void {
 		const turn = this.#running;
 		if (!turn) throw new Error("No turn runs");
 		this.#running = undefined;

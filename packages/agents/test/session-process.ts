@@ -10,7 +10,7 @@
  */
 import { isRecord, readLines } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { serveSession } from "../src/session/run";
+import { openConversation, serveSession } from "../src/session/run";
 import { type Mishap, StandIn, type StandInOptions, StandInStore } from "./stand-in";
 
 interface ProcessConfig {
@@ -28,13 +28,21 @@ if (!config.standIn?.slowOpen) opening.resolve();
 const store = new StandInStore(config.store);
 const agents: StandIn[] = [];
 const mishaps: Mishap[] = [];
-const sessionManager = config.file
-	? await SessionManager.open(config.file, config.sessionDir)
-	: SessionManager.create(config.cwd, config.sessionDir);
-
 const say = (line: object): void => {
 	process.stdout.write(`${JSON.stringify(line)}\n`);
 };
+
+async function openSession(): Promise<SessionManager> {
+	if (!config.file) return SessionManager.create(config.cwd, config.sessionDir);
+	try {
+		return await openConversation(config.file);
+	} catch (error) {
+		// Another process has the conversation: this one says so and ends.
+		say({ refused: error instanceof Error ? error.message : String(error) });
+		process.exit(1);
+	}
+}
+const sessionManager = await openSession();
 
 void (async () => {
 	for await (const bytes of readLines(Bun.stdin.stream())) {

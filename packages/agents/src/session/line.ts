@@ -23,23 +23,29 @@ export interface LineMessage {
 
 /**
  * One step of a message's way: taken into the line, changed there, taken out by the user, sent to the agent, back in
- * the line as the agent did not take it, or left to the user as nothing tells whether the agent has it. Its user
- * entry, with the same number, ends its way.
+ * the line as the agent did not take it, in doubt as nothing tells whether the agent has it, and sent again as the
+ * user answered so. Its user entry, with the same number, ends its way. The user's stop holds the line until their
+ * next message or their answer to send one again.
  */
 export type LineRecord =
 	| { readonly op: "take"; readonly message: LineMessage }
 	| { readonly op: "edit"; readonly id: string; readonly text: string; readonly images?: readonly ImageContent[] }
-	| { readonly op: "remove" | "send" | "back" | "doubt"; readonly id: string };
+	| { readonly op: "remove" | "send" | "back" | "doubt" | "again"; readonly id: string }
+	| { readonly op: "hold" };
 
-/** A message the record holds and the conversation does not: waiting in the line, or sent and not known to arrive. */
+/** Where a message stands that the record holds and the conversation does not. */
+export type Standing = "line" | "sent" | "doubt";
+
 export interface Outstanding {
 	readonly message: LineMessage;
-	readonly sent: boolean;
+	readonly standing: Standing;
 }
 
-/** What the branch's record holds that its conversation does not, in the order the session took it. */
-export function outstanding(branch: readonly SessionEntry[]): Outstanding[] {
-	const open = new Map<string, { message: LineMessage; sent: boolean }>();
+/** What the branch's record holds that its conversation does not, in the order it goes, and whether the line is held. */
+export function outstanding(branch: readonly SessionEntry[]): { items: Outstanding[]; held: boolean } {
+	const open = new Map<string, { message: LineMessage; standing: Standing; at: number }>();
+	let held = false;
+	let front = 0;
 	for (const entry of branch) {
 		if (entry.type === "message" && entry.message.role === "user" && entry.message.submission !== undefined) {
 			open.delete(entry.message.submission);
@@ -48,8 +54,13 @@ export function outstanding(branch: readonly SessionEntry[]): Outstanding[] {
 		if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) continue;
 		const record = lineRecord(entry.data);
 		if (!record) continue;
+		if (record.op === "hold") {
+			held = true;
+			continue;
+		}
 		if (record.op === "take") {
-			open.set(record.message.id, { message: record.message, sent: false });
+			open.set(record.message.id, { message: record.message, standing: "line", at: open.size });
+			held = false;
 			continue;
 		}
 		const item = open.get(record.id);
@@ -59,18 +70,24 @@ export function outstanding(branch: readonly SessionEntry[]): Outstanding[] {
 				item.message = { ...item.message, text: record.text, images: record.images };
 				break;
 			case "send":
-				item.sent = true;
+				item.standing = "sent";
+				break;
+			case "doubt":
+				item.standing = "doubt";
 				break;
 			case "back":
-				item.sent = false;
+			case "again":
+				// What went to the agent stood first in the line, and goes first again.
+				item.standing = "line";
+				item.at = --front;
+				if (record.op === "again") held = false;
 				break;
 			default:
 				open.delete(record.id);
 		}
 	}
-	// What went to the agent stood first in the line.
-	const items = [...open.values()];
-	return [...items.filter(item => item.sent), ...items.filter(item => !item.sent)];
+	const items = [...open.values()].sort((a, b) => a.at - b.at);
+	return { items: items.map(({ message, standing }) => ({ message, standing })), held };
 }
 
 function lineRecord(data: unknown): LineRecord | undefined {
@@ -91,6 +108,7 @@ function lineRecord(data: unknown): LineRecord | undefined {
 			},
 		};
 	}
+	if (data.op === "hold") return { op: "hold" };
 	if (typeof data.id !== "string") return undefined;
 	if (data.op === "edit") {
 		if (typeof data.text !== "string") return undefined;
@@ -101,7 +119,7 @@ function lineRecord(data: unknown): LineRecord | undefined {
 			...(Array.isArray(data.images) && { images: data.images.filter(isImage) }),
 		};
 	}
-	if (data.op === "remove" || data.op === "send" || data.op === "back" || data.op === "doubt") {
+	if (data.op === "remove" || data.op === "send" || data.op === "back" || data.op === "doubt" || data.op === "again") {
 		return { op: data.op, id: data.id };
 	}
 	return undefined;
