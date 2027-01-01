@@ -12,6 +12,9 @@ export const CODEX_PROGRAM: ProgramSpec = {
 };
 
 /** Codex at `where` (a setting), or on PATH. */
-export function findCodex(options?: { where?: string; env?: Record<string, string | undefined> }): Promise<FoundProgram> {
+export function findCodex(options?: {
+	where?: string;
+	env?: Record<string, string | undefined>;
+}): Promise<FoundProgram> {
 	return findProgram(CODEX_PROGRAM, options);
 }

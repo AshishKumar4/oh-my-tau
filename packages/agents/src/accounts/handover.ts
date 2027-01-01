@@ -47,7 +47,12 @@ export function handover(kind: AgentKind, auth: AuthStorage, sessionId: string):
 	// Codex runs on a sign-in, agy on the account its stored marker names: anything else leaves the program its own.
 	if (kind === "codex") return new HomeHandover(of("openai-codex"), isSignIn, codexHomeFor, true);
 	if (kind === "agy") {
-		return new HomeHandover(of("antigravity-cli"), account => !isSignIn(account), async account => agyAccountHome(account.secret), false);
+		return new HomeHandover(
+			of("antigravity-cli"),
+			account => !isSignIn(account),
+			async account => agyAccountHome(account.secret),
+			false,
+		);
 	}
 	return new TokenHandover(of, TOKEN_PROVIDERS[kind]);
 }
@@ -163,7 +168,8 @@ class HomeHandover extends AccountHandover {
 		const renewal = this.takeRenewal();
 		const account = renewal || !this.#pick?.account ? await this.#served(this.#model, renewal) : this.#pick.account;
 		this.#pick = undefined;
-		if (account && account.secret === renewal?.refused) throw new Error(`The token of ${account.label} could not be renewed`);
+		if (account && account.secret === renewal?.refused)
+			throw new Error(`The token of ${account.label} could not be renewed`);
 		if (!account && this.#accounts.keeps()) throw new Error("No account of Omoi Agent serves this agent now");
 		this.account = account;
 		if (!account) return {};
@@ -225,14 +231,19 @@ class TokenHandover extends AccountHandover {
 			credentials: {
 				oauthToken: async (provider, refused) => {
 					const renewal: Renewal | undefined =
-						refused !== undefined ? { refused } : this.account?.provider === provider ? this.takeRenewal() : undefined;
+						refused !== undefined
+							? { refused }
+							: this.account?.provider === provider
+								? this.takeRenewal()
+								: undefined;
 					const picked = this.#pick;
 					// The turn's pick, where it found an account; a pick that found none is made anew.
 					const account =
 						picked?.provider === provider && picked.account && !renewal
 							? picked.account
 							: await this.#pickFor(provider, picked?.model, renewal);
-					if (account && account.secret === refused) throw new Error(`The token of ${account.label} could not be renewed`);
+					if (account && account.secret === refused)
+						throw new Error(`The token of ${account.label} could not be renewed`);
 					if (!account) {
 						// The store keeps accounts of the provider and serves none: the program does not run on its own.
 						if (this.#of(provider).keeps()) throw new Error(`No account of Omoi Agent serves ${provider} now`);

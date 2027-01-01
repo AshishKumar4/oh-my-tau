@@ -252,7 +252,10 @@ export class Steps {
 		return step;
 	}
 
-	#update(step: AssistantMessage, event: Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"]) {
+	#update(
+		step: AssistantMessage,
+		event: Extract<AgentSessionEvent, { type: "message_update" }>["assistantMessageEvent"],
+	) {
 		this.#sink.emit({ type: "message_update", message: step, assistantMessageEvent: event });
 	}
 }

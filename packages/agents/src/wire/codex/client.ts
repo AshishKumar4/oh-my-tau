@@ -90,7 +90,10 @@ export class CodexClient {
 			);
 			const late = Promise.withResolvers<never>();
 			const timer = setTimeout(
-				() => late.reject(new Error(`Codex did not answer within ${INITIALIZE_DEADLINE_MS / 1000} seconds of its start`)),
+				() =>
+					late.reject(
+						new Error(`Codex did not answer within ${INITIALIZE_DEADLINE_MS / 1000} seconds of its start`),
+					),
 				INITIALIZE_DEADLINE_MS,
 			);
 			const { userAgent } = await Promise.race([introduced, late.promise]).finally(() => clearTimeout(timer));
@@ -114,7 +117,8 @@ export class CodexClient {
 		});
 		return promise.then(result => {
 			const decoded = schema(result);
-			if (decoded instanceof type.errors) throw new Error(`Codex answered ${method} in a form Omoi does not read: ${frameProblem(decoded)}`);
+			if (decoded instanceof type.errors)
+				throw new Error(`Codex answered ${method} in a form Omoi does not read: ${frameProblem(decoded)}`);
 			return decoded;
 		});
 	}

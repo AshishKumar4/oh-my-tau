@@ -86,7 +86,6 @@ function ask(method: string, params: object): Promise<Json> {
 let active: { thread: string; turn: string; steered: (input: HeldItem) => void; stop: () => void } | undefined;
 let total = { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
 
-
 function userItem(input: unknown, clientId: unknown): HeldItem {
 	return {
 		type: "userMessage",
@@ -115,13 +114,20 @@ function keep(thread: string, turn: string, value: Json) {
 function say(thread: string, turn: string, text: string) {
 	const id = `msg-${crypto.randomUUID().slice(0, 8)}`;
 	notify("item/started", { threadId: thread, turnId: turn, item: { type: "agentMessage", id, text: "" } });
-	for (const piece of text.match(/.{1,5}/gs) ?? []) notify("item/agentMessage/delta", { threadId: thread, turnId: turn, itemId: id, delta: piece });
+	for (const piece of text.match(/.{1,5}/gs) ?? [])
+		notify("item/agentMessage/delta", { threadId: thread, turnId: turn, itemId: id, delta: piece });
 	notify("item/completed", { threadId: thread, turnId: turn, item: { type: "agentMessage", id, text } });
 	keep(thread, turn, { type: "agentMessage", id, text });
 }
 
 function spend(thread: string, turn: string) {
-	const last = { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 400, outputTokens: 200, reasoningOutputTokens: 50 };
+	const last = {
+		totalTokens: 1200,
+		inputTokens: 1000,
+		cachedInputTokens: 400,
+		outputTokens: 200,
+		reasoningOutputTokens: 50,
+	};
 	total = {
 		totalTokens: total.totalTokens + last.totalTokens,
 		inputTokens: total.inputTokens + last.inputTokens,
@@ -129,7 +135,11 @@ function spend(thread: string, turn: string) {
 		outputTokens: total.outputTokens + last.outputTokens,
 		reasoningOutputTokens: total.reasoningOutputTokens + last.reasoningOutputTokens,
 	};
-	notify("thread/tokenUsage/updated", { threadId: thread, turnId: turn, tokenUsage: { total, last, modelContextWindow: 272000 } });
+	notify("thread/tokenUsage/updated", {
+		threadId: thread,
+		turnId: turn,
+		tokenUsage: { total, last, modelContextWindow: 272000 },
+	});
 }
 
 function end(thread: string, turn: string, status: string, error: Json | null = null) {
@@ -159,10 +169,23 @@ async function play(thread: string, turn: string, text: string) {
 		case "run": {
 			const command = rest.join(" ") || "ls";
 			const id = `cmd-${crypto.randomUUID().slice(0, 8)}`;
-			const running = { type: "commandExecution", id, command, cwd: process.cwd(), status: "inProgress", commandActions: [] };
+			const running = {
+				type: "commandExecution",
+				id,
+				command,
+				cwd: process.cwd(),
+				status: "inProgress",
+				commandActions: [],
+			};
 			item(thread, turn, running, false);
 			if (!never) {
-				const answer = await ask("item/commandExecution/requestApproval", { threadId: thread, turnId: turn, itemId: id, command, reason: "It lists the files" });
+				const answer = await ask("item/commandExecution/requestApproval", {
+					threadId: thread,
+					turnId: turn,
+					itemId: id,
+					command,
+					reason: "It lists the files",
+				});
 				if (answer.decision === "decline" || answer.decision === "cancel") {
 					item(thread, turn, { ...running, status: "declined" });
 					return end(thread, turn, "completed");
@@ -184,7 +207,12 @@ async function play(thread: string, turn: string, text: string) {
 				{ path: file, kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-old\n+new\n" },
 				{ path: path.join(process.cwd(), "new.txt"), kind: { type: "add" }, diff: "hello\n" },
 			];
-			item(thread, turn, { type: "fileChange", id: `patch-${crypto.randomUUID().slice(0, 8)}`, changes, status: "completed" });
+			item(thread, turn, {
+				type: "fileChange",
+				id: `patch-${crypto.randomUUID().slice(0, 8)}`,
+				changes,
+				status: "completed",
+			});
 			say(thread, turn, "Edited.");
 			return end(thread, turn, "completed");
 		}
@@ -222,7 +250,8 @@ async function play(thread: string, turn: string, text: string) {
 					},
 				],
 			});
-			const color = isRecord(answer.answers) && isRecord(answer.answers.color) ? answer.answers.color.answers : undefined;
+			const color =
+				isRecord(answer.answers) && isRecord(answer.answers.color) ? answer.answers.color.answers : undefined;
 			say(thread, turn, `You chose ${Array.isArray(color) ? color.join(", ") : "nothing"}.`);
 			return end(thread, turn, "completed");
 		}
@@ -241,15 +270,51 @@ async function play(thread: string, turn: string, text: string) {
 			return end(thread, turn, "completed");
 		case "limit":
 			notify("account/rateLimits/updated", {
-				rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 2_000_000_000 }, secondary: null },
+				rateLimits: {
+					limitId: "codex",
+					primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 2_000_000_000 },
+					secondary: null,
+				},
 			});
-			return end(thread, turn, "failed", { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded", additionalDetails: null });
+			return end(thread, turn, "failed", {
+				message: "You've hit your usage limit.",
+				codexErrorInfo: "usageLimitExceeded",
+				additionalDetails: null,
+			});
 		case "helper": {
 			const helper = `thread-${crypto.randomUUID().slice(0, 8)}`;
-			const call = { type: "collabAgentToolCall", id: "collab-1", tool: "spawnAgent", status: "inProgress", senderThreadId: thread, receiverThreadIds: [helper], prompt: "Look at the tests", model: "gpt-5.5-mini", reasoningEffort: null, agentsStates: {} };
+			const call = {
+				type: "collabAgentToolCall",
+				id: "collab-1",
+				tool: "spawnAgent",
+				status: "inProgress",
+				senderThreadId: thread,
+				receiverThreadIds: [helper],
+				prompt: "Look at the tests",
+				model: "gpt-5.5-mini",
+				reasoningEffort: null,
+				agentsStates: {},
+			};
 			item(thread, turn, call, false);
-			item(helper, "helper-turn", { type: "commandExecution", id: "helper-cmd", command: "bun test", cwd: process.cwd(), status: "completed", aggregatedOutput: "ok", exitCode: 0, commandActions: [] });
-			notify("item/completed", { threadId: thread, turnId: turn, item: { ...call, status: "completed", agentsStates: { [helper]: { status: "completed", message: "All pass" } } } });
+			item(helper, "helper-turn", {
+				type: "commandExecution",
+				id: "helper-cmd",
+				command: "bun test",
+				cwd: process.cwd(),
+				status: "completed",
+				aggregatedOutput: "ok",
+				exitCode: 0,
+				commandActions: [],
+			});
+			notify("item/completed", {
+				threadId: thread,
+				turnId: turn,
+				item: {
+					...call,
+					status: "completed",
+					agentsStates: { [helper]: { status: "completed", message: "All pass" } },
+				},
+			});
 			say(thread, turn, "The helper is done.");
 			return end(thread, turn, "completed");
 		}
@@ -264,7 +329,13 @@ async function play(thread: string, turn: string, text: string) {
 			return end(thread, turn, "completed");
 		}
 		default:
-			notify("item/reasoning/summaryTextDelta", { threadId: thread, turnId: turn, itemId: "r1", delta: "Thinking it over.", summaryIndex: 0 });
+			notify("item/reasoning/summaryTextDelta", {
+				threadId: thread,
+				turnId: turn,
+				itemId: "r1",
+				delta: "Thinking it over.",
+				summaryIndex: 0,
+			});
 			say(thread, turn, `Done: ${text}`);
 			spend(thread, turn);
 			return end(thread, turn, "completed");
@@ -301,8 +372,13 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 			return { data: turns, nextCursor: turns.length < all.length ? "more" : null, backwardsCursor: null };
 		}
 		case "thread/list": {
-			const wanted = Array.isArray(params.includedThreadIds) ? params.includedThreadIds.map(String) : [...threads.keys()];
-			return { data: params.archived === true ? [] : wanted.filter(id => threads.has(id)).map(id => ({ id })), nextCursor: null };
+			const wanted = Array.isArray(params.includedThreadIds)
+				? params.includedThreadIds.map(String)
+				: [...threads.keys()];
+			return {
+				data: params.archived === true ? [] : wanted.filter(id => threads.has(id)).map(id => ({ id })),
+				nextCursor: null,
+			};
 		}
 		case "thread/fork": {
 			const source = threads.get(String(params.threadId));
@@ -329,20 +405,72 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 			// As Codex does for a client of its second protocol: the compaction is an item, begun and, a while later, done.
 			const compaction = { type: "contextCompaction", id: "compaction-1" };
 			item(threadId, "compact", compaction, false);
-			setTimeout(() => notify("item/completed", { threadId, turnId: "compact", item: compaction, completedAtMs: Date.now() }), 300);
+			setTimeout(
+				() =>
+					notify("item/completed", { threadId, turnId: "compact", item: compaction, completedAtMs: Date.now() }),
+				300,
+			);
 			return {};
 		}
 		case "model/list":
 			return {
 				data: [
-					{ id: "m1", model: "gpt-5.5", displayName: "GPT-5.5", hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "low", description: "" }, { reasoningEffort: "medium", description: "" }, { reasoningEffort: "high", description: "" }], defaultReasoningEffort: "medium", inputModalities: ["text", "image"], isDefault: true },
-					{ id: "m2", model: "gpt-5.5-mini", displayName: "GPT-5.5 mini", hidden: false, supportedReasoningEfforts: [{ reasoningEffort: "low", description: "" }], defaultReasoningEffort: "low", inputModalities: ["text"], isDefault: false },
-					{ id: "m3", model: "secret", displayName: "Secret", hidden: true, supportedReasoningEfforts: [], defaultReasoningEffort: "low", inputModalities: ["text"], isDefault: false },
+					{
+						id: "m1",
+						model: "gpt-5.5",
+						displayName: "GPT-5.5",
+						hidden: false,
+						supportedReasoningEfforts: [
+							{ reasoningEffort: "low", description: "" },
+							{ reasoningEffort: "medium", description: "" },
+							{ reasoningEffort: "high", description: "" },
+						],
+						defaultReasoningEffort: "medium",
+						inputModalities: ["text", "image"],
+						isDefault: true,
+					},
+					{
+						id: "m2",
+						model: "gpt-5.5-mini",
+						displayName: "GPT-5.5 mini",
+						hidden: false,
+						supportedReasoningEfforts: [{ reasoningEffort: "low", description: "" }],
+						defaultReasoningEffort: "low",
+						inputModalities: ["text"],
+						isDefault: false,
+					},
+					{
+						id: "m3",
+						model: "secret",
+						displayName: "Secret",
+						hidden: true,
+						supportedReasoningEfforts: [],
+						defaultReasoningEffort: "low",
+						inputModalities: ["text"],
+						isDefault: false,
+					},
 				],
 				nextCursor: null,
 			};
 		case "skills/list":
-			return { data: [{ cwd: process.cwd(), skills: [{ name: "release", description: "Cut a release", path: "/skills/release/SKILL.md", scope: "user", enabled: true, pluginId: null }], errors: [] }] };
+			return {
+				data: [
+					{
+						cwd: process.cwd(),
+						skills: [
+							{
+								name: "release",
+								description: "Cut a release",
+								path: "/skills/release/SKILL.md",
+								scope: "user",
+								enabled: true,
+								pluginId: null,
+							},
+						],
+						errors: [],
+					},
+				],
+			};
 		case "turn/start": {
 			const threadId = String(params.threadId);
 			const thread = threads.get(threadId);
@@ -363,7 +491,8 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 		}
 		case "turn/steer": {
 			const running = active;
-			if (!running || running.turn !== params.expectedTurnId) throw Object.assign(new Error("no active turn to steer"), { code: -32600 });
+			if (!running || running.turn !== params.expectedTurnId)
+				throw Object.assign(new Error("no active turn to steer"), { code: -32600 });
 			const input = userItem(params.input, params.clientUserMessageId);
 			threads.get(running.thread)?.turns.at(-1)?.items.push(input);
 			save();

@@ -104,10 +104,7 @@ export class SessionServer implements Dialogs {
 
 	permission(ask: PermissionAsk, signal: AbortSignal): Promise<"allow" | "always" | "deny" | undefined> {
 		const { title, options } = permissionChoice(this.#name, ask);
-		return this.#ask(
-			(client, settled) => client.showSelect(title, options, settled).then(permissionAnswer),
-			signal,
-		);
+		return this.#ask((client, settled) => client.showSelect(title, options, settled).then(permissionAnswer), signal);
 	}
 
 	/**

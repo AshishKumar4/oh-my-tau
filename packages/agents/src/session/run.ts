@@ -38,7 +38,8 @@ export interface AgentSessionArgs {
  * Variables that name the terminal a process sits in (Omoi Agent's `getTerminalId` falls back to them): an agent
  * session has none.
  */
-const TERMINAL_VARIABLES = /^(ZELLIJ_.*|TMUX_PANE|CMUX_SURFACE_ID|KITTY_WINDOW_ID|WEZTERM_PANE|TERM_SESSION_ID|WT_SESSION)$/;
+const TERMINAL_VARIABLES =
+	/^(ZELLIJ_.*|TMUX_PANE|CMUX_SURFACE_ID|KITTY_WINDOW_ID|WEZTERM_PANE|TERM_SESSION_ID|WT_SESSION)$/;
 
 /**
  * An agent session is no terminal's session, though the service runs it in a window: it reads no input there, and

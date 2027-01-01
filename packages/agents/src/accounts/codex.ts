@@ -34,8 +34,13 @@ function accountHomes(): string {
  * What a Codex process on `home` needs beside it: on an account's home, the user's databases, and the account's
  * sign-in read from its file and from nowhere else.
  */
-export function codexLaunch(home: string | undefined): { env: Record<string, string>; args: string[]; onAccount: boolean } {
-	if (home === undefined || path.resolve(home) === path.resolve(userCodexHome())) return { env: {}, args: [], onAccount: false };
+export function codexLaunch(home: string | undefined): {
+	env: Record<string, string>;
+	args: string[];
+	onAccount: boolean;
+} {
+	if (home === undefined || path.resolve(home) === path.resolve(userCodexHome()))
+		return { env: {}, args: [], onAccount: false };
 	return {
 		onAccount: true,
 		env: { CODEX_SQLITE_HOME: userCodexHome() },

@@ -10,7 +10,13 @@ import { home, stops, useHomes } from "./harness";
 
 /** A sign-in of the store, far from running out, so that nothing renews it. */
 function signIn(name: string): OAuthCredential {
-	return { type: "oauth", access: `access-${name}`, refresh: `refresh-${name}`, expires: Date.now() + 86_400_000, email: `${name}@example.test` };
+	return {
+		type: "oauth",
+		access: `access-${name}`,
+		refresh: `refresh-${name}`,
+		expires: Date.now() + 86_400_000,
+		email: `${name}@example.test`,
+	};
 }
 
 /** The access token the store keeps for the account in row `id`. */

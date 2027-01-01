@@ -37,13 +37,16 @@ describe("an agent session in a terminal", () => {
 		stops.push(async () => watcher.close());
 		const cli = path.join(import.meta.dir, "..", "..", "coding-agent", "src", "cli.ts");
 		// `script` gives it a terminal of its own, as the service's window does; a multiplexer names the pane.
-		const child = Bun.spawn(["script", "-qec", `exec "${process.execPath}" "${cli}" agent-session codex`, "/dev/null"], {
-			cwd,
-			env: childEnvironment({ PATH: `${bin}:${Bun.env.PATH ?? ""}`, CODEX_HOME: codexHome, TMUX_PANE: "%42" }),
-			stdin: "ignore",
-			stdout: "ignore",
-			stderr: "inherit",
-		});
+		const child = Bun.spawn(
+			["script", "-qec", `exec "${process.execPath}" "${cli}" agent-session codex`, "/dev/null"],
+			{
+				cwd,
+				env: childEnvironment({ PATH: `${bin}:${Bun.env.PATH ?? ""}`, CODEX_HOME: codexHome, TMUX_PANE: "%42" }),
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "inherit",
+			},
+		);
 		const pid = Number.parseInt(await told.promise, 10);
 		stops.push(async () => {
 			process.kill(pid, "SIGTERM");
@@ -60,7 +63,9 @@ describe("an agent session in a terminal", () => {
 		const agentDir = path.join(home.path(), ".omp", "agent");
 		expect(texts(path.join(agentDir, "terminal-sessions")).filter(text => text.includes(file))).toEqual([]);
 		expect(texts(path.join(agentDir, "custom-session-files")).filter(text => text.includes(file))).toHaveLength(1);
-		const started = (await standinLog(path.join(codexHome, "standin.log"))).find(line => Array.isArray(line.environment));
+		const started = (await standinLog(path.join(codexHome, "standin.log"))).find(line =>
+			Array.isArray(line.environment),
+		);
 		expect(Array.isArray(started?.environment) && started.environment).not.toContain("TMUX_PANE");
 	});
 });

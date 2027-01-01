@@ -44,7 +44,11 @@ export class StandInStore {
 		for (const [id, inputs] of Object.entries(saved.conversations)) {
 			if (Array.isArray(inputs)) this.conversations.set(id, inputs.filter(isHeld));
 		}
-		this.taken.splice(0, this.taken.length, ...saved.taken.filter(isHeld).map(input => ({ id: input.id ?? "", text: input.text })));
+		this.taken.splice(
+			0,
+			this.taken.length,
+			...saved.taken.filter(isHeld).map(input => ({ id: input.id ?? "", text: input.text })),
+		);
 	}
 
 	/** The inputs `conversation` holds now. */
@@ -174,8 +178,7 @@ export class StandIn implements Agent {
 
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.#options.opens;
-		const id =
-			conversation !== undefined && this.#store.held(conversation) ? conversation : this.#store.create();
+		const id = conversation !== undefined && this.#store.held(conversation) ? conversation : this.#store.create();
 		this.conversation = id;
 		const held = this.#store.held(id) ?? [];
 		const inputs = this.#options.tellsNoInputs

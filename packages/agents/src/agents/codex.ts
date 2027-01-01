@@ -70,7 +70,18 @@ import {
 /** Turns read back for the inputs a conversation holds: the last one, and the one before for a turn just begun. */
 const HELD_TURNS = 2;
 /** Every kind of program a Codex thread may come of. */
-const THREAD_SOURCES = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"];
+const THREAD_SOURCES = [
+	"cli",
+	"vscode",
+	"exec",
+	"appServer",
+	"subAgent",
+	"subAgentReview",
+	"subAgentCompact",
+	"subAgentThreadSpawn",
+	"subAgentOther",
+	"unknown",
+];
 /** Turns read at a time while looking for one to rewind to. */
 const TURNS_PAGE = 50;
 
@@ -91,7 +102,13 @@ function policyOf(settings: AgentSettings): CodexPolicy {
 function sandboxPolicy(policy: CodexPolicy): object {
 	return policy.sandbox === "danger-full-access"
 		? { type: "dangerFullAccess" }
-		: { type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+		: {
+				type: "workspaceWrite",
+				writableRoots: [],
+				networkAccess: false,
+				excludeTmpdirEnvVar: false,
+				excludeSlashTmp: false,
+			};
 }
 
 /** What a request Codex sends waits for: the user's reply, turned into Codex's answer. */
@@ -248,8 +265,12 @@ export class CodexAgent implements Agent {
 				for (const item of turn.items ?? []) {
 					for (const event of historyEvents(item, this.#cwd)) tell(event, item.completedAtMs ?? item.startedAtMs);
 				}
-				const reason: TurnEndReason = turn.status === "interrupted" ? "stopped" : turn.status === "failed" ? "failed" : "done";
-				tell({ type: "turn_end", turn: turn.id, reason, ...(turn.error && { error: turn.error.message }) }, (turn.completedAt ?? 0) * 1000);
+				const reason: TurnEndReason =
+					turn.status === "interrupted" ? "stopped" : turn.status === "failed" ? "failed" : "done";
+				tell(
+					{ type: "turn_end", turn: turn.id, reason, ...(turn.error && { error: turn.error.message }) },
+					(turn.completedAt ?? 0) * 1000,
+				);
 			}
 			cursor = page.nextCursor ?? undefined;
 		} while (cursor);
@@ -268,7 +289,13 @@ export class CodexAgent implements Agent {
 				if (item.type !== "userMessage") return [];
 				const content = item.content ?? [];
 				const images = content.filter(part => part.type === "image" || part.type === "localImage").length;
-				return [{ ...(item.clientId ? { id: item.clientId } : {}), text: inputText(content), ...(images > 0 && { images }) }];
+				return [
+					{
+						...(item.clientId ? { id: item.clientId } : {}),
+						text: inputText(content),
+						...(images > 0 && { images }),
+					},
+				];
 			}),
 		);
 		return { inputs, ...(!turns.nextCursor && { inputsFrom: 0 }) };
@@ -278,7 +305,9 @@ export class CodexAgent implements Agent {
 		const thread = this.#requireThread();
 		const sent = this.#send(input, "prompt");
 		const policy = policyOf(this.#settings);
-		const changed = this.#policy && (this.#policy.approvalPolicy !== policy.approvalPolicy || this.#policy.sandbox !== policy.sandbox);
+		const changed =
+			this.#policy &&
+			(this.#policy.approvalPolicy !== policy.approvalPolicy || this.#policy.sandbox !== policy.sandbox);
 		const plan = this.#settings.mode.plan;
 		const started = await this.#client
 			.request(
@@ -358,7 +387,11 @@ export class CodexAgent implements Agent {
 		const models: AgentModel[] = [];
 		let cursor: string | null | undefined;
 		do {
-			const page = await this.#client.request("model/list", { cursor: cursor ?? null, includeHidden: false }, modelListResult);
+			const page = await this.#client.request(
+				"model/list",
+				{ cursor: cursor ?? null, includeHidden: false },
+				modelListResult,
+			);
 			for (const model of page.data) {
 				if (model.hidden) continue;
 				models.push({
@@ -420,7 +453,13 @@ export class CodexAgent implements Agent {
 		do {
 			const page: CodexTurns = await this.#client.request(
 				"thread/turns/list",
-				{ threadId: thread, cursor: cursor ?? null, limit: TURNS_PAGE, sortDirection: "desc", itemsView: "notLoaded" },
+				{
+					threadId: thread,
+					cursor: cursor ?? null,
+					limit: TURNS_PAGE,
+					sortDirection: "desc",
+					itemsView: "notLoaded",
+				},
 				turnsListResult,
 			);
 			const ended = page.data.find(listed => listed.status !== undefined && listed.status !== "inProgress");
@@ -437,12 +476,23 @@ export class CodexAgent implements Agent {
 		do {
 			const page: CodexTurns = await this.#client.request(
 				"thread/turns/list",
-				{ threadId: thread, cursor: cursor ?? null, limit: TURNS_PAGE, sortDirection: "desc", itemsView: "notLoaded" },
+				{
+					threadId: thread,
+					cursor: cursor ?? null,
+					limit: TURNS_PAGE,
+					sortDirection: "desc",
+					itemsView: "notLoaded",
+				},
 				turnsListResult,
 			);
 			for (const listed of page.data) {
 				if (listed.id === turn) {
-					if (newer !== undefined) await this.#client.request("thread/revert", { threadId: thread, beforeTurnId: newer }, type("object"));
+					if (newer !== undefined)
+						await this.#client.request(
+							"thread/revert",
+							{ threadId: thread, beforeTurnId: newer },
+							type("object"),
+						);
 					return;
 				}
 				newer = listed.id;
@@ -533,7 +583,10 @@ export class CodexAgent implements Agent {
 			case "turn/plan/updated": {
 				const decoded = planUpdated(params);
 				if (decoded instanceof type.errors) return;
-				this.#emit({ type: "plan", todos: decoded.plan.map(({ step, status }): TodoItem => ({ text: step, status: todoStatus(status) })) });
+				this.#emit({
+					type: "plan",
+					todos: decoded.plan.map(({ step, status }): TodoItem => ({ text: step, status: todoStatus(status) })),
+				});
 				return;
 			}
 			case "thread/tokenUsage/updated": {
@@ -546,7 +599,8 @@ export class CodexAgent implements Agent {
 				return;
 			case "thread/name/updated": {
 				const decoded = threadNameUpdated(params);
-				if (!(decoded instanceof type.errors) && decoded.threadName) this.#emit({ type: "title", title: decoded.threadName });
+				if (!(decoded instanceof type.errors) && decoded.threadName)
+					this.#emit({ type: "title", title: decoded.threadName });
 				return;
 			}
 			case "account/rateLimits/updated": {
@@ -583,7 +637,8 @@ export class CodexAgent implements Agent {
 			case "model/rerouted": {
 				const decoded = messageEvent(params);
 				const message = decoded instanceof type.errors ? undefined : (decoded.message ?? decoded.summary);
-				if (message) this.#emit({ type: "notice", level: method === "model/rerouted" ? "info" : "warning", message });
+				if (message)
+					this.#emit({ type: "notice", level: method === "model/rerouted" ? "info" : "warning", message });
 				return;
 			}
 		}
@@ -644,7 +699,8 @@ export class CodexAgent implements Agent {
 				return;
 			}
 			case "agentMessage":
-				if (completed && !this.#streamed.delete(item.id) && item.text) this.#emit({ type: "text", delta: item.text, subagent });
+				if (completed && !this.#streamed.delete(item.id) && item.text)
+					this.#emit({ type: "text", delta: item.text, subagent });
 				return;
 			case "reasoning":
 				if (completed && !this.#streamed.delete(item.id) && item.summary?.length)
@@ -659,7 +715,11 @@ export class CodexAgent implements Agent {
 		const call = callOf(item, this.#cwd);
 		if (!call) return;
 		if (!completed) {
-			if (item.type === "fileChange") this.#changes.set(item.id, (item.changes ?? []).map(change => change.path));
+			if (item.type === "fileChange")
+				this.#changes.set(
+					item.id,
+					(item.changes ?? []).map(change => change.path),
+				);
 			this.#emit({ type: "tool_start", call: item.id, ...call, subagent });
 			return;
 		}
@@ -673,7 +733,12 @@ export class CodexAgent implements Agent {
 	#collab(item: CodexItem, completed: boolean): void {
 		const threads = item.receiverThreadIds ?? [];
 		if (!completed) {
-			this.#emit({ type: "tool_start", call: item.id, tool: "task", args: { description: item.prompt ?? item.tool ?? "" } });
+			this.#emit({
+				type: "tool_start",
+				call: item.id,
+				tool: "task",
+				args: { description: item.prompt ?? item.tool ?? "" },
+			});
 			for (const thread of threads) {
 				if (this.#subagents.has(thread)) continue;
 				this.#subagents.set(thread, item.id);
@@ -694,8 +759,15 @@ export class CodexAgent implements Agent {
 			if (!ended || !this.#subagents.delete(thread)) continue;
 			this.#emit({ type: "subagent_end", id: thread, status: ended, output: state.message ?? undefined });
 		}
-		const report = states.map(([thread, state]) => `${thread}: ${state.status}${state.message ? `\n${state.message}` : ""}`);
-		this.#emit({ type: "tool_end", call: item.id, output: report.join("\n\n") || (item.tool ?? ""), isError: item.status === "failed" });
+		const report = states.map(
+			([thread, state]) => `${thread}: ${state.status}${state.message ? `\n${state.message}` : ""}`,
+		);
+		this.#emit({
+			type: "tool_end",
+			call: item.id,
+			output: report.join("\n\n") || (item.tool ?? ""),
+			isError: item.status === "failed",
+		});
 	}
 
 	#usage(usage: { total: CodexTokens; last: CodexTokens; modelContextWindow?: number | null }): void {
@@ -727,7 +799,11 @@ export class CodexAgent implements Agent {
 		else if (isSignedOutError(error?.codexErrorInfo)) reason = "signed_out";
 		else reason = "failed";
 		if (reason === "limit") {
-			this.#emit({ type: "rate_limited", message: error?.message ?? "Codex's limit is reached", until: resetAt(this.#limits) });
+			this.#emit({
+				type: "rate_limited",
+				message: error?.message ?? "Codex's limit is reached",
+				until: resetAt(this.#limits),
+			});
 		} else if (reason === "signed_out") {
 			this.#emit({ type: "signed_out", message: error?.message ?? "Codex is signed out" });
 		}
@@ -763,7 +839,14 @@ export class CodexAgent implements Agent {
 				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				return this.#ask(
 					request,
-					{ type: "permission", request, call: decoded.itemId, action: "command", title: decoded.command ?? "a command", reason: decoded.reason ?? undefined },
+					{
+						type: "permission",
+						request,
+						call: decoded.itemId,
+						action: "command",
+						title: decoded.command ?? "a command",
+						reason: decoded.reason ?? undefined,
+					},
 					decision,
 				);
 			}
@@ -772,15 +855,35 @@ export class CodexAgent implements Agent {
 				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
 				const files = this.#changes.get(decoded.itemId) ?? [];
 				const title = files.length > 0 ? files.join(", ") : (decoded.grantRoot ?? "files");
-				return this.#ask(request, { type: "permission", request, call: decoded.itemId, action: "edit", title, reason: decoded.reason ?? undefined }, decision);
+				return this.#ask(
+					request,
+					{
+						type: "permission",
+						request,
+						call: decoded.itemId,
+						action: "edit",
+						title,
+						reason: decoded.reason ?? undefined,
+					},
+					decision,
+				);
 			}
 			case "item/permissions/requestApproval": {
 				const decoded = permissionsApproval(params);
 				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
-				const asked = [decoded.permissions.network ? "the network" : "", decoded.permissions.fileSystem ? "more of the file system" : ""].filter(Boolean);
+				const asked = [
+					decoded.permissions.network ? "the network" : "",
+					decoded.permissions.fileSystem ? "more of the file system" : "",
+				].filter(Boolean);
 				return this.#ask(
 					request,
-					{ type: "permission", request, action: "other", title: `use ${asked.join(" and ") || "more permissions"}`, reason: decoded.reason ?? undefined },
+					{
+						type: "permission",
+						request,
+						action: "other",
+						title: `use ${asked.join(" and ") || "more permissions"}`,
+						reason: decoded.reason ?? undefined,
+					},
 					reply =>
 						reply.type === "allow"
 							? { permissions: granted(decoded.permissions), scope: reply.always ? "session" : "turn" }
@@ -790,21 +893,24 @@ export class CodexAgent implements Agent {
 			case "item/tool/requestUserInput": {
 				const decoded = userInputRequest(params);
 				if (decoded instanceof type.errors) return Promise.reject(new Error(frameProblem(decoded)));
-				const questions = decoded.questions.map(
-					(question): Question => ({
-						id: question.id,
-						header: question.header,
-						question: question.question,
-						options: (question.options ?? []).map(option => ({ label: option.label, description: option.description })),
-						multiple: false,
-						other: question.isOther,
-						secret: question.isSecret,
-					}),
-				);
+				const questions = decoded.questions.map((question): Question => ({
+					id: question.id,
+					header: question.header,
+					question: question.question,
+					options: (question.options ?? []).map(option => ({
+						label: option.label,
+						description: option.description,
+					})),
+					multiple: false,
+					other: question.isOther,
+					secret: question.isSecret,
+				}));
 				return this.#ask(request, { type: "question", request, questions }, reply => ({
 					answers:
 						reply.type === "answers"
-							? Object.fromEntries(Object.entries(reply.answers).map(([id, answers]) => [id, { answers: [...answers] }]))
+							? Object.fromEntries(
+									Object.entries(reply.answers).map(([id, answers]) => [id, { answers: [...answers] }]),
+								)
 							: {},
 				}));
 			}
@@ -920,7 +1026,10 @@ function historyEvents(item: CodexItem, cwd: string): AgentEvent[] {
 function callOf(item: CodexItem, cwd: string): { tool: string; args: Record<string, unknown> } | undefined {
 	switch (item.type) {
 		case "commandExecution":
-			return { tool: "bash", args: { command: item.command ?? "", ...(item.cwd !== undefined && { cwd: item.cwd }) } };
+			return {
+				tool: "bash",
+				args: { command: item.command ?? "", ...(item.cwd !== undefined && { cwd: item.cwd }) },
+			};
 		case "fileChange": {
 			const paths = (item.changes ?? []).map(change => sessionPath(cwd, change.path));
 			return { tool: "edit", args: { path: paths.join(", ") } };
@@ -957,7 +1066,10 @@ function callEnd(
 		}
 		case "fileChange": {
 			const changes = (item.changes ?? []).map((change): FileChange => {
-				const movedTo = change.kind.type === "update" && change.kind.move_path ? sessionPath(cwd, change.kind.move_path) : undefined;
+				const movedTo =
+					change.kind.type === "update" && change.kind.move_path
+						? sessionPath(cwd, change.kind.move_path)
+						: undefined;
 				return {
 					path: sessionPath(cwd, change.path),
 					kind: change.kind.type,
@@ -967,11 +1079,18 @@ function callEnd(
 			});
 			const output = failed
 				? `The change was not made${item.status === "declined" ? ": it was not allowed" : ""}.`
-				: changes.map(change => `${change.kind === "add" ? "Added" : change.kind === "delete" ? "Deleted" : "Changed"} ${change.movedTo ?? change.path}`).join("\n");
+				: changes
+						.map(
+							change =>
+								`${change.kind === "add" ? "Added" : change.kind === "delete" ? "Deleted" : "Changed"} ${change.movedTo ?? change.path}`,
+						)
+						.join("\n");
 			return { output, isError: failed, changes: failed ? undefined : changes };
 		}
 		case "mcpToolCall": {
-			const text = (item.result?.content ?? []).flatMap(part => (isRecord(part) && typeof part.text === "string" ? [part.text] : [])).join("\n");
+			const text = (item.result?.content ?? [])
+				.flatMap(part => (isRecord(part) && typeof part.text === "string" ? [part.text] : []))
+				.join("\n");
 			return { output: item.error?.message ?? (text || streamed), isError: failed || item.error != null };
 		}
 		case "webSearch":

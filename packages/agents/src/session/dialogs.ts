@@ -34,7 +34,8 @@ export function questionForm(agentName: string, questions: readonly Question[]):
 				? `<select name="${name}" multiple>${rows.join("")}</select>`
 				: `<select name="${name}"><option value="" selected>—</option>${rows.join("")}</select>`;
 			parts.push(`<label>${esc(question.question)} ${control}</label>`);
-			if (question.other) parts.push(`<label>Or in your own words <input name="${name}${OTHER}" type="text"></label>`);
+			if (question.other)
+				parts.push(`<label>Or in your own words <input name="${name}${OTHER}" type="text"></label>`);
 		} else {
 			const type = question.secret ? "password" : "text";
 			parts.push(`<label>${esc(question.question)} <input name="${name}" type="${type}"></label>`);
@@ -63,7 +64,10 @@ export function permissionChoice(agentName: string, ask: PermissionAsk): { title
 		return { title: `${agentName} has a plan and asks to carry it out.${plan}`, options: [CARRY_OUT, REVISE] };
 	}
 	const reason = ask.reason ? `\n${ask.reason}` : "";
-	return { title: `${agentName} asks to ${verb(ask.action)}: ${ask.title}${reason}`, options: [ALLOW, ALLOW_ALWAYS, DENY] };
+	return {
+		title: `${agentName} asks to ${verb(ask.action)}: ${ask.title}${reason}`,
+		options: [ALLOW, ALLOW_ALWAYS, DENY],
+	};
 }
 
 /** What a chosen option of {@link permissionChoice} answers. */

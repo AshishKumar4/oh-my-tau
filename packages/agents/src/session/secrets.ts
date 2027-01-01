@@ -20,7 +20,8 @@ export function cutText(text: string, secrets: readonly string[]): string {
 function cutDeep(value: unknown, secrets: readonly string[]): unknown {
 	if (typeof value === "string") return cutText(value, secrets);
 	if (Array.isArray(value)) return value.map(item => cutDeep(item, secrets));
-	if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cutDeep(item, secrets)]));
+	if (isRecord(value))
+		return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cutDeep(item, secrets)]));
 	return value;
 }
 
@@ -30,7 +31,10 @@ function cutRecord(value: Readonly<Record<string, unknown>>, secrets: readonly s
 }
 
 /** A message as the transcript gets it: every word of it without the secrets. */
-export function cutMessage<M extends UserMessage | AssistantMessage | ToolResultMessage>(message: M, secrets: readonly string[]): M {
+export function cutMessage<M extends UserMessage | AssistantMessage | ToolResultMessage>(
+	message: M,
+	secrets: readonly string[],
+): M {
 	if (secrets.length === 0) return message;
 	if (message.role === "user") {
 		const { content } = message;
@@ -41,7 +45,9 @@ export function cutMessage<M extends UserMessage | AssistantMessage | ToolResult
 		return message;
 	}
 	if (message.role === "toolResult") {
-		message.content = message.content.map(part => (part.type === "text" ? { ...part, text: cutText(part.text, secrets) } : part));
+		message.content = message.content.map(part =>
+			part.type === "text" ? { ...part, text: cutText(part.text, secrets) } : part,
+		);
 		if (isRecord(message.details)) message.details = cutRecord(message.details, secrets);
 		return message;
 	}
