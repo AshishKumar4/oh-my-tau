@@ -7,6 +7,7 @@
  *   {op:"pair"}         → {offer}, then {phone:{name, code}} answered by {confirm}, then {paired: device | null}
  */
 import * as path from "node:path";
+import { useUserEnvironment } from "@oh-my-pi/agents/environment";
 import { type IpcConnection, IpcConnection as Ipc, ipcEndpoint, IpcServer } from "@oh-my-pi/pi-natives";
 import { getBaseConfigRoot, isRecord, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { leaveDaemonAsIs } from "../daemon/client";
@@ -43,6 +44,8 @@ export function pairLink(host: string, offer: PairOffer): string {
  */
 export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 	leaveDaemonAsIs();
+	// systemd and launchd start this with a bare PATH: the agents' programs are where the user's terminal finds them.
+	useUserEnvironment();
 	const identity = await loadIdentity();
 	const devices = new DeviceStore();
 	const hub = new Hub();

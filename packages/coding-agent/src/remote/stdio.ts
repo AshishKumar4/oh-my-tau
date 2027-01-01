@@ -4,11 +4,14 @@
  * pairing: whoever can start it is the user. The end of stdin ends it at once: the panes it showed give back what
  * they changed, and nothing is left behind.
  */
+import { useUserEnvironment } from "@oh-my-pi/agents/environment";
 import { postmortem, readLines } from "@oh-my-pi/pi-utils";
 import { Hub, readyFrame } from "./hub";
 
 /** Serves until stdin ends. */
 export async function serveStdio(): Promise<void> {
+	// The app or ssh starts this with a bare PATH: the agents' programs are where the user's terminal finds them.
+	useUserEnvironment();
 	const hub = new Hub();
 	hub.start();
 	const out = process.stdout;
