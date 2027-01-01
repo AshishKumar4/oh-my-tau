@@ -3552,6 +3552,30 @@ func (v *FollowGoal) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// A text the user pinned for the session (`/keep`).
+type FollowPin struct {
+	// Word for word, as pinned.
+	Text string `json:"text"`
+	// When it was pinned, epoch ms.
+	At float64 `json:"at"`
+}
+
+func (v *FollowPin) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "FollowPin", v.decodeFrom)
+}
+
+func (v *FollowPin) decodeFrom(raw map[string]json.RawMessage) error {
+	var out FollowPin
+	d := fieldDecoder{raw: raw, owner: "FollowPin"}
+	d.required("text", &out.Text)
+	d.required("at", &out.At)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // A message the session took and that is not in the conversation yet.
 type FollowTaken struct {
 	Submission string `json:"submission"`
@@ -3705,6 +3729,8 @@ type FollowStatus struct {
 	// Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
 	Can  []string   `json:"can,omitzero"`
 	Mode *AgentMode `json:"mode,omitempty"`
+	// From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of.
+	Pins []FollowPin `json:"pins,omitzero"`
 }
 
 func (v *FollowStatus) UnmarshalJSON(data []byte) error {
@@ -3741,6 +3767,7 @@ func (v *FollowStatus) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("asking", &out.Asking)
 	d.optional("can", &out.Can)
 	d.optional("mode", &out.Mode)
+	d.optional("pins", &out.Pins)
 	if d.err != nil {
 		return d.err
 	}

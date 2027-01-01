@@ -3844,6 +3844,24 @@
 				"status"
 			]
 		},
+		"FollowPin": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string",
+					"description": "Word for word, as pinned."
+				},
+				"at": {
+					"type": "number",
+					"description": "When it was pinned, epoch ms."
+				}
+			},
+			"required": [
+				"text",
+				"at"
+			],
+			"description": "A text the user pinned for the session (`/keep`)."
+		},
 		"FollowTaken": {
 			"type": "object",
 			"properties": {
@@ -4029,6 +4047,13 @@
 				},
 				"mode": {
 					"$ref": "#/$defs/AgentMode"
+				},
+				"pins": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FollowPin"
+					},
+					"description": "From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of."
 				}
 			},
 			"description": "What a phone shows of a session around its transcript; a field without a value is absent."
