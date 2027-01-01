@@ -26,6 +26,11 @@ export interface AgentCapabilities {
 	readonly models: boolean;
 	/** The effort can change between turns: each model lists its efforts. */
 	readonly efforts: boolean;
+	/**
+	 * The conversation goes on in another account's home: every home sees the same conversations. Without it, an
+	 * account that reached its limit ends the session's turn instead of moving it.
+	 */
+	readonly movesAccounts: boolean;
 }
 
 /** A model as the agent offers it. */
@@ -70,8 +75,20 @@ export interface AgentStart {
 
 /** One message of the user, or of whoever speaks in the user's place (a supervisor, `/reground`). */
 export interface AgentInput {
+	/**
+	 * The message's number. It goes to the program where its protocol takes an id of the client's, so that the
+	 * conversation itself tells whether the message arrived ({@link AgentConversation.inputs}).
+	 */
+	readonly id: string;
 	readonly text: string;
 	readonly images?: readonly ImageContent[];
+}
+
+/** An input the saved conversation holds, as the program tells it. */
+export interface HeldInput {
+	/** The number it was sent with, where the program keeps it. */
+	readonly id?: string;
+	readonly text: string;
 }
 
 export interface Agent {
@@ -114,6 +131,12 @@ export interface AgentConversation {
 	readonly id: string;
 	readonly model?: string;
 	readonly effort?: string;
+	/**
+	 * The last inputs the conversation holds, oldest first: at least those of its last turn. The session reads in them
+	 * whether a message sent before a crash arrived. Undefined when the program tells none: such a message stands in
+	 * doubt, and the user decides.
+	 */
+	readonly inputs?: readonly HeldInput[];
 }
 
 /** The omp tool a call stands for, so that it gets that tool's card: `bash`, `read`, `edit`, `write`, `grep`, `find`, `web_search`, `fetch`; else the agent's own name. */
@@ -193,7 +216,7 @@ export type AgentEvent =
 	/** A turn began, the agent's id of it; a turn started in the agent's own window too. */
 	| { readonly type: "turn_start"; readonly turn: string }
 	/** Input the session did not send: typed in the agent's own window. */
-	| { readonly type: "user_message"; readonly input: AgentInput }
+	| { readonly type: "user_message"; readonly text: string; readonly images?: readonly ImageContent[] }
 	| { readonly type: "text"; readonly delta: string }
 	| { readonly type: "thinking"; readonly delta: string }
 	/** A call begins; `call` is the agent's id of it. */
