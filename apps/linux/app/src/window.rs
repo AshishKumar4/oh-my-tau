@@ -435,6 +435,21 @@ impl Window {
 					self.deck.switch();
 				}
 			}
+			Act::Fork => {
+				let Some(session) = entry.row.session.clone() else { return };
+				let (weak, computer) = (Rc::downgrade(self), entry.computer.clone());
+				let (part, showed) = (Rc::downgrade(&self.deck.focused()), self.deck.focused().key());
+				glib::spawn_future_local(async move {
+					let forked = computer.fork(&session).await;
+					let (Some(window), Some(part)) = (weak.upgrade(), part.upgrade()) else { return };
+					match forked {
+						Ok(Some(started)) => window.open_started(computer, started.pid, &part, showed),
+						// It goes on with the copy where it is.
+						Ok(None) => {}
+						Err(failure) => window.toast(&failure.to_string()),
+					}
+				});
+			}
 			Act::Stop => {
 				let Some(session) = &entry.row.session else { return };
 				let (weak, computer, pid) = (Rc::downgrade(self), entry.computer.clone(), session.pid);
@@ -505,7 +520,7 @@ impl Window {
 
 	fn start_session(self: &Rc<Self>, part: &Rc<Part>, showed: Option<String>, start: new::Start) {
 		let new::Start { computer, cwd, session_id, agent, .. } = start;
-		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id, agent });
+		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id, agent, fork: None });
 		let (weak, part) = (Rc::downgrade(self), Rc::downgrade(part));
 		glib::spawn_future_local(async move {
 			let started = call.await;

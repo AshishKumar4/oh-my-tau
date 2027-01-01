@@ -312,6 +312,9 @@ pub enum Request {
 		/// The agent to run there; none for Omoi Agent.
 		#[serde(skip_serializing_if = "Option::is_none")]
 		agent: Option<String>,
+		/// The conversation of another agent to go on with in a copy.
+		#[serde(skip_serializing_if = "Option::is_none")]
+		fork: Option<String>,
 	},
 	/// The agents this computer can start ([`AgentOffer`]s).
 	Agents,
@@ -497,7 +500,7 @@ mod tests {
 		let end = serde_json::to_value(Request::End { pid: 3, session_id: Some("s".into()) }).unwrap();
 		assert_eq!(end, serde_json::json!({"op": "end", "pid": 3, "sessionId": "s"}));
 		assert_eq!(serde_json::to_value(Request::Recent).unwrap(), serde_json::json!({"op": "recent"}));
-		let codex = serde_json::to_value(Request::Start { cwd: "/a".into(), session_id: None, agent: Some("codex".into()) }).unwrap();
+		let codex = serde_json::to_value(Request::Start { cwd: "/a".into(), session_id: None, agent: Some("codex".into()), fork: None }).unwrap();
 		assert_eq!(codex, serde_json::json!({"op": "start", "cwd": "/a", "agent": "codex"}));
 		// What is closed or run is named with its process, as it was shown.
 		let pane = PaneRef { id: "d.1@0%1".into(), pid: 42 };

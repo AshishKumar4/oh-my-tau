@@ -30,6 +30,8 @@ pub enum Act {
 	Below,
 	/// The terminal a session runs in.
 	Terminal,
+	/// Goes on in a copy of its conversation.
+	Fork,
 	/// Stops what a session works on.
 	Stop,
 	/// Ends a session, or closes a terminal, with Undo.
@@ -695,7 +697,7 @@ fn row_widgets(entry: &Entry, on_act: &OnAct, on_name: &OnName) -> Rc<RowWidgets
 	widgets.row.add_controller(pointer);
 	// What else can be done with it, under the right button.
 	let actions = gio::SimpleActionGroup::new();
-	for (name, what) in [("open", Act::Open), ("beside", Act::Beside), ("below", Act::Below), ("terminal", Act::Terminal), ("stop", Act::Stop), ("close", Act::Close)] {
+	for (name, what) in [("open", Act::Open), ("beside", Act::Beside), ("below", Act::Below), ("terminal", Act::Terminal), ("fork", Act::Fork), ("stop", Act::Stop), ("close", Act::Close)] {
 		let action = gio::SimpleAction::new(name, None);
 		let run = act(what);
 		action.connect_activate(move |_, _| run());
@@ -752,6 +754,9 @@ fn menu(entry: &Entry) -> gio::Menu {
 	menu.append_section(None, &opens);
 	let names = gio::Menu::new();
 	names.append(Some("Rename…"), Some("entry.rename"));
+	if session.is_some_and(|session| entry.computer.can_fork(session)) {
+		names.append(Some("Fork"), Some("entry.fork"));
+	}
 	menu.append_section(None, &names);
 	let ends = gio::Menu::new();
 	if session.is_some_and(|session| session.status == Status::Working && session.controllable) {

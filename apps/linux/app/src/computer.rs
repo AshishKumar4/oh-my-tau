@@ -16,7 +16,7 @@ use omoi_core::reach;
 use omoi_core::stream::Stream;
 use omoi_core::conversation::Failure;
 use omoi_core::drafts::Drafts;
-use omoi_core::hub::{HubSession, PaneRef, Request, SessionsChange, Status, Terminal, TerminalAct, TerminalsChange, ThemeNames};
+use omoi_core::hub::{HubSession, PaneRef, Request, SessionsChange, Started, Status, Terminal, TerminalAct, TerminalsChange, ThemeNames};
 use omoi_core::keys::Bindings;
 use omoi_core::wire::{self, Incoming, Input};
 use omp_rpc::Command;
@@ -256,9 +256,29 @@ impl Computer {
 		self.run(pid, &omp_rpc::AbortCommand {}).await
 	}
 
+	/// Whether a session can go on in a copy. Another agent tells what it can once its conversation was opened here.
+	pub fn can_fork(&self, session: &HubSession) -> bool {
+		let tells = || {
+			let chat = self.chats.borrow().get(&self.current(session.pid)).cloned()?;
+			let conversation = chat.conversation.borrow();
+			Some(conversation.status().can.as_ref()?.iter().any(|command| command == "fork"))
+		};
+		session.controllable && (session.agent.is_none() || tells() == Some(true))
+	}
+
+	/// Goes on in a copy of a session's conversation: Omoi Agent where it runs, another agent in a session of its own,
+	/// which is answered.
+	pub async fn fork(&self, session: &HubSession) -> Result<Option<Started>, Failure> {
+		if session.agent.is_none() {
+			return self.run(session.pid, &omp_rpc::ForkCommand { entry_id: None }).await.map(|_| None);
+		}
+		let cwd = session.cwd.clone().unwrap_or_else(|| session.project.clone());
+		self.ask(&Request::Start { cwd, session_id: None, agent: None, fork: session.session_id.clone() }).await.map(Some)
+	}
+
 	/// Runs a command in a session, on screen or not: one that nothing follows is opened for it, and closed after unless it
 	/// was opened or warmed meanwhile, whose new follow that would end. An open one takes the `open` as nothing.
-	async fn run<C: Command<Output = ()>>(&self, pid: i64, command: &C) -> Result<(), Failure> {
+	async fn run<C: Command<Output: 'static>>(&self, pid: i64, command: &C) -> Result<C::Output, Failure> {
 		let is_followed = || self.chats.borrow().contains_key(&pid) || self.warmed.borrow().as_ref().is_some_and(|chat| chat.pid() == pid);
 		let was_followed = is_followed();
 		self.commanded.borrow_mut().push(pid);
