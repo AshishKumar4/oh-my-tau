@@ -7,6 +7,7 @@ import { daemonEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import { homeRows } from "@oh-my-pi/pi-natives";
 import {
 	agentSessionEndpoint,
+	agentSessionsDir,
 	forgetAgentSession,
 	tellAgentSession,
 } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
@@ -245,7 +246,6 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 				pid,
 				agent,
 				title,
-				startedAt: 1,
 				sessionId: `session-${pid}`,
 				sessionFile: null,
 				project: home.join(title),
@@ -254,6 +254,14 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 			});
 		await tell(codex.pid, "codex", "Gamma", 2);
 		await tell(ended.pid, "agy", "Delta", 0);
+		// One that crashed left its state behind, and its process number went to another program.
+		const reused = roomMember("Epsilon");
+		await tell(reused.pid, "pi", "Crashed", 0);
+		const left = path.join(agentSessionsDir(), `${reused.pid}.json`);
+		fs.writeFileSync(
+			left,
+			JSON.stringify({ ...JSON.parse(fs.readFileSync(left, "utf8")), startedAt: Date.now() - 86_400_000 }),
+		);
 		stops.push(() => session.stop());
 		const session = serveSession(codex.pid, "Gamma", home.join("Gamma"), agentSessionEndpoint(codex.pid));
 

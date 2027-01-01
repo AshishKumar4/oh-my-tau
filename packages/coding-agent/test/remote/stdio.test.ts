@@ -9,7 +9,7 @@ async function speaksTheHub(wire: Wire): Promise<void> {
 		t: "ready",
 		name: expect.any(String),
 		v: 1,
-		features: ["terminals", "input-stream", "folders", "supervise", "accounts", "replies"],
+		features: ["terminals", "input-stream", "folders", "supervise", "accounts", "replies", "agents"],
 		home: expect.stringMatching(/^\//),
 	});
 	expect(await wire.next()).toEqual({ t: "sessions", sessions: [] });

@@ -116,7 +116,10 @@ export interface AgentInput {
 export interface HeldInput {
 	/** The number it was sent with, where the program keeps it. */
 	readonly id?: string;
+	/** Its words; empty for pictures alone. */
 	readonly text: string;
+	/** How many pictures it carries, where it carries any. */
+	readonly images?: number;
 }
 
 export interface Agent {
@@ -172,6 +175,11 @@ export interface AgentConversation {
 	 * doubt, and the user decides.
 	 */
 	readonly inputs?: readonly HeldInput[];
+	/**
+	 * How many inputs of the conversation come before the first of {@link inputs}: 0 when they are all of it;
+	 * undefined when the program cannot tell. It places each input, so that one without a number is known by its place.
+	 */
+	readonly inputsFrom?: number;
 }
 
 /** The omp tool a call stands for, so that it gets that tool's card: `bash`, `read`, `edit`, `write`, `grep`, `find`, `web_search`, `fetch`; else the agent's own name. */

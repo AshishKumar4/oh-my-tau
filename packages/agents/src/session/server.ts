@@ -5,7 +5,7 @@
 import { IpcServer } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { AgentSessionState } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
+import type { ToldAgentSession } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import type { Question } from "../agent";
 import { SessionClient } from "./client";
 import { permissionAnswer, permissionChoice, questionAnswers, questionForm } from "./dialogs";
@@ -14,7 +14,7 @@ import type { Dialogs, PermissionAsk, Session } from "./session";
 /** Where the session is found: its socket, and its state file, written whole at each change and gone when it ends. */
 export interface SessionPlace {
 	readonly endpoint: string;
-	tell(state: AgentSessionState): Promise<void>;
+	tell(state: ToldAgentSession): Promise<void>;
 	forget(): Promise<void>;
 }
 
@@ -27,7 +27,6 @@ export class SessionServer implements Dialogs {
 	readonly #name: string;
 	readonly #place: SessionPlace;
 	readonly #project: string;
-	readonly #startedAt = Date.now();
 	readonly #clients = new Set<SessionClient>();
 	/** Shows each open dialog on a client that connects while it is open. */
 	readonly #dialogs = new Set<(client: SessionClient) => void>();
@@ -136,10 +135,9 @@ export class SessionServer implements Dialogs {
 		const session = this.#session;
 		if (!session || this.#stopped) return this.#told;
 		const status = session.status();
-		const state: AgentSessionState = {
+		const state: ToldAgentSession = {
 			pid: process.pid,
 			agent: session.kind,
-			startedAt: this.#startedAt,
 			project: this.#project,
 			sessionFile: session.sessionManager.getSessionFile() ?? null,
 			sessionId: status.sessionId,
