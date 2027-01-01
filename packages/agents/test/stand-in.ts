@@ -99,12 +99,15 @@ export class StandInStore {
 		this.#save();
 	}
 
-	/** The turn that runs in the program's own window ends with `text`. */
-	answer(conversation: string, text: string): void {
+	/**
+	 * The turn that runs ends with `answer`: its words, or its steps in order, as the program keeps them; the one the
+	 * session sent too, as a program goes on with a turn the session stopped hearing.
+	 */
+	answer(conversation: string, answer: string | readonly Step[]): void {
 		this.#read();
 		const last = this.#toldOf(conversation).running.at(-1);
 		if (last === undefined) throw new Error(`No turn runs in ${conversation}`);
-		this.#finish(conversation, last, text);
+		this.#finish(conversation, last, answer);
 		this.#save();
 	}
 
@@ -161,10 +164,23 @@ export class StandInStore {
 						},
 					};
 					const answer = told.answers[index];
-					if (answer !== undefined) yield { at: at + 1, event: { type: "text", delta: answer } };
+					const steps = typeof answer === "string" ? [{ text: answer }] : (answer ?? []);
+					for (const [place, step] of steps.entries()) {
+						const when = at + 1 + place;
+						if ("text" in step) {
+							yield { at: when, event: { type: "text", delta: step.text } };
+							continue;
+						}
+						yield { at: when, event: { type: "tool_start", call: step.call, tool: step.tool, args: {} } };
+						yield { at: when, event: { type: "tool_end", call: step.call, output: step.output, isError: false } };
+					}
 					// A turn that runs is told as far as it went, and nothing after it.
 					if (told.running.includes(index)) return;
-					yield { at: at + 2, cursor, event: { type: "turn_end", turn: `held-${index}`, reason: "done" } };
+					yield {
+						at: at + 1 + steps.length,
+						cursor,
+						event: { type: "turn_end", turn: `held-${index}`, reason: "done" },
+					};
 				}
 			},
 			async cursor(conversation) {
@@ -186,7 +202,7 @@ export class StandInStore {
 		return index;
 	}
 
-	#finish(conversation: string, index: number, answer: string): void {
+	#finish(conversation: string, index: number, answer: string | readonly Step[]): void {
 		const told = this.#toldOf(conversation);
 		told.answers[index] = answer;
 		told.running = told.running.filter(running => running !== index);
@@ -227,8 +243,13 @@ export class StandInStore {
 	}
 }
 
+/** A step of a turn as the stand-in program keeps it: words, or a call with its output. */
+export type Step =
+	| { readonly text: string }
+	| { readonly call: string; readonly tool: string; readonly output: string };
+
 interface Told {
-	answers: Record<number, string>;
+	answers: Record<number, string | readonly Step[]>;
 	times: Record<number, number>;
 	/** Each turn's id: where the history stands once it ended. */
 	turns: string[];

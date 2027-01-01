@@ -130,6 +130,11 @@ export class Steps {
 		this.close();
 	}
 
+	/** A call whose start the transcript holds already, a crash having cut its turn: its end is written when it comes. */
+	resume(call: string, tool: AgentToolCall): void {
+		this.#running.set(call, { name: tool.tool, args: tool.args, output: "" });
+	}
+
 	toolOutput(call: string, delta: string): void {
 		const running = this.#running.get(call);
 		if (!running) return;

@@ -37,11 +37,15 @@ const say = (line: object): void => {
 async function openSession(): Promise<SessionManager> {
 	if (config.fork) {
 		const { fork, standIn } = config;
-		return forkConversation(fork, async from => {
-			const program = new StandIn(store, () => {}, standIn);
-			if (standIn?.forkHangs) say({ forking: true });
-			return { conversation: await program.fork(from.conversation) };
-		});
+		return forkConversation(
+			fork,
+			async from => {
+				const program = new StandIn(store, () => {}, standIn);
+				if (standIn?.forkHangs) say({ forking: true });
+				return program.fork(from.conversation);
+			},
+			store.source(!standIn?.keepsNoIds),
+		);
 	}
 	if (!config.file) return SessionManager.create(config.cwd, config.sessionDir);
 	try {

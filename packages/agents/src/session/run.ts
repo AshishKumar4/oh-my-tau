@@ -23,11 +23,13 @@ import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isEnoent, postmortem } from "@oh-my-pi/pi-utils";
 import { handover } from "../accounts/handover";
 import { knownAgent } from "../known";
-import { importConversation, savedConversation, savedSource } from "../saved";
+import { importConversation, type SavedSource, savedConversation, savedSource } from "../saved";
 import { showPage } from "./page";
 import { type SessionPlace, SessionServer } from "./server";
-import { LINE_ENTRY, lineData, outstanding, readRecord } from "./line";
+import { LINE_ENTRY, lineData, outstanding } from "./line";
+import { readIn } from "./reading";
 import { AGENT_SESSION_ENTRY, type AgentSessionRecord, Session, type SessionOptions, sessionRecord } from "./session";
+import { Steps } from "./steps";
 
 export interface AgentSessionArgs {
 	readonly agent: string;
@@ -74,14 +76,12 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 			if ((await accounts.serves(from.model)) === "none")
 				throw new Error(`No account of Omoi Agent serves ${known.name} now.`);
 			const program = await start({ cwd: at, onEvent: () => {}, ...(await accounts.start()) });
-			let conversation: string;
 			try {
 				if (!program.capabilities.fork) throw new Error(`${program.name} cannot copy a conversation`);
-				conversation = await program.fork(from.conversation);
+				return await program.fork(from.conversation);
 			} finally {
 				await program.close();
 			}
-			return { conversation, cursor: await saved?.cursor(conversation, at) };
 		} finally {
 			auth.close();
 		}
@@ -89,7 +89,7 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 	const sessionManager = args.resume
 		? await openSaved(args.agent, args.resume)
 		: args.fork
-			? await forkConversation(await savedFile(args.agent, args.fork), copy)
+			? await forkConversation(await savedFile(args.agent, args.fork), copy, saved)
 			: SessionManager.create(
 					cwd,
 					await computeDefaultSessionDirAsync(cwd, new FileSessionStorage(), agentTranscripts(args.agent)),
@@ -176,24 +176,23 @@ async function openSaved(agent: string, id: string): Promise<SessionManager> {
 	return openConversation(await savedFile(agent, id));
 }
 
-/**
- * The program's copy of the conversation `from` names, for the new session `sessionId` in the folder `cwd`, with
- * where the copy stands (see `SavedSource.cursor`) where the program keeps a file the session reads.
- */
-export type CopyConversation = (
-	from: AgentSessionRecord,
-	sessionId: string,
-	cwd: string,
-) => Promise<{ conversation: string; cursor?: string }>;
+/** The program's copy of the conversation `from` names, for the new session `sessionId` in the folder `cwd`. */
+export type CopyConversation = (from: AgentSessionRecord, sessionId: string, cwd: string) => Promise<string>;
 
 /**
  * A new session on a copy of the saved session at `file` and of its agent's conversation, whether the other runs or
  * not: its transcript as it stands, a step still being written left out and a call still running cut off, and the
- * program's copy of its conversation (`copy`). It is made out of sight beside the other, and becomes a saved session
- * only once it names its own conversation and holds nothing of the other's line: a copy that fails, or a process
- * stopped meanwhile, leaves none. It is opened for this process, as {@link openConversation} opens one.
+ * program's copy of its conversation (`copy`), which the transcript takes in by the one comparison (see `readIn`)
+ * where the program keeps it in files (`saved`): what the user did in the program's own window since the other
+ * session last read it comes in too. It is made out of sight beside the other, and becomes a saved session only once
+ * it names its own conversation and holds nothing of the other's line: a copy that fails, or a process stopped
+ * meanwhile, leaves none. It is opened for this process, as {@link openConversation} opens one.
  */
-export async function forkConversation(file: string, copy: CopyConversation): Promise<SessionManager> {
+export async function forkConversation(
+	file: string,
+	copy: CopyConversation,
+	saved?: Pick<SavedSource, "history">,
+): Promise<SessionManager> {
 	const cwd = (await readSessionHeaderPrefix(file))?.header.cwd;
 	if (cwd === undefined) throw new Error(`${file} is no saved session`);
 	const dir = path.dirname(file);
@@ -207,14 +206,29 @@ export async function forkConversation(file: string, copy: CopyConversation): Pr
 		try {
 			const from = sessionRecord(manager.getEntries());
 			if (!from) throw new Error("The copied session names no conversation of the agent");
-			const made = await copy(from, manager.getSessionId(), cwd);
+			const conversation = await copy(from, manager.getSessionId(), cwd);
 			// What the other's line holds stays with it.
 			for (const { message } of outstanding(manager.getBranch()).items)
 				manager.appendCustomEntry(LINE_ENTRY, lineData({ op: "remove", id: message.id }));
-			const record: AgentSessionRecord = { ...from, conversation: made.conversation };
+			const record: AgentSessionRecord = { ...from, conversation };
 			manager.appendCustomEntry(AGENT_SESSION_ENTRY, record);
-			if (made.cursor !== undefined)
-				manager.appendCustomEntry(LINE_ENTRY, readRecord(made.conversation, made.cursor));
+			if (saved) {
+				const events = await Array.fromAsync(saved.history(conversation, cwd));
+				readIn(
+					{
+						manager,
+						writer: now =>
+							new Steps(
+								{ append: message => manager.appendMessage(message), emit: () => {}, streaming: () => {} },
+								() => ({ provider: from.agent, model: from.model ?? from.agent }),
+								now,
+							),
+					},
+					{ id: conversation },
+					{ events, all: true },
+					[],
+				);
+			}
 			await manager.flush();
 			staged = manager.getSessionFile();
 		} finally {
