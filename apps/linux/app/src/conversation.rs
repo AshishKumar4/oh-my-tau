@@ -458,7 +458,7 @@ impl ConversationView {
 			self.fresh.remove(&child);
 		}
 		let conversation = self.chat.conversation.borrow();
-		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none() && waiting_elsewhere(&conversation).next().is_none();
+		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none() && waiting_elsewhere(&conversation).next().is_none() && conversation.status().problem.is_none();
 		self.fresh.set_visible(is_empty);
 		if !is_empty {
 			return;
@@ -595,10 +595,18 @@ impl ConversationView {
 				Box::new(move || {
 					let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
 					column.append(&rows::prompt_view(text, 0, &[], true, context));
-					column.append(&line_label(waits, &["faint", "small"]));
+					let line = line_label(waits, &["faint", "small"]);
+					line.set_halign(gtk::Align::End);
+					column.append(&line);
 					column.upcast()
 				}),
 			));
+		}
+		// Why another agent's program does not run now, unless its last notice said it just above.
+		let told = conversation.notices().last().map(|notice| notice.text.as_str());
+		if let Some(problem) = conversation.status().problem.as_deref().filter(|problem| told != Some(problem)) {
+			let why = format!("The agent is not running: {problem}");
+			pieces.push((format!("stopped {problem}"), Box::new(move || text_label(&escape(&why), &["notice", "small", "problem"]).upcast())));
 		}
 		// What is the same at the start and at the end stays, with what is selected or written in it.
 		let mut keys = self.tail_keys.borrow_mut();

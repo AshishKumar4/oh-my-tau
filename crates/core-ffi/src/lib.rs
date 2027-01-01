@@ -328,6 +328,7 @@ pub struct FollowStatus {
 	pub asking: Option<bool>,
 	pub can: Option<Vec<String>>,
 	pub mode: Option<AgentMode>,
+	pub problem: Option<String>,
 }
 
 #[uniffi::remote(Record)]
