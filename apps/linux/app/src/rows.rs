@@ -213,6 +213,10 @@ fn feedback_view(feedback: &Feedback, context: &RowContext) -> gtk::Box {
 		one.append(&prompt_text(&comment.text, context));
 		column.append(&one);
 	}
+	if let Some(overall) = &feedback.overall {
+		column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+		column.append(&prompt_text(overall, context));
+	}
 	column
 }
 

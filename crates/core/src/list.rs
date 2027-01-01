@@ -39,7 +39,8 @@ impl Section {
 pub fn agent_mark(agent: &str) -> (String, Tint) {
 	let (sign, tint) = match agent {
 		"codex" => ("❯", Tint::Green),
-		"claude" => ("✳", Tint::Yellow2),
+		// As text, not as the emoji some fonts have for it.
+		"claude" => ("✳\u{fe0e}", Tint::Yellow2),
 		"agy" => ("↑", Tint::Blue),
 		"pi" => ("π", Tint::Magenta2),
 		"omp" => ("Ω", Tint::Cyan),

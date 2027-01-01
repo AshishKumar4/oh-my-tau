@@ -69,20 +69,19 @@ pub fn note_anchored(shown: String, range: NoteRange, quote: String) -> Option<N
 	note.anchored(&shown).range.map(|range| units(&shown, range))
 }
 
-/// The comments as one message: on the text `on` names, or, without it, on the texts each names.
+/// What goes out as the user sends `text` while these comments wait: one message of both; none where they do not go
+/// with it, as with a command.
 #[uniffi::export]
-pub fn notes_feedback(notes: Vec<NoteText>, on: Option<String>) -> String {
+pub fn message_with_notes(text: String, notes: Vec<NoteText>) -> Option<String> {
 	let notes: Vec<Note> = notes.into_iter().map(|said| Note::on_words(String::new(), said.quote, said.text, said.source)).collect();
-	match on {
-		Some(source) => note::feedback(&notes, &source),
-		None => note::feedback_on_each(&notes),
-	}
+	note::message(&text, &notes)
 }
 
 #[uniffi::remote(Record)]
 pub struct Feedback {
 	pub source: Option<String>,
 	pub comments: Vec<FeedbackComment>,
+	pub overall: Option<String>,
 }
 
 #[uniffi::remote(Record)]

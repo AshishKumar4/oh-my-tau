@@ -4,15 +4,15 @@
 use std::collections::HashMap;
 
 use crate::copy::Image;
-use crate::note::{Note, Passage};
+use crate::note::Note;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Draft {
 	pub text: String,
 	/// The question shown when the text last changed: a number in it answers that question or none.
 	pub typed_for: Option<String>,
-	/// Comments, each with the passage it is on.
-	pub notes: Vec<(Passage, Note)>,
+	/// Comments, which go with the next message.
+	pub notes: Vec<Note>,
 	/// Pictures that go with the message, in the order they were pasted.
 	pub pictures: Vec<Picture>,
 }
@@ -105,14 +105,14 @@ impl Drafts {
 		self.prune(key);
 	}
 
-	pub fn add_note(&mut self, key: &str, passage: Passage, note: Note) {
-		self.by.entry(key.to_owned()).or_default().notes.push((passage, note));
+	pub fn add_note(&mut self, key: &str, note: Note) {
+		self.by.entry(key.to_owned()).or_default().notes.push(note);
 	}
 
 	/// The comments that went out, and no others: one written meanwhile stays.
 	pub fn remove_notes(&mut self, key: &str, ids: &[String]) {
 		if let Some(draft) = self.by.get_mut(key) {
-			draft.notes.retain(|(_, note)| !ids.contains(&note.id));
+			draft.notes.retain(|note| !ids.contains(&note.id));
 		}
 		self.prune(key);
 	}
