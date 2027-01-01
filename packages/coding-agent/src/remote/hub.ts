@@ -77,7 +77,7 @@ import { cut } from "./compact";
 import { OpenSession, runningReply } from "./open-session";
 import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
-import { agentSessionEndpoint, agentSessions, type AgentSessionState } from "./agent-sessions";
+import { agentSessionEndpoint, agentSessions, type AgentSessionState, isAgentSessionRunning } from "./agent-sessions";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
@@ -1181,9 +1181,10 @@ export class Hub {
 			const facts = watch?.facts(working);
 			const reply = watch?.replyIn(peer.sessionId);
 			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
+			const other = this.#agents.get(pid);
 			const session: HubSession = {
 				pid: peer.pid,
-				agent: this.#agents.get(pid)?.agent,
+				agent: other?.agent,
 				sessionId: peer.sessionId,
 				name: terminal?.name,
 				tty: terminal?.tty,
@@ -1194,6 +1195,7 @@ export class Hub {
 				dialog,
 				...facts,
 				asks: live ? undefined : facts?.asks,
+				problem: other?.problem ?? facts?.problem,
 				reply: reply && peer.sessionId && !this.#read.isRead(peer.sessionId, reply.at) ? reply : undefined,
 				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
 				runningAgents: this.#member(pid)
@@ -1350,7 +1352,7 @@ export class Hub {
 		agentSessions().then(
 			states => {
 				if (this.#lifetime.signal.aborted) return;
-				const running = new Map(states.filter(({ pid }) => isRunning(pid)).map(state => [state.pid, state]));
+				const running = new Map(states.map(state => [state.pid, state]));
 				if (JSON.stringify([...running]) === JSON.stringify([...this.#agents])) return;
 				this.#agents = running;
 				this.#peersChanged();
@@ -1526,6 +1528,8 @@ export class Hub {
 				if (conversation === undefined) throw new Error("Which conversation its terminal shows is not known now");
 				if (typeof request.sessionId === "string" && request.sessionId !== conversation)
 					throw new Error("Its terminal shows another conversation now");
+				const agent = this.#agents.get(pid);
+				if (agent && !isAgentSessionRunning(agent)) throw new Error("This session is not running any more");
 				// As closing its terminal does: the session saves and can be resumed.
 				process.kill(pid, "SIGTERM");
 				return {};

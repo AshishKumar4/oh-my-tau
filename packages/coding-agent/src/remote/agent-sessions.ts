@@ -8,16 +8,20 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { getBaseConfigRoot, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { isSameProcess, processStartTime } from "../daemon/children";
 import type { MeshPeer } from "../irc/mesh-protocol";
 
 export interface AgentSessionState extends MeshPeer {
 	/** Which agent it is, such as `codex`; sessions of Omoi Agent name none. */
 	agent: string;
-	/** Epoch ms. */
+	/** When its process started, epoch ms: tells it from another process that has its number later. */
 	startedAt: number;
 	/** Why its program does not run now: it could not start, it ended, or its account is signed out. */
 	problem?: string;
 }
+
+/** What a session tells of itself; when its process started is looked up. */
+export type ToldAgentSession = Omit<AgentSessionState, "startedAt">;
 
 const transcriptsDir = (): string => path.join(getBaseConfigRoot(), "agents");
 
@@ -57,8 +61,11 @@ export function agentSessionEndpoint(pid: number): string {
 
 const stateFile = (pid: number): string => path.join(agentSessionsDir(), `${pid}.json`);
 
-/** Tells what the list shows of the session, in place of what it told before. */
-export async function tellAgentSession(state: AgentSessionState): Promise<void> {
+/** Tells what the list shows of the session of a running process, in place of what it told before. */
+export async function tellAgentSession(told: ToldAgentSession): Promise<void> {
+	const startedAt = processStartTime(told.pid);
+	if (startedAt === undefined) throw new Error(`Process ${told.pid} does not run`);
+	const state: AgentSessionState = { ...told, startedAt };
 	await fs.mkdir(agentSessionsDir(), { recursive: true, mode: 0o700 });
 	const next = `${stateFile(state.pid)}.next`;
 	await fs.writeFile(next, JSON.stringify(state), { mode: 0o600 });
@@ -74,13 +81,19 @@ function readState(json: string): AgentSessionState | undefined {
 	const state: unknown = JSON.parse(json);
 	return isRecord(state) &&
 		typeof state.pid === "number" &&
+		typeof state.startedAt === "number" &&
 		typeof state.agent === "string" &&
 		Array.isArray(state.agents)
 		? (state as unknown as AgentSessionState)
 		: undefined;
 }
 
-/** What each agent session told last, by process; of one that ended too. */
+/** Whether the process that told `state` still runs: not another one that has its number now. */
+export function isAgentSessionRunning({ pid, startedAt }: AgentSessionState): boolean {
+	return isSameProcess(pid, startedAt);
+}
+
+/** What each running agent session told last, by process. */
 export async function agentSessions(): Promise<AgentSessionState[]> {
 	let names: string[];
 	try {
@@ -100,5 +113,8 @@ export async function agentSessions(): Promise<AgentSessionState[]> {
 				throw error;
 			}
 		});
-	return (await Promise.all(states)).filter(state => state !== undefined).sort((a, b) => a.pid - b.pid);
+	return (await Promise.all(states))
+		.filter(state => state !== undefined)
+		.filter(isAgentSessionRunning)
+		.sort((a, b) => a.pid - b.pid);
 }
