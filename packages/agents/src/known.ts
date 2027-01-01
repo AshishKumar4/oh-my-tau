@@ -23,6 +23,12 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 		find: () => import("./wire/codex/program").then(({ findCodex }) => findCodex()),
 		load: () => import("./agents/codex").then(({ startCodex }) => startCodex),
 	},
+	{
+		kind: "claude",
+		name: "Claude Code",
+		find: () => import("./wire/claude/program").then(({ findClaude }) => findClaude()),
+		load: () => import("./agents/claude").then(({ startClaude }) => startClaude),
+	},
 ];
 
 /** An agent as the apps offer it. */
@@ -37,6 +43,11 @@ export function knownAgent(kind: AgentKind): KnownAgent {
 	const known = KNOWN_AGENTS.find(agent => agent.kind === kind);
 	if (!known) throw new Error(`Omoi knows no agent called ${kind}.`);
 	return known;
+}
+
+/** The name of an agent; of one Omoi does not know, its kind. */
+export function agentName(kind: AgentKind): string {
+	return KNOWN_AGENTS.find(agent => agent.kind === kind)?.name ?? kind;
 }
 
 export function agentOffers(): Promise<AgentOffer[]> {

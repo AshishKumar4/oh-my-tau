@@ -19,6 +19,7 @@ export class AgentProgram {
 	readonly #decoder = new TextDecoder();
 	#stderr = "";
 	#writes: Promise<void> = Promise.resolve();
+	/** Resolves with the exit code once the program ended and all it wrote to stderr is read. */
 	readonly exited: Promise<number>;
 
 	constructor(options: ProgramOptions) {
@@ -29,8 +30,7 @@ export class AgentProgram {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		this.exited = this.#child.exited;
-		void this.#keepStderr();
+		this.exited = Promise.all([this.#child.exited, this.#keepStderr()]).then(([code]) => code);
 	}
 
 	get pid(): number {

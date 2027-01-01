@@ -25,6 +25,54 @@ const accountFile = path.join(configDir, "standin-account");
 const email = fs.existsSync(accountFile) ? fs.readFileSync(accountFile, "utf8").trim() : undefined;
 const resumed = flag("--resume");
 const sessionId = flag("--session-id") ?? (resumed && !args.includes("--fork-session") ? resumed : crypto.randomUUID());
+if (args.includes("--version")) {
+	process.stdout.write("2.1.354 (Claude Code)\n");
+	process.exit(0);
+}
+
+// The conversation, saved as Claude Code saves it: one entry a line, each naming its parent.
+const projectDir = path.join(configDir, "projects", process.cwd().replace(/[^a-zA-Z0-9]/g, "-"));
+const transcript = (id: string) => path.join(projectDir, `${id}.jsonl`);
+let last: string | null = null;
+/** A fork's copy: like Claude Code, the stand-in writes it, and the point a resume went back to, with a message. */
+const copied: object[] = [];
+if (resumed) {
+	if (!fs.existsSync(transcript(resumed))) {
+		process.stderr.write(`No conversation found with session ID: ${resumed}\n`);
+		process.exit(1);
+	}
+	const entries: { uuid: string; parentUuid: string | null }[] = fs
+		.readFileSync(transcript(resumed), "utf8")
+		.split("\n")
+		.filter(line => line.trim())
+		.map(line => JSON.parse(line));
+	const at = flag("--resume-session-at") ?? entries.at(-1)?.uuid ?? null;
+	if (at && !entries.some(entry => entry.uuid === at)) {
+		process.stderr.write(`No message found with message.uuid of: ${at}\n`);
+		process.exit(1);
+	}
+	if (args.includes("--fork-session")) {
+		const byId = new Map(entries.map(entry => [entry.uuid, entry]));
+		for (
+			let entry = at ? byId.get(at) : undefined;
+			entry;
+			entry = entry.parentUuid ? byId.get(entry.parentUuid) : undefined
+		) {
+			copied.unshift({ ...entry, sessionId });
+		}
+	}
+	last = at;
+}
+function save(entry: { type: string; uuid: string; message?: object }) {
+	fs.mkdirSync(projectDir, { recursive: true });
+	for (const kept of copied.splice(0)) fs.appendFileSync(transcript(sessionId), `${JSON.stringify(kept)}\n`);
+	fs.appendFileSync(
+		transcript(sessionId),
+		`${JSON.stringify({ ...entry, parentUuid: last, sessionId, cwd: process.cwd() })}\n`,
+	);
+	last = entry.uuid;
+}
+
 let model = flag("--model") ?? "claude-standin-1";
 let effort = flag("--effort") ?? "medium";
 let mode = flag("--permission-mode") ?? "default";
@@ -62,12 +110,9 @@ function block(index: number, content: { type: "text"; text: string } | { type: 
 		});
 	}
 	stream({ type: "content_block_stop", index });
-	write({
-		type: "assistant",
-		message: { id: "msg", model, content: [content] },
-		parent_tool_use_id: null,
-		...common(),
-	});
+	const entry = common();
+	write({ type: "assistant", message: { id: "msg", model, content: [content] }, parent_tool_use_id: null, ...entry });
+	save({ type: "assistant", uuid: entry.uuid, message: { role: "assistant", content: [content] } });
 }
 
 async function toolCall(
@@ -148,6 +193,7 @@ function result(fields: { subtype?: string; isError?: boolean; text?: string; te
 
 async function runTurn(text: string, uuid: string | undefined) {
 	taken = uuid ? [uuid] : [];
+	save({ type: "user", uuid: uuid ?? crypto.randomUUID(), message: { role: "user", content: text } });
 	write({
 		type: "system",
 		subtype: "init",
@@ -328,6 +374,7 @@ async function runTurn(text: string, uuid: string | undefined) {
 			turn = {
 				steer: (text, id) => {
 					if (id) taken = [...taken, id];
+					save({ type: "user", uuid: id ?? crypto.randomUUID(), message: { role: "user", content: text } });
 					waited.resolve({ steer: text });
 				},
 				interrupt: () => waited.resolve("interrupted"),
@@ -335,6 +382,8 @@ async function runTurn(text: string, uuid: string | undefined) {
 			const outcome = await waited.promise;
 			turn = undefined;
 			if (outcome === "interrupted") {
+				const marker = [{ type: "text", text: "[Request interrupted by user]" }];
+				save({ type: "user", uuid: crypto.randomUUID(), message: { role: "user", content: marker } });
 				write({
 					type: "user",
 					message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
@@ -548,6 +597,13 @@ process.stdin.on("data", chunk => {
 					continue;
 			}
 			write({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response } });
+			continue;
+		}
+		if (frame.type === "user" && frame.shouldQuery === false) {
+			// Recorded without a turn: Claude Code writes its context entries at such a point.
+			save({ type: "attachment", uuid: crypto.randomUUID() });
+			write({ type: "system", subtype: "init", cwd: process.cwd(), model, permissionMode: mode, ...common() });
+			write({ type: "result", subtype: "success", is_error: false, num_turns: 0, result: "", ...common() });
 			continue;
 		}
 		if (frame.type === "user") {

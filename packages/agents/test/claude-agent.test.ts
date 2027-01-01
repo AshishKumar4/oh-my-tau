@@ -1,0 +1,320 @@
+import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
+import { claudeAgent } from "../src/agents/claude";
+import { findClaude } from "../src/wire/claude/program";
+import { standinProgram } from "./standins/launch";
+
+const ASK: AgentSettings = { mode: { approval: "ask", plan: false } };
+
+interface Run {
+	agent: Agent;
+	events: AgentEvent[];
+	/** The next event, after the last one `next` gave, that `test` accepts. */
+	next<T extends AgentEvent>(test: (event: AgentEvent) => event is T): Promise<T>;
+	/** The events told since the last `turn()`, up to the turn's end. */
+	turn(): Promise<AgentEvent[]>;
+}
+
+async function start(dir: TempDir, options: { account?: string; home?: string } = {}): Promise<Run> {
+	const home = options.home ?? dir.join("home");
+	await Bun.write(path.join(home, ".keep"), "");
+	if (options.account) await Bun.write(path.join(home, "standin-account"), options.account);
+	const events: AgentEvent[] = [];
+	let read = 0;
+	let turnFrom = 0;
+	let wake: (() => void) | undefined;
+	const agent = claudeAgent(
+		{
+			cwd: dir.path(),
+			home,
+			onEvent: event => {
+				events.push(event);
+				wake?.();
+			},
+		},
+		await standinProgram(dir.path(), "claude"),
+	);
+	const until = async (test: (event: AgentEvent) => boolean, from: number): Promise<number> => {
+		while (true) {
+			const at = events.findIndex((event, index) => index >= from && test(event));
+			if (at >= 0) return at;
+			const { promise, resolve } = Promise.withResolvers<void>();
+			wake = resolve;
+			await promise;
+		}
+	};
+	return {
+		agent,
+		events,
+		async next(test) {
+			const at = await until(test, read);
+			read = at + 1;
+			const event = events[at];
+			if (!event || !test(event)) throw new Error("The event went missing");
+			return event;
+		},
+		async turn() {
+			const end = await until(event => event.type === "turn_end", turnFrom);
+			const turn = events.slice(turnFrom, end + 1);
+			turnFrom = end + 1;
+			read = Math.max(read, turnFrom);
+			return turn;
+		},
+	};
+}
+
+function is<K extends AgentEvent["type"]>(kind: K) {
+	return (event: AgentEvent): event is Extract<AgentEvent, { type: K }> => event.type === kind;
+}
+
+const kinds = (events: AgentEvent[]) => events.map(event => event.type);
+const text = (events: AgentEvent[], subagent?: string) =>
+	events.map(event => (event.type === "text" && event.subagent === subagent ? event.delta : "")).join("");
+
+describe("Claude Code as an agent", () => {
+	it("runs a turn as omp shows one: thinking, text, calls on omp's cards, a permission, a diff, the plan, usage", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		const conversation = await run.agent.open(undefined, ASK);
+		expect(conversation.inputs).toEqual([]);
+
+		const prompted = run.agent.prompt({ id: "1", text: "work" });
+		const permission = await run.next(is("permission"));
+		expect(permission).toMatchObject({ action: "command", title: "ls" });
+		run.agent.answer(permission.request, { type: "allow", always: false });
+		await prompted;
+		const turn = await run.turn();
+
+		expect(kinds(turn).slice(0, 2)).toEqual(["turn_start", "input"]);
+		expect(turn[1]).toEqual({ type: "input", id: "1" });
+		expect(turn.flatMap(event => (event.type === "thinking" ? [event.delta] : [])).join("")).toBe(
+			"Let me look at the files.",
+		);
+		expect(text(turn)).toBe("Working with claude-standin-1 at medium.Done.");
+		const starts = turn.flatMap(event => (event.type === "tool_start" ? [event] : []));
+		expect(starts.map(call => [call.tool, call.args])).toEqual([
+			["bash", { command: "ls" }],
+			["edit", { path: path.join(dir.path(), "a.txt") }],
+		]);
+		const ends = turn.flatMap(event => (event.type === "tool_end" ? [event] : []));
+		expect(ends[0]).toMatchObject({ output: "a.txt\nb.txt", isError: false });
+		expect(ends[1]?.changes).toEqual([
+			{
+				path: path.join(dir.path(), "a.txt"),
+				kind: "update",
+				diff: `--- a/${path.join(dir.path(), "a.txt")}\n+++ b/${path.join(dir.path(), "a.txt")}\n@@ -1,1 +1,1 @@\n-one\n+two`,
+			},
+		]);
+		expect(turn.find(event => event.type === "plan")).toEqual({
+			type: "plan",
+			todos: [
+				{ text: "List files", status: "completed" },
+				{ text: "Edit a.txt", status: "in_progress" },
+			],
+		});
+		const usage = turn.filter(event => event.type === "usage");
+		expect(usage[0]).toEqual({ type: "usage", contextTokens: 1120 });
+		expect(usage.at(-1)).toEqual({
+			type: "usage",
+			contextWindow: 200000,
+			spent: { input: 120, output: 40, cacheRead: 1000, cacheWrite: 0 },
+			cost: 0.0125,
+		});
+		expect(turn.at(-1)).toMatchObject({ type: "turn_end", reason: "done" });
+
+		// Model and effort change for the next turn; yolo lets Bash run without asking.
+		await run.agent.configure({ model: "claude-standin-2", effort: "high", mode: { approval: "yolo", plan: false } });
+		await run.agent.prompt({ id: "2", text: "work" });
+		const second = await run.turn();
+		expect(text(second)).toStartWith("Working with claude-standin-2 at high.");
+		expect(second.some(event => event.type === "permission")).toBe(false);
+		expect((await run.agent.models()).map(model => [model.id, model.efforts])).toEqual([
+			["default", ["low", "medium", "high"]],
+			["claude-standin-2", []],
+		]);
+		await run.agent.close();
+		expect(run.events.some(event => event.type === "exit")).toBe(false);
+	});
+
+	it("steers a running turn, stops one, asks the user's question and leaves plan mode on the user's word", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		await run.agent.open(undefined, { mode: { approval: "ask", plan: true } });
+
+		await run.agent.prompt({ id: "1", text: "wait" });
+		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
+		const steered = await run.turn();
+		expect(steered.filter(event => event.type === "input")).toEqual([
+			{ type: "input", id: "1" },
+			{ type: "input", id: "2" },
+		]);
+		expect(text(steered)).toBe("Waiting.Heard: also this");
+
+		await run.agent.prompt({ id: "3", text: "wait" });
+		await run.agent.stop();
+		expect((await run.turn()).at(-1)).toMatchObject({ type: "turn_end", reason: "stopped" });
+		expect(await run.agent.steer({ id: "4", text: "too late" })).toBe(false);
+
+		const asked = run.agent.prompt({ id: "5", text: "ask" });
+		const question = await run.next(is("question"));
+		expect(question.questions).toEqual([
+			{
+				id: "Which color?",
+				header: "Color",
+				question: "Which color?",
+				options: [
+					{ label: "Red", description: "Warm" },
+					{ label: "Blue", description: "Cool" },
+				],
+				multiple: false,
+				other: true,
+				secret: false,
+			},
+		]);
+		run.agent.answer(question.request, { type: "answers", answers: { "Which color?": ["Blue"] } });
+		await asked;
+		const answered = await run.turn();
+		expect(text(answered)).toBe("You chose Blue.");
+		expect(answered.some(event => event.type === "tool_start")).toBe(false);
+
+		await run.agent.prompt({ id: "6", text: "plan" });
+		const plan = await run.next(is("permission"));
+		expect(plan).toMatchObject({ action: "plan", plan: "# Plan\n\n1. Edit a.txt\n2. Run the tests" });
+		run.agent.answer(plan.request, { type: "allow", always: false });
+		expect(text(await run.turn())).toBe("Starting.");
+		await run.agent.close();
+	});
+
+	it("tells a subagent's work under it, the account's limit, its compaction, and being signed out", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		await run.agent.open(undefined, { mode: { approval: "yolo", plan: false } });
+
+		await run.agent.prompt({ id: "1", text: "subagent" });
+		const sub = await run.turn();
+		const subagent = sub.find(event => event.type === "subagent_start");
+		expect(subagent).toEqual({
+			type: "subagent_start",
+			id: "toolu_agent",
+			name: "general-purpose",
+			task: "Read notes.md and sum it up",
+			call: "toolu_agent",
+		});
+		expect(sub.find(event => event.type === "tool_start" && event.subagent === "toolu_agent")).toMatchObject({
+			tool: "read",
+			args: { path: path.join(dir.path(), "notes.md") },
+		});
+		expect(sub.find(event => event.type === "subagent_progress")).toEqual({
+			type: "subagent_progress",
+			id: "toolu_agent",
+			summary: "Reading notes.md",
+			tool: "Read",
+			tokens: 900,
+			toolUses: 1,
+		});
+		expect(sub.find(event => event.type === "subagent_end")).toEqual({
+			type: "subagent_end",
+			id: "toolu_agent",
+			status: "done",
+			output: "The notes say hello.",
+		});
+		expect(sub.find(event => event.type === "tool_end" && event.call === "toolu_agent")).toMatchObject({
+			output: "The notes say hello.",
+		});
+
+		await run.agent.prompt({ id: "2", text: "limit" });
+		const limited = await run.turn();
+		expect(limited.find(event => event.type === "rate_limited")).toMatchObject({ until: 1_900_000_000_000 });
+		expect(limited.find(event => event.type === "limits")).toEqual({
+			type: "limits",
+			limits: [{ label: "five_hour", usedPercent: 100, resetsAt: 1_900_000_000_000 }],
+		});
+		expect(limited.at(-1)).toMatchObject({ type: "turn_end", reason: "limit" });
+
+		await run.agent.prompt({ id: "3", text: "compact" });
+		const compacted = await run.turn();
+		expect(
+			compacted.filter(
+				event => event.type === "compaction" || (event.type === "usage" && event.contextTokens === 9000),
+			),
+		).toEqual([
+			{ type: "compaction", phase: "start" },
+			{ type: "compaction", phase: "end" },
+			{ type: "usage", contextTokens: 9000 },
+		]);
+		await run.agent.close();
+
+		await using signedOutDir = await TempDir.create("@claude-agent-");
+		const signedOut = await start(signedOutDir);
+		await signedOut.agent.open(undefined, ASK);
+		await signedOut.agent.prompt({ id: "1", text: "hello" });
+		const out = await signedOut.turn();
+		expect(out.find(event => event.type === "signed_out")).toMatchObject({
+			message: "Not logged in · Please run /login",
+		});
+		expect(out.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
+		await signedOut.agent.close();
+	});
+
+	it("resumes a conversation with the inputs it holds, rewinds it to a turn and forks a copy", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const first = await start(dir, { account: "ada@example.com" });
+		const { id } = await first.agent.open(undefined, ASK);
+		for (const [number, words] of [
+			["1", "one"],
+			["2", "two"],
+			["3", "three"],
+		]) {
+			await first.agent.prompt({ id: number, text: words });
+			await first.turn();
+		}
+		await first.agent.close();
+
+		const again = await start(dir, { account: "ada@example.com" });
+		const resumed = await again.agent.open(id, ASK);
+		expect(resumed.inputs).toEqual([
+			{ id: "1", text: "one" },
+			{ id: "2", text: "two" },
+			{ id: "3", text: "three" },
+		]);
+
+		// A copy up to the first turn; the conversation itself goes back to it.
+		const firstTurn = first.events.find(event => event.type === "turn_start");
+		if (firstTurn?.type !== "turn_start") throw new Error("No first turn");
+		const copy = await again.agent.fork(firstTurn.turn);
+		await again.agent.rewind(firstTurn.turn);
+		await again.agent.prompt({ id: "4", text: "four" });
+		await again.turn();
+		await again.agent.close();
+
+		const reopened = await start(dir, { account: "ada@example.com" });
+		expect((await reopened.agent.open(id, ASK)).inputs?.map(input => input.text)).toEqual(["one", "four"]);
+		await reopened.agent.close();
+		const forked = await start(dir, { account: "ada@example.com" });
+		const opened = await forked.agent.open(copy, ASK);
+		expect(opened.id).toBe(copy);
+		expect(opened.inputs?.map(input => input.text)).toEqual(["one"]);
+		await forked.agent.close();
+	});
+
+	it("is found on PATH, and says what to do when the program is missing or too old", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		await standinProgram(dir.path(), "claude");
+		const found = await findClaude({ env: { PATH: dir.path() } });
+		expect(found).toEqual({ found: true, path: dir.join("claude"), version: "2.1.354" });
+
+		const missing = await findClaude({ env: { PATH: dir.join("nowhere") } });
+		expect(missing).toMatchObject({ found: false, reason: "missing" });
+
+		await using old = await TempDir.create("@claude-agent-");
+		await Bun.write(old.join("claude"), "#!/bin/sh\necho '2.0.1 (Claude Code)'\n");
+		await Bun.$`chmod 755 ${old.join("claude")}`;
+		expect(await findClaude({ env: { PATH: old.path() } })).toMatchObject({
+			found: false,
+			reason: "too_old",
+			version: "2.0.1",
+		});
+	});
+});

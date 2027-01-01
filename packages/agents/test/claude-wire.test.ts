@@ -152,6 +152,18 @@ describe("Claude Code wire", () => {
 
 	it("starts on a saved conversation, a copy of it, or signed out", async () => {
 		await using dir = await TempDir.create("@claude-wire-");
+		const missing = startStandin(dir, { account: "ada@example.com", resume: "11111111-1111-4111-8111-111111111111" });
+		await expect(missing).rejects.toThrow("No conversation found");
+		const first = await startStandin(dir, {
+			account: "ada@example.com",
+			sessionId: "11111111-1111-4111-8111-111111111111",
+		});
+		await first.client.send({ text: "hello" });
+		const reply = (await first.turn()).find(event => event.type === "assistant");
+		const at = reply?.type === "assistant" ? reply.uuid : undefined;
+		if (!at) throw new Error("The stand-in told no reply");
+		await first.client.close();
+
 		const resumed = await startStandin(dir, {
 			account: "ada@example.com",
 			resume: "11111111-1111-4111-8111-111111111111",
@@ -168,7 +180,7 @@ describe("Claude Code wire", () => {
 			resume: "11111111-1111-4111-8111-111111111111",
 			fork: true,
 			sessionId: "22222222-2222-4222-8222-222222222222",
-			resumeAt: "33333333-3333-4333-8333-333333333333",
+			resumeAt: at,
 		});
 		await forked.client.send({ text: "hello" });
 		const forkInit = (await forked.turn()).find(event => event.type === "system" && event.subtype === "init");
@@ -177,9 +189,7 @@ describe("Claude Code wire", () => {
 		);
 		await forked.client.close();
 		const [started] = await standinLog(forked.log);
-		expect(started?.args).toEqual(
-			expect.arrayContaining(["--resume-session-at", "33333333-3333-4333-8333-333333333333", "--fork-session"]),
-		);
+		expect(started?.args).toEqual(expect.arrayContaining(["--resume-session-at", at, "--fork-session"]));
 
 		await using signedOut = await TempDir.create("@claude-wire-");
 		const run = await startStandin(signedOut);
