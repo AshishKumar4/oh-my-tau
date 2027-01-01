@@ -208,9 +208,6 @@ pub struct State {
 	/// its `ready` says so, after each follow. Neither until it came, nor elsewhere (`omp --mode rpc`, an older session).
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
-	/// An unpin went out and neither the pins changed nor the session answered it: the places of the others may move,
-	/// so no other goes meanwhile.
-	pub is_unpinning: bool,
 	/// The agent was asked and has not begun to answer, and no step of its runs.
 	pub is_thinking: bool,
 	/// Our messages it has though the conversation does not show them yet, by number: it thinks about these, so they
@@ -422,8 +419,6 @@ pub struct Conversation {
 	notices: Vec<Notice>,
 	/// Messages the conversation does not show yet, oldest first.
 	outbox: Vec<Pending>,
-	/// The unpin on its way, and the pins it went out for.
-	unpinning: Option<(String, Vec<FollowPin>)>,
 	is_current: bool,
 	has_ended: bool,
 	session_id: Option<String>,
@@ -538,7 +533,6 @@ impl Conversation {
 			tools: HashMap::new(),
 			notices: Vec::new(),
 			outbox: kept.outbox,
-			unpinning: None,
 			is_current: false,
 			has_ended: false,
 			session_id,
@@ -688,7 +682,6 @@ impl Conversation {
 			is_settled: self.is_settled(),
 			can_edit_waiting: self.edits_allowed,
 			can_remove_waiting: self.removes_allowed,
-			is_unpinning: self.is_unpinning(),
 			is_thinking: self.is_thinking(),
 			with_agent: self.with_agent(),
 		}
@@ -721,25 +714,14 @@ impl Conversation {
 		self.status.pins.as_deref().unwrap_or_default()
 	}
 
-	fn is_unpinning(&self) -> bool {
-		self.unpinning.as_ref().is_some_and(|(id, pins)| pins == self.pins() && self.outbox.iter().any(|message| message.id == *id))
-	}
-
 	/// Pins `text` word for word for the agent and every subagent, as the command `/keep` typed in the message field
 	/// does. `id` is its number, as a message's.
 	pub fn pin(&mut self, id: String, text: &str) {
 		self.send(id, format!("/keep {text}"), Vec::new(), false);
 	}
 
-	/// Unpins the pin at `index` of `pins()` by its place, as `/kept drop` does. Until the pins change, or the session
-	/// answered without changing them, no other goes: its place may have moved.
-	pub fn unpin(&mut self, id: String, index: usize) {
-		if self.is_unpinning() || index >= self.pins().len() {
-			return;
-		}
-		self.unpinning = Some((id.clone(), self.pins().to_vec()));
-		self.send(id, format!("/kept drop {}", index + 1), Vec::new(), false);
-	}
+	// An unpin goes to the computer itself (`hub::Request::Unpin`), by when the pin was pinned: two devices that drop
+	// the same one drop that one.
 
 	/// Why what waits to go out is not on disk, when it is not: it is lost if the app ends before it goes.
 	pub fn unkept(&self) -> Option<String> {

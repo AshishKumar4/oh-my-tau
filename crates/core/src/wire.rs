@@ -19,6 +19,10 @@ pub struct Ready {
 	/// The home folder of the computer, to write paths in it as `~/…`.
 	#[serde(default)]
 	pub home: Option<String>,
+	/// The same for the same computer and user, whatever name it is reached by: what the app keeps of its files is kept
+	/// by it. None from an older service: nothing is kept from one connection to the next.
+	#[serde(default)]
+	pub machine: Option<String>,
 }
 
 #[derive(Debug)]
@@ -224,7 +228,9 @@ mod tests {
 	#[test]
 	fn reads_every_kind_of_line() {
 		let ready = parse(r#"{"t":"ready","name":"pc","v":1,"features":["terminals"]}"#).unwrap();
-		assert!(matches!(&ready, Some(Incoming::Ready(Ready { name, v: 1, features, home: None })) if name == "pc" && features == &["terminals"]));
+		assert!(matches!(&ready, Some(Incoming::Ready(Ready { name, v: 1, features, home: None, machine: None })) if name == "pc" && features == &["terminals"]));
+		let known = parse(r#"{"t":"ready","name":"pc","v":1,"machine":"3f9a"}"#).unwrap();
+		assert!(matches!(&known, Some(Incoming::Ready(Ready { machine: Some(machine), .. })) if machine == "3f9a"));
 		let answer = parse(r#"{"s":4,"f":{"type":"response","id":"c1","command":"prompt","success":false,"error":"Another conversation is open there now"}}"#).unwrap();
 		assert!(matches!(&answer, Some(Incoming::Answer { pid: 4, id, outcome: Err(error) }) if id == "c1" && error.starts_with("Another")));
 		let empty = parse(r#"{"s":4,"f":{"type":"response","id":"c2","command":"abort","success":true}}"#).unwrap();

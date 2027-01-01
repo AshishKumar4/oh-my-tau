@@ -503,8 +503,8 @@ fn a_frame_is_read_from_its_bytes() {
 	assert_eq!(conversation.entries().len(), 1);
 }
 
-/// What a command sent from here answered is a quiet notice, as the terminal shows it; what is pinned for the agents
-/// is in the status, whole, until the computer says none is.
+/// What a command sent from here answered is a quiet notice, as the terminal shows it; a pin goes as a typed command
+/// goes; what is pinned for the agents is in the status, whole, until the computer says none is.
 #[test]
 fn a_command_answers_quietly_and_the_pins_are_the_computers() {
 	let mut app = App::default();
@@ -525,27 +525,7 @@ fn a_command_answers_quietly_and_the_pins_are_the_computers() {
 	app.run(&mut conversation);
 	assert_eq!(sent(&app), ["/keep Tests first.\nAlways."]);
 	app.answer(&mut conversation, command());
-	// An unpin goes by place: a second one waits for the pins it changes, as places move.
-	conversation.unpin(id(), 0);
-	app.run(&mut conversation);
-	assert!(conversation.state().is_unpinning);
-	conversation.unpin(id(), 0);
-	app.run(&mut conversation);
-	let unpins = |conversation: &Conversation| conversation.outbox().iter().filter(|message| message.text.starts_with("/kept")).count();
-	assert!(sent(&app) == ["/kept drop 1"] && unpins(&conversation) == 1);
-	app.receive(&mut conversation, status(json!({"pins": [{"text": "Tests first.", "at": 2.0}]})));
-	assert!(!conversation.state().is_unpinning);
-	app.answer(&mut conversation, command());
-	// Answered without a change, as when the place was gone: the others can go again.
-	conversation.unpin(id(), 0);
-	app.run(&mut conversation);
-	assert!(conversation.state().is_unpinning);
-	app.answer(&mut conversation, command());
-	assert!(!conversation.state().is_unpinning);
-	// No pin is at a place past the end.
-	conversation.unpin(id(), 5);
-	app.run(&mut conversation);
-	assert!(sent(&app).is_empty() && !conversation.state().is_unpinning);
+	assert!(conversation.outbox().is_empty());
 	app.receive(&mut conversation, status(json!({"pins": null})));
 	assert!(conversation.status().pins.is_none() && conversation.pins().is_empty());
 }

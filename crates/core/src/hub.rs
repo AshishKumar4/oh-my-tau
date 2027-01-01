@@ -407,12 +407,18 @@ pub enum Request {
 	Stat {
 		paths: Vec<String>,
 	},
-	/// The file or folder changes are told of (`files::Changed`), until it is unwatched by the path it answered.
+	/// The file or folder changes are told of (`files::Changed`), until it is unwatched by the path asked or answered.
 	Watch {
 		path: String,
 	},
 	Unwatch {
 		path: String,
+	},
+	/// Drops what the user pinned for the agents of a session, by when it was pinned (`FollowPin::at`): one that is gone
+	/// already is dropped once, whoever asked first.
+	Unpin {
+		pid: i64,
+		at: f64,
 	},
 }
 

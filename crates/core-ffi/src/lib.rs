@@ -598,8 +598,6 @@ pub struct ConversationState {
 	/// The session's own process changes a waiting message, and takes one back, by its number: its `ready` says so.
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
-	/// An unpin went out and neither the pins changed nor the session answered it: no other goes meanwhile.
-	pub is_unpinning: bool,
 	/// The agent was asked and has not begun to answer, and no step of its runs.
 	pub is_thinking: bool,
 	/// Our messages it has though the conversation does not show them yet, by number: they stand before its thinking,
@@ -620,7 +618,6 @@ impl From<conversation::State> for ConversationState {
 			is_settled: state.is_settled,
 			can_edit_waiting: state.can_edit_waiting,
 			can_remove_waiting: state.can_remove_waiting,
-			is_unpinning: state.is_unpinning,
 			is_thinking: state.is_thinking,
 			with_agent: state.with_agent,
 		}
@@ -969,10 +966,6 @@ impl Core {
 		self.update(|core| core.pin(id, &text))
 	}
 
-	/// Unpins the pin at `index` of the status's pins, by its place (`/kept drop`); none other until it is done.
-	pub fn unpin(&self, id: String, index: u32) -> Update {
-		self.update(|core| core.unpin(id, index as usize))
-	}
 
 	pub fn retry(&self, id: String) -> Update {
 		self.update(|core| core.retry(&id))

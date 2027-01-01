@@ -7,7 +7,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use gtk::glib::translate::{FromGlibPtrNone, ToGlibPtr};
+use gtk::glib::translate::FromGlibPtrNone;
 use gtk::glib::{self, BoxedAnyObject};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -45,7 +45,7 @@ impl Library {
 // MARK: PDF
 
 struct Poppler {
-	new_from_bytes: unsafe extern "C" fn(*mut glib::ffi::GBytes, *const c_char, *mut *mut glib::ffi::GError) -> *mut c_void,
+	new_from_file: unsafe extern "C" fn(*const c_char, *const c_char, *mut *mut glib::ffi::GError) -> *mut c_void,
 	pages: unsafe extern "C" fn(*mut c_void) -> c_int,
 	page: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
 	size: unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64),
@@ -57,7 +57,7 @@ static POPPLER: LazyLock<Option<Poppler>> = LazyLock::new(|| {
 	// SAFETY: the types of Poppler's GLib interface, as its headers declare them.
 	unsafe {
 		Some(Poppler {
-			new_from_bytes: library.function(c"poppler_document_new_from_bytes")?,
+			new_from_file: library.function(c"poppler_document_new_from_file")?,
 			pages: library.function(c"poppler_document_get_n_pages")?,
 			page: library.function(c"poppler_document_get_page")?,
 			size: library.function(c"poppler_page_get_size")?,
@@ -66,12 +66,10 @@ static POPPLER: LazyLock<Option<Poppler>> = LazyLock::new(|| {
 	}
 });
 
-/// A PDF, drawn by Poppler.
+/// A PDF, drawn by Poppler, which reads its pages from the file as they show.
 pub struct Pdf {
 	document: *mut c_void,
 	poppler: &'static Poppler,
-	/// Kept while the document lives: Poppler reads from them.
-	_bytes: glib::Bytes,
 	pages: usize,
 }
 
@@ -83,12 +81,13 @@ impl Drop for Pdf {
 }
 
 impl Pdf {
-	/// The PDF in `bytes`; none where Poppler is not installed, or the bytes are no PDF it reads.
-	pub fn open(bytes: &glib::Bytes) -> Option<Rc<Pdf>> {
+	/// The PDF in `file`; none where Poppler is not installed, or the file is no PDF it reads.
+	pub fn open(file: &std::path::Path) -> Option<Rc<Pdf>> {
 		let poppler = POPPLER.as_ref()?;
+		let uri = CString::new(gio::File::for_path(file).uri().as_str()).ok()?;
 		let mut error: *mut glib::ffi::GError = std::ptr::null_mut();
-		// SAFETY: the bytes stay with the document; an error is freed here.
-		let document = unsafe { (poppler.new_from_bytes)(bytes.to_glib_none().0, std::ptr::null(), &mut error) };
+		// SAFETY: Poppler copies the address; an error is freed here.
+		let document = unsafe { (poppler.new_from_file)(uri.as_ptr(), std::ptr::null(), &mut error) };
 		if !error.is_null() {
 			// SAFETY: Poppler's error, owned by the caller.
 			unsafe { glib::ffi::g_error_free(error) };
@@ -98,7 +97,7 @@ impl Pdf {
 		}
 		// SAFETY: a document Poppler made.
 		let pages = usize::try_from(unsafe { (poppler.pages)(document) }).unwrap_or(0);
-		Some(Rc::new(Pdf { document, poppler, _bytes: bytes.clone(), pages }))
+		Some(Rc::new(Pdf { document, poppler, pages }))
 	}
 
 	/// Page `index`, `width` pixels wide, on white; and its height for that width.
@@ -165,27 +164,27 @@ impl Pdf {
 
 struct WebKit {
 	new: unsafe extern "C" fn() -> *mut gtk::ffi::GtkWidget,
-	load_html: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+	load_uri: unsafe extern "C" fn(*mut c_void, *const c_char),
 }
 
 static WEBKIT: LazyLock<Option<WebKit>> = LazyLock::new(|| {
 	let library = Library::open(&[c"libwebkitgtk-6.0.so.4", c"libwebkitgtk-6.0.so"])?;
 	// SAFETY: the types of WebKitGTK 6's interface, as its headers declare them.
-	unsafe { Some(WebKit { new: library.function(c"webkit_web_view_new")?, load_html: library.function(c"webkit_web_view_load_html")? }) }
+	unsafe { Some(WebKit { new: library.function(c"webkit_web_view_new")?, load_uri: library.function(c"webkit_web_view_load_uri")? }) }
 });
 
-/// A page of HTML as a browser shows it; none where WebKit is not installed.
-pub fn web_view(html: &str) -> Option<gtk::Widget> {
+/// A page of HTML as a browser shows it, from its address, however large; none where WebKit is not installed.
+pub fn web_view(uri: &str) -> Option<gtk::Widget> {
 	let webkit = WEBKIT.as_ref()?;
-	let html = CString::new(html).ok()?;
-	// SAFETY: a new web view, which the widget below takes; the text is copied by WebKit.
+	let uri = CString::new(uri).ok()?;
+	// SAFETY: a new web view, which the widget below takes; the address is copied by WebKit.
 	unsafe {
 		let view = (webkit.new)();
 		if view.is_null() {
 			return None;
 		}
 		let widget = gtk::Widget::from_glib_none(view);
-		(webkit.load_html)(view.cast(), html.as_ptr(), std::ptr::null());
+		(webkit.load_uri)(view.cast(), uri.as_ptr());
 		widget.set_hexpand(true);
 		widget.set_vexpand(true);
 		Some(widget)

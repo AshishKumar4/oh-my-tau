@@ -86,8 +86,6 @@ pub struct ConversationView {
 	/// What the user pinned for the agents, one click away, and the pins it shows with whether they could be unpinned.
 	pins_button: gtk::MenuButton,
 	pins_shown: RefCell<Option<Vec<FollowPin>>>,
-	/// Their Unpin buttons, in their order.
-	unpins: RefCell<Vec<gtk::Button>>,
 	/// Enabled while the session pins (`/keep`): the selection's menus offer it then.
 	can_pin: gio::SimpleAction,
 	images_tray: gtk::Box,
@@ -194,7 +192,6 @@ impl ConversationView {
 			notes_label,
 			pins_button,
 			pins_shown: RefCell::new(None),
-			unpins: RefCell::default(),
 			can_pin: gio::SimpleAction::new("can-pin", None),
 			images_tray,
 			fresh,
@@ -1185,11 +1182,8 @@ impl ConversationView {
 	/// anew only when the pins changed, in the popover that may be open.
 	fn update_pins(self: &Rc<Self>) {
 		let pins = self.chat.pins();
-		let can_unpin = !self.chat.is_unpinning() && !self.chat.has_ended();
+		let can_unpin = self.computer.has("pins") && !self.chat.has_ended();
 		if self.pins_shown.borrow().as_ref() == Some(&pins) {
-			for unpin in self.unpins.borrow().iter() {
-				unpin.set_sensitive(can_unpin);
-			}
 			return;
 		}
 		self.pins_shown.replace(Some(pins.clone()));
@@ -1200,8 +1194,7 @@ impl ConversationView {
 		head.append(&line_label(&format!("{count} pinned for the agents"), &["quiet", "small"]));
 		self.pins_button.set_child(Some(&head));
 		let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).width_request(360).build();
-		let mut unpins = Vec::new();
-		for (index, pin) in pins.iter().enumerate() {
+		for pin in &pins {
 			let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 			let name = line_label(&omoi_core::text::first_line(&pin.text), &[]);
 			name.set_hexpand(true);
@@ -1210,23 +1203,29 @@ impl ConversationView {
 			title.append(&line_label(&crate::files::time_text(pin.at), &["quiet", "small"]));
 			let whole = text_label(&escape(&pin.text), &["pin-text"]);
 			whole.set_selectable(true);
-			let unpin = gtk::Button::builder().label("Unpin").css_classes(["flat", "small"]).halign(gtk::Align::End).sensitive(can_unpin).build();
-			let weak = Rc::downgrade(self);
+			let unpin = gtk::Button::builder().label("Unpin").css_classes(["flat", "small"]).halign(gtk::Align::End).visible(can_unpin).build();
+			let (weak, pin) = (Rc::downgrade(self), pin.clone());
 			unpin.connect_clicked(move |button| {
-				// Two quick clicks drop one: places move once it is gone.
+				// It goes by when it was pinned: a second click, or another device, drops that one too, and no other.
+				let Some(view) = weak.upgrade() else { return };
+				let Some(asked) = view.chat.unpin(&pin) else { return };
 				button.set_sensitive(false);
-				if let Some(view) = weak.upgrade() {
-					view.chat.unpin(index);
-				}
+				let (button, toast) = (button.downgrade(), view.toast.clone());
+				glib::spawn_future_local(async move {
+					if let Err(why) = asked.await {
+						toast(format!("It was not unpinned: {why}"));
+						if let Some(button) = button.upgrade() {
+							button.set_sensitive(true);
+						}
+					}
+				});
 			});
 			let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_start(8).margin_bottom(6).build();
 			body.append(&whole);
 			body.append(&unpin);
-			unpins.push(unpin);
 			let pin = gtk::Expander::builder().label_widget(&title).child(&body).build();
 			list.append(&pin);
 		}
-		self.unpins.replace(unpins);
 		let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(420).child(&list).build();
 		if let Some(popover) = self.pins_button.popover() {
 			popover.set_child(Some(&scroller));

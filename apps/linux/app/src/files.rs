@@ -2,22 +2,25 @@
 //! draws it best. Markdown as a reply is drawn, with its source on demand; code and text colored, with their lines
 //! numbered, at the lines a link names; a picture; a PDF page by page; a page of HTML; a table; a film or a sound.
 //! What none of these shows says so, and is saved or opened with another program. A file that changes on the computer
-//! shows its new state by itself, where the reader was. What was read is kept, and read again only once its size or
-//! time changed.
+//! shows its new state by itself, where the reader was, also a change told while it was read or while the computer was
+//! away. What was read is kept on disk as it comes (`kept`), and read again only once its size or time changed; a text
+//! shows its first bytes alone, and says so.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use adw::prelude::*;
 use gtk::glib::{self, BoxedAnyObject};
 use gtk::{gdk, gio};
-use omoi_core::files::{self, Entry, EntryKind, Facts, Fetched, Kind, Lines, Listed, Order, arranged, kind_of, size_text};
+use omoi_core::files::{self, Changed, Entry, EntryKind, Facts, Fetched, Kind, Lines, Listed, Order, Told, arranged, kind_of, size_text};
 use omoi_core::highlight::Language;
 use omoi_core::list::shortened;
 use omoi_core::theme::Tint;
 
 use crate::computer::{Computer, Watching};
+use crate::kept::{self, Download, Kept, Whole};
 use crate::look::{color, rgb, rgba};
 use crate::markdown::{self, line_label};
 use crate::desktop::{Gutter, Pdf, web_view};
@@ -45,54 +48,15 @@ impl Place {
 	}
 }
 
-/// What the app keeps of the files it read, by computer: the bytes, and the facts to ask again with.
-#[derive(Clone)]
-struct Kept {
-	folder: PathBuf,
-}
-
-impl Kept {
-	fn new(computer: &str) -> Kept {
-		Kept { folder: glib::user_cache_dir().join(crate::settings::NAME).join("files").join(computer) }
-	}
-
-	/// The file a path is kept in: named by the path, with its own name at the end, so a program that opens it knows
-	/// its kind.
-	fn file(&self, path: &str) -> PathBuf {
-		let hash = glib::compute_checksum_for_string(glib::ChecksumType::Sha256, path).map(|hash| hash[..16].to_owned()).unwrap_or_default();
-		self.folder.join(format!("{hash}-{}", files::name_of(path)))
-	}
-
-	fn facts(&self, path: &str) -> Option<Facts> {
-		let mut file = self.file(path).into_os_string();
-		file.push(".json");
-		serde_json::from_slice(&std::fs::read(file).ok()?).ok()
-	}
-
-	fn bytes(&self, path: &str) -> Option<glib::Bytes> {
-		std::fs::read(self.file(path)).ok().map(glib::Bytes::from_owned)
-	}
-
-	/// Keeps the bytes, then their facts: a copy without facts is never taken for a whole one.
-	fn keep(&self, path: &str, facts: Facts, bytes: &glib::Bytes) -> Option<PathBuf> {
-		let file = self.file(path);
-		let mut meta = file.clone().into_os_string();
-		meta.push(".json");
-		let _ = std::fs::remove_file(&meta);
-		std::fs::create_dir_all(&self.folder).ok()?;
-		std::fs::write(&file, bytes).ok()?;
-		std::fs::write(&meta, serde_json::to_vec(&facts).ok()?).ok()?;
-		Some(file)
-	}
-}
-
 /// A file as it is shown.
 struct Shown {
 	/// Where the computer has it, links followed.
 	path: String,
-	bytes: glib::Bytes,
-	/// The copy the app keeps, for another program to open.
-	kept: Option<PathBuf>,
+	/// The copy the app keeps, whole: what is drawn from disk is drawn from it, and another program gets a copy of it.
+	file: PathBuf,
+	/// Its first bytes, at most `kept::PREVIEW`: what a text shows.
+	head: glib::Bytes,
+	size: u64,
 	kind: Kind,
 }
 
@@ -138,7 +102,10 @@ pub struct FilesView {
 	at_lines: Cell<bool>,
 	/// The view itself turns the source on: that draws once, not twice.
 	turning: Cell<bool>,
-	kept: Kept,
+	/// What the computer told of what shows: the core says when to read it again.
+	told: RefCell<Told>,
+	/// Each read's number: what a read that was left still says is not heard.
+	reads: Cell<u64>,
 	toast: Rc<dyn Fn(String)>,
 	/// The part hears when what it shows changed its name.
 	pub named: RefCell<Option<Box<dyn Fn()>>>,
@@ -217,7 +184,8 @@ impl FilesView {
 			scrolled: RefCell::new(None),
 			at_lines: Cell::new(false),
 			turning: Cell::new(false),
-			kept: Kept::new(&computer.config.id),
+			told: RefCell::default(),
+			reads: Cell::new(0),
 			toast,
 			named: RefCell::new(None),
 			me: me.clone(),
@@ -295,8 +263,39 @@ impl FilesView {
 		self.gone.set_visible(false);
 		self.source.set_active(false);
 		self.filter.set_text("");
+		*self.told.borrow_mut() = Told::default();
+		self.watch_place();
 		self.load();
 		self.update_head();
+	}
+
+	/// Watched from the start, by the path asked: what the computer answers, on every connection, and each change.
+	fn watch_place(&self) {
+		let weak = self.me.clone();
+		let watching = self.computer.watch(self.place().path(), move |changed, is_answer| {
+			if let Some(view) = weak.upgrade() {
+				view.heard(changed, is_answer);
+			}
+		});
+		*self.watching.borrow_mut() = Some(watching);
+	}
+
+	fn heard(&self, changed: &Changed, is_answer: bool) {
+		let facts = changed.kind.map(|_| Facts { size: changed.size.unwrap_or(0), mtime: changed.mtime.unwrap_or(0.0) });
+		let (is_folder, is_idle) = (matches!(self.place(), Place::Folder(_)), self.reading.borrow().is_none());
+		if is_folder {
+			if changed.kind.is_none() && is_idle {
+				self.show_problem("This folder is gone from the computer.");
+			}
+		} else {
+			self.gone.set_label("This file is gone from the computer. What shows is what it was.");
+			self.gone.set_visible(changed.kind.is_none() && self.shown.borrow().is_some());
+		}
+		// A folder's watch tells only a real change, also one of an entry that leaves the folder's own facts.
+		let again = self.told.borrow_mut().hear(facts, is_answer) || is_folder && !is_answer && changed.kind.is_some() && is_idle;
+		if again {
+			self.load();
+		}
 	}
 
 	fn update_head(&self) {
@@ -336,6 +335,8 @@ impl FilesView {
 	}
 
 	fn load(&self) {
+		self.stop();
+		self.told.borrow_mut().begin();
 		match self.place() {
 			Place::Folder(path) => self.list_folder(&path),
 			Place::File { path, .. } => self.read(&path),
@@ -357,11 +358,15 @@ impl FilesView {
 					view.reading.borrow_mut().take();
 					view.progress.set_visible(false);
 					view.show_folder(path, entries);
+					if view.told.borrow_mut().end_list() {
+						view.load();
+					}
 				}
 				Listed::Failed(error) => {
 					view.reading.borrow_mut().take();
 					view.progress.set_visible(false);
 					view.show_problem(&error);
+					let _ = view.told.borrow_mut().end_list();
 				}
 			}
 		});
@@ -389,15 +394,6 @@ impl FilesView {
 			self.select(&name);
 		}
 		self.update_head();
-		if !again || self.watching.borrow().is_none() {
-			let (weak, folder) = (self.me.clone(), path.clone());
-			let watching = self.computer.watch(&path, move |_| {
-				if let Some(view) = weak.upgrade() {
-					view.list_folder(&folder);
-				}
-			});
-			*self.watching.borrow_mut() = Some(watching);
-		}
 	}
 
 	fn connect_list(&self, factory: &gtk::SignalListItemFactory) {
@@ -487,66 +483,114 @@ impl FilesView {
 	// MARK: Files
 
 	fn read(&self, path: &str) {
-		let have = self.kept.facts(path).filter(|_| self.kept.bytes(path).is_some());
+		let kept = self.computer.kept();
+		self.read_kept(path, kept.facts(path), kept, false);
+	}
+
+	/// Reads it into `kept`, asking with `have`, the facts of the copy there; `again` once it was read again for a change
+	/// the computer ended a read with. Its bytes go to disk on a thread of their own as they come.
+	fn read_kept(&self, path: &str, have: Option<Facts>, kept: Kept, again: bool) {
 		if self.shown.borrow().is_none() {
 			self.show_waiting("Reading the file");
 		}
-		let weak = self.me.clone();
-		let asked = path.to_owned();
-		let started = std::time::Instant::now();
+		let number = self.reads.get() + 1;
+		self.reads.set(number);
+		let (weak, asked, started) = (self.me.clone(), path.to_owned(), Instant::now());
+		let mut download: Option<Download> = None;
 		let id = self.computer.read_file(path, have, move |fetched| {
-			let Some(view) = weak.upgrade() else { return };
+			let Some(view) = weak.upgrade().filter(|view| view.reads.get() == number) else { return };
 			match fetched {
-				// A file that comes at once needs no bar: it would only flicker.
-				Fetched::Coming { have, size } if started.elapsed().as_millis() > 300 || size > 4 << 20 => {
-					let share = if size == 0 { 1.0 } else { have as f64 / size as f64 };
-					view.show_progress(Some(share), &format!("{} of {}", size_text(have), size_text(size)));
-				}
-				Fetched::Coming { .. } => {}
-				Fetched::Whole { path, facts, bytes } => {
-					view.reading.borrow_mut().take();
-					view.progress.set_visible(false);
-					let bytes = glib::Bytes::from_owned(bytes);
-					let kept = view.kept.keep(&asked, facts, &bytes);
-					view.show_file(path, bytes, kept);
-				}
-				Fetched::Same { path, .. } => {
-					view.reading.borrow_mut().take();
-					view.progress.set_visible(false);
-					match view.kept.bytes(&asked) {
-						Some(bytes) => view.show_file(path, bytes, Some(view.kept.file(&asked))),
-						None => view.show_problem("The copy this app kept is gone. Reload it."),
+				Fetched::Bytes { bytes, have, size, whole } => {
+					let writing = download.get_or_insert_with(|| Download::start(kept.clone(), asked.clone()));
+					if !bytes.is_empty() {
+						writing.piece(bytes);
 					}
+					match whole {
+						// A file that comes at once needs no bar: it would only flicker.
+						None if started.elapsed().as_millis() > 300 || size > 4 << 20 => {
+							let share = if size == 0 { 1.0 } else { have as f64 / size as f64 };
+							view.show_progress(Some(share), &format!("{} of {}", size_text(have), size_text(size)));
+						}
+						None => {}
+						Some((path, facts)) => {
+							view.reading.borrow_mut().take();
+							let Some(writing) = download.take() else { return };
+							let whole = writing.finish(facts);
+							let weak = view.me.clone();
+							glib::spawn_future_local(async move {
+								let whole = whole.await;
+								let Some(view) = weak.upgrade().filter(|view| view.reads.get() == number) else { return };
+								match whole {
+									Ok(whole) => view.show_file(path, whole, facts),
+									Err(error) => view.failed(&format!("The file could not be kept here: {error}")),
+								}
+							});
+						}
+					}
+				}
+				Fetched::Same { path, facts } => {
+					view.reading.borrow_mut().take();
+					let (same, weak, asked, kept) = (kept.same(&asked, facts), view.me.clone(), asked.clone(), kept.clone());
+					glib::spawn_future_local(async move {
+						let same = same.await;
+						let Some(view) = weak.upgrade().filter(|view| view.reads.get() == number) else { return };
+						match same {
+							Some(whole) => view.show_file(path, whole, facts),
+							// The copy here is not whole, whatever the computer saw: it is read whole.
+							None => view.read_kept(&asked, None, kept, again),
+						}
+					});
+				}
+				Fetched::Changed if !again => {
+					view.reading.borrow_mut().take();
+					view.read_kept(&asked, kept.facts(&asked), kept.clone(), true);
+				}
+				Fetched::Changed => {
+					view.reading.borrow_mut().take();
+					view.failed("The file changes while it is read. It is read again once it is still.");
 				}
 				Fetched::Folder { path } => {
 					view.reading.borrow_mut().take();
 					view.progress.set_visible(false);
 					*view.place.borrow_mut() = Place::Folder(path.clone());
+					view.told.borrow_mut().begin();
 					view.list_folder(&path);
 					view.update_head();
 				}
 				Fetched::Failed(error) => {
 					view.reading.borrow_mut().take();
-					view.progress.set_visible(false);
-					if view.shown.borrow().is_some() {
-						(view.toast)(error);
-					} else {
-						view.show_problem(&error);
-					}
+					view.failed(&error);
 				}
 			}
 		});
 		*self.reading.borrow_mut() = id;
 	}
 
-	fn show_file(&self, path: String, bytes: glib::Bytes, kept: Option<PathBuf>) {
-		let head = &bytes[..bytes.len().min(4096)];
+	/// A read that did not come: what showed stays, with a word of why.
+	fn failed(&self, why: &str) {
+		self.progress.set_visible(false);
+		if self.shown.borrow().is_some() {
+			(self.toast)(why.to_owned());
+		} else {
+			self.show_problem(why);
+		}
+		let shown = self.told.borrow().shown();
+		if self.told.borrow_mut().end(shown) {
+			self.load();
+		}
+	}
+
+	fn show_file(&self, path: String, whole: Whole, facts: Facts) {
+		self.reading.borrow_mut().take();
+		self.progress.set_visible(false);
+		let head = &whole.head[..whole.head.len().min(4096)];
 		let kind = kind_of(files::name_of(&path), Some(head));
 		// A text kind whose bytes are no text is shown as what it is.
 		let kind = if kind.is_text() && !files::is_text(head) { Kind::Unknown } else { kind };
 		let again = self.shown.borrow().as_ref().is_some_and(|shown| shown.path == path);
 		let at = again.then(|| self.scrolled.borrow().as_ref().map(|scrolled| scrolled.vadjustment().value())).flatten();
-		*self.shown.borrow_mut() = Some(Shown { path: path.clone(), bytes, kept, kind });
+		*self.shown.borrow_mut() = Some(Shown { path: path.clone(), file: whole.file, head: glib::Bytes::from_owned(whole.head), size: whole.size, kind });
+		self.gone.set_visible(false);
 		let lines = match &mut *self.place.borrow_mut() {
 			Place::File { path: place, lines } => {
 				*place = path.clone();
@@ -562,19 +606,8 @@ impl FilesView {
 		}
 		self.draw_file(at);
 		self.update_head();
-		if !again {
-			let weak = self.me.clone();
-			*self.watching.borrow_mut() = Some(self.computer.watch(&path, move |changed| {
-				let Some(view) = weak.upgrade() else { return };
-				if changed.kind.is_none() {
-					view.gone.set_label("This file is gone from the computer. What shows is what it was.");
-					view.gone.set_visible(true);
-				} else if view.reading.borrow().is_none() {
-					view.gone.set_visible(false);
-					let path = view.place().path().to_owned();
-					view.read(&path);
-				}
-			}));
+		if self.told.borrow_mut().end(Some(facts)) {
+			self.load();
 		}
 	}
 
@@ -588,7 +621,14 @@ impl FilesView {
 			_ => None,
 		};
 		let name = files::name_of(&shown.path).to_owned();
-		let text = || String::from_utf8_lossy(&shown.bytes).into_owned();
+		let cut = (shown.head.len() as u64) < shown.size;
+		let text = || {
+			let text = String::from_utf8_lossy(&shown.head);
+			// A letter cut at the end of the first bytes is left out.
+			if cut { text.trim_end_matches('\u{FFFD}').to_owned() } else { text.into_owned() }
+		};
+		// What is drawn of the first bytes alone: it says so above them.
+		let mut of_head = true;
 		let (page, scrolled): (gtk::Widget, Option<gtk::ScrolledWindow>) = match shown.kind {
 			Kind::Markdown if !source => {
 				let column = markdown::view(&text(), &["reading"]);
@@ -596,8 +636,11 @@ impl FilesView {
 				let scrolled = scroll(&column);
 				(scrolled.clone().upcast(), Some(scrolled))
 			}
-			Kind::Html if !source => match web_view(&text()) {
-				Some(page) => (page, None),
+			Kind::Html if !source => match web_view(&gio::File::for_path(&shown.file).uri()) {
+				Some(page) => {
+					of_head = false;
+					(page, None)
+				}
 				None => {
 					let (page, scrolled) = code_view(&text(), Language::Markup, lines);
 					(page, Some(scrolled))
@@ -612,28 +655,30 @@ impl FilesView {
 				let scrolled = table_view(&files::table(&text(), &name));
 				(scrolled.clone().upcast(), Some(scrolled))
 			}
-			Kind::Image => match gdk::Texture::from_bytes(&shown.bytes) {
-				Ok(texture) => {
-					let picture = gtk::Picture::builder().paintable(&texture).content_fit(gtk::ContentFit::ScaleDown).can_shrink(true).css_classes(["files-picture"]).build();
-					(picture.upcast(), None)
-				}
-				Err(_) => (cannot_show(&name, "This picture cannot be drawn here."), None),
-			},
-			Kind::Pdf => match Pdf::open(&shown.bytes) {
+			Kind::Image if shown.size > PICTURE => (cannot_show(&name, &format!("This picture is too large to draw here: {}. Open it with another program.", size_text(shown.size))), None),
+			Kind::Image => (self.picture(shown.file.clone(), &name), None),
+			Kind::Pdf => match Pdf::open(&shown.file) {
 				Some(pdf) => {
 					let scrolled = pdf.view();
 					(scrolled.clone().upcast(), Some(scrolled))
 				}
 				None => (cannot_show(&name, "This PDF cannot be drawn here."), None),
 			},
-			Kind::Media => match &shown.kept {
-				Some(kept) => {
-					let video = gtk::Video::builder().file(&gio::File::for_path(kept)).autoplay(false).hexpand(true).vexpand(true).build();
-					(video.upcast(), None)
-				}
-				None => (cannot_show(&name, "The app could not keep a copy to play."), None),
-			},
+			Kind::Media => {
+				let video = gtk::Video::builder().file(&gio::File::for_path(&shown.file)).autoplay(false).hexpand(true).vexpand(true).build();
+				(video.upcast(), None)
+			}
 			Kind::Document | Kind::Unknown => (cannot_show(&name, "This app cannot show this kind of file."), None),
+		};
+		let page = match shown.kind {
+			Kind::Markdown | Kind::Html | Kind::Code | Kind::Text | Kind::Table if cut && of_head => {
+				let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+				let said = format!("Shows the first {} of {}. Save a copy or open it with another program for all of it.", size_text(shown.head.len() as u64), size_text(shown.size));
+				column.append(&line_label(&said, &["files-cut", "quiet", "small"]));
+				column.append(&page);
+				column.upcast()
+			}
+			_ => page,
 		};
 		drop(guard);
 		if lines.is_some() {
@@ -838,39 +883,72 @@ impl FilesView {
 		});
 	}
 
+	/// A copy of its own opens in another program: what that program changes is never shown as the computer's.
 	fn open_with(&self) {
-		let Some(kept) = self.shown.borrow().as_ref().and_then(|shown| shown.kept.clone()) else {
+		let Some((file, name)) = self.shown.borrow().as_ref().map(|shown| (shown.file.clone(), files::name_of(&shown.path).to_owned())) else {
 			(self.toast)("Read the file first.".into());
 			return;
 		};
-		let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(kept)));
-		launcher.set_always_ask(true);
-		let window = self.root.root().and_downcast::<gtk::Window>();
-		let toast = self.toast.clone();
-		launcher.launch(window.as_ref(), None::<&gio::Cancellable>, move |result| {
-			if let Err(error) = result
-				&& !error.matches(gtk::DialogError::Dismissed) {
-					toast(format!("It could not be opened: {error}"));
-				}
+		let (window, toast) = (self.root.root().and_downcast::<gtk::Window>(), self.toast.clone());
+		glib::spawn_future_local(async move {
+			let copy = match kept::export(file, name).await {
+				Ok(copy) => copy,
+				Err(error) => return toast(format!("It could not be opened: {error}")),
+			};
+			let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(copy)));
+			launcher.set_always_ask(true);
+			launcher.launch(window.as_ref(), None::<&gio::Cancellable>, move |result| {
+				if let Err(error) = result
+					&& !error.matches(gtk::DialogError::Dismissed) {
+						toast(format!("It could not be opened: {error}"));
+					}
+			});
 		});
 	}
 
 	fn save(&self) {
-		let Some((name, bytes)) = self.shown.borrow().as_ref().map(|shown| (files::name_of(&shown.path).to_owned(), shown.bytes.clone())) else { return };
+		let Some((name, file)) = self.shown.borrow().as_ref().map(|shown| (files::name_of(&shown.path).to_owned(), shown.file.clone())) else { return };
 		let dialog = gtk::FileDialog::builder().title("Save a Copy").initial_name(&name).modal(true).build();
 		let window = self.root.root().and_downcast::<gtk::Window>();
 		let toast = self.toast.clone();
 		dialog.save(window.as_ref(), None::<&gio::Cancellable>, move |chosen| {
-			let Ok(file) = chosen else { return };
-			let toast = toast.clone();
-			let saved = file.basename().map(|name| name.display().to_string()).unwrap_or_default();
-			file.replace_contents_async(bytes, None, false, gio::FileCreateFlags::REPLACE_DESTINATION, None::<&gio::Cancellable>, move |written| match written {
-				Ok(_) => toast(format!("Saved {saved}.")),
-				Err((_, error)) => toast(format!("It could not be saved: {error}")),
+			let Some(to) = chosen.ok().and_then(|chosen| chosen.path()) else { return };
+			let (toast, saved) = (toast.clone(), to.file_name().map(|name| name.display().to_string()).unwrap_or_default());
+			glib::spawn_future_local(async move {
+				match kept::save(file, to).await {
+					Ok(()) => toast(format!("Saved {saved}.")),
+					Err(error) => toast(format!("It could not be saved: {error}")),
+				}
 			});
 		});
 	}
+
+	/// A picture, drawn off the window's thread, in its place once it is.
+	fn picture(&self, file: PathBuf, name: &str) -> gtk::Widget {
+		let stage = adw::Bin::builder().hexpand(true).vexpand(true).build();
+		stage.set_child(Some(&adw::Spinner::builder().width_request(24).height_request(24).halign(gtk::Align::Center).valign(gtk::Align::Center).build()));
+		let (weak, name, number) = (stage.downgrade(), name.to_owned(), self.reads.get());
+		let me = self.me.clone();
+		glib::spawn_future_local(async move {
+			let drawn = gio::spawn_blocking(move || gdk::Texture::from_filename(&file)).await;
+			let (Some(stage), Some(view)) = (weak.upgrade(), me.upgrade()) else { return };
+			if view.reads.get() != number {
+				return;
+			}
+			match drawn {
+				Ok(Ok(texture)) => {
+					let picture = gtk::Picture::builder().paintable(&texture).content_fit(gtk::ContentFit::ScaleDown).can_shrink(true).css_classes(["files-picture"]).build();
+					stage.set_child(Some(&picture));
+				}
+				_ => stage.set_child(Some(&cannot_show(&name, "This picture cannot be drawn here."))),
+			}
+		});
+		stage.upcast()
+	}
 }
+
+/// The most of a picture that is drawn here: a larger one opens with another program.
+const PICTURE: u64 = 64 << 20;
 
 /// The page of a folder: the heads that order it, and its entries.
 fn folder_page(list: &gtk::ListView) -> gtk::Box {

@@ -528,7 +528,8 @@ pub struct Stats {
 	pub files: Vec<Option<Found>>,
 }
 
-/// One frame of a read: its head, a piece of its bytes, or why it failed.
+/// One frame of a read: its head, a piece of its bytes, or why it failed. The bytes are decoded where the frame is read,
+/// off the window's thread.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ReadFrame {
 	pub id: String,
@@ -544,12 +545,21 @@ pub struct ReadFrame {
 	pub same: bool,
 	#[serde(default)]
 	pub at: Option<u64>,
-	#[serde(default)]
-	pub data: Option<String>,
+	#[serde(default, deserialize_with = "base64_bytes")]
+	pub data: Option<Vec<u8>>,
 	#[serde(default)]
 	pub end: bool,
 	#[serde(default)]
 	pub error: Option<String>,
+	/// The file changed or shrank while it was read: read it again.
+	#[serde(default)]
+	pub changed: bool,
+}
+
+/// Base64, as the computer sends bytes.
+fn base64_bytes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
+	let text = Option::<String>::deserialize(deserializer)?;
+	text.map(|text| STANDARD.decode(text).map_err(serde::de::Error::custom)).transpose()
 }
 
 /// One frame of a folder's entries.
@@ -578,56 +588,120 @@ pub struct Changed {
 	pub mtime: Option<f64>,
 }
 
-/// Where a read stands.
+/// Where a read stands after a frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fetched {
-	/// Bytes came: `have` of `size`.
-	Coming { have: u64, size: u64 },
-	/// All of it, as the computer has it at `path`.
-	Whole { path: String, facts: Facts, bytes: Vec<u8> },
-	/// What the client keeps still holds.
+	/// Bytes to put after those before them, `have` of `size` with them; the head of the file brings none. `whole` once
+	/// they were the last and all the head told came: the file as the computer had it at that path, with those facts.
+	Bytes { bytes: Vec<u8>, have: u64, size: u64, whole: Option<(String, Facts)> },
+	/// What the client keeps still holds, as far as the computer can tell: the client checks its copy is whole.
 	Same { path: String, facts: Facts },
 	/// A folder: it opens as one.
 	Folder { path: String },
+	/// The file changed or shrank while it was read: read it again.
+	Changed,
 	Failed(String),
 }
 
-/// A file as it comes, piece by piece.
+/// A file as it comes, piece by piece. It holds none of its bytes: the client writes each piece where it keeps them.
 #[derive(Debug, Default)]
 pub struct Fetch {
 	head: Option<(String, Facts)>,
-	bytes: Vec<u8>,
+	have: u64,
 }
 
 impl Fetch {
-	/// Takes the next frame of the read; what it now stands at, or nothing for a frame out of its place.
+	/// Takes the next frame of the read; what it now stands at, or nothing for a frame that tells nothing.
 	pub fn take(&mut self, frame: ReadFrame) -> Option<Fetched> {
+		if frame.changed {
+			return Some(Fetched::Changed);
+		}
 		if let Some(error) = frame.error {
 			return Some(Fetched::Failed(error));
 		}
-		if let Some(path) = frame.path {
-			if frame.kind == Some(EntryKind::Folder) {
-				return Some(Fetched::Folder { path });
+		let bytes = match frame.path {
+			Some(path) => {
+				if frame.kind == Some(EntryKind::Folder) {
+					return Some(Fetched::Folder { path });
+				}
+				let facts = Facts { size: frame.size?, mtime: frame.mtime? };
+				if frame.same {
+					return Some(Fetched::Same { path, facts });
+				}
+				(self.head, self.have) = (Some((path, facts)), 0);
+				Vec::new()
 			}
-			let facts = Facts { size: frame.size?, mtime: frame.mtime? };
-			if frame.same {
-				return Some(Fetched::Same { path, facts });
+			None => {
+				let bytes = frame.data?;
+				if frame.at? != self.have {
+					return Some(Fetched::Failed("A piece of the file was lost on the way.".into()));
+				}
+				bytes
 			}
-			self.bytes = Vec::with_capacity(usize::try_from(facts.size).unwrap_or(0));
-			self.head = Some((path, facts));
-		} else {
-			let data = STANDARD.decode(frame.data?).ok()?;
-			if frame.at? != self.bytes.len() as u64 {
-				return Some(Fetched::Failed("A piece of the file was lost on the way".into()));
-			}
-			self.bytes.extend_from_slice(&data);
-		}
+		};
 		let (path, facts) = self.head.as_ref()?;
-		Some(if frame.end {
-			Fetched::Whole { path: path.clone(), facts: *facts, bytes: std::mem::take(&mut self.bytes) }
-		} else {
-			Fetched::Coming { have: self.bytes.len() as u64, size: facts.size }
-		})
+		self.have += bytes.len() as u64;
+		if self.have > facts.size || frame.end && self.have < facts.size {
+			return Some(Fetched::Failed(format!("The file changed while it was read: {} of the {} it told came.", size_text(self.have), size_text(facts.size))));
+		}
+		Some(Fetched::Bytes { bytes, have: self.have, size: facts.size, whole: frame.end.then(|| (path.clone(), *facts)) })
+	}
+}
+
+/// What the computer told of a file or folder that shows, against what shows: whether to read it again. The watch's
+/// answer tells what it is now, whenever it is watched, on every connection; a change, what it became. One told while it
+/// is read is looked at once the read ends. Every app decides so.
+#[derive(Debug, Default)]
+pub struct Told {
+	/// The newest facts told; none until the watch answered, or once nothing is there.
+	now: Option<Facts>,
+	/// Those when the read that runs began, and those of what shows.
+	at_start: Option<Facts>,
+	shown: Option<Facts>,
+	is_reading: bool,
+	/// A change was told while it was read.
+	changed_meanwhile: bool,
+}
+
+impl Told {
+	pub fn begin(&mut self) {
+		(self.is_reading, self.at_start, self.changed_meanwhile) = (true, self.now, false);
+	}
+
+	/// A file's read ended, and what shows is as of `facts`: true when what was told meanwhile is newer. A read that
+	/// showed nothing new passes the facts of what showed before (`shown`).
+	pub fn end(&mut self, facts: Option<Facts>) -> bool {
+		self.is_reading = false;
+		self.shown = facts;
+		self.now.is_some() && self.now != self.at_start && self.now != facts
+	}
+
+	/// A folder's list ended: it shows the folder as it was when the list began. True when a change was told meanwhile:
+	/// one of an entry may leave the folder's own facts as they were.
+	pub fn end_list(&mut self) -> bool {
+		self.is_reading = false;
+		self.shown = self.at_start;
+		self.changed_meanwhile || self.now != self.at_start
+	}
+
+	/// It was told: true when what shows is to be read again now. The answer of a watch that comes while it is read is no
+	/// newer than the read.
+	pub fn hear(&mut self, facts: Option<Facts>, is_answer: bool) -> bool {
+		self.now = facts;
+		if self.is_reading {
+			if is_answer {
+				self.at_start = facts;
+			} else {
+				self.changed_meanwhile = true;
+			}
+			return false;
+		}
+		facts.is_some() && facts != self.shown
+	}
+
+	/// The facts of what shows.
+	pub fn shown(&self) -> Option<Facts> {
+		self.shown
 	}
 }
 
@@ -787,26 +861,64 @@ mod tests {
 		serde_json::from_value(value).expect("a frame of a read")
 	}
 
+	/// A file that shows is read again for what the computer told: once a read ended, a change told meanwhile that is
+	/// not what it read; while it shows, one that is not what shows; a watch's answer, as on every new connection, only
+	/// where it differs. A folder is listed again for any change told while it was listed.
+	#[test]
+	fn reads_again_for_what_was_told() {
+		let (one, two) = (Some(Facts { size: 1, mtime: 1.0 }), Some(Facts { size: 2, mtime: 2.0 }));
+		let mut told = Told::default();
+		told.begin();
+		assert!(!told.hear(one, true));
+		assert!(!told.end(one), "the watch answered while it was read: the read is as new");
+		assert!(!told.hear(one, true), "watched again with nothing new");
+		assert!(told.hear(two, true), "watched again after a change while away");
+		told.begin();
+		assert!(!told.hear(one, false));
+		assert!(told.end(two), "changed while it was read");
+		told.begin();
+		assert!(!told.end(one));
+		assert!(!told.hear(None, false), "gone: nothing to read");
+		let mut folder = Told::default();
+		folder.begin();
+		assert!(!folder.hear(one, true));
+		assert!(!folder.end_list());
+		folder.begin();
+		assert!(!folder.hear(one, false));
+		assert!(folder.end_list(), "an entry changed while it was listed");
+	}
+
+	/// A file comes piece by piece, each after the one before, as large as its head told; a read the file changed under
+	/// says so, and one that came short or long is never whole.
 	#[test]
 	fn puts_a_file_together_from_its_pieces() {
+		let head = |size: u64| frame(serde_json::json!({"id": "r", "path": "/a/b.md", "kind": "file", "size": size, "mtime": 1.5}));
+		let whole = Some(("/a/b.md".to_owned(), Facts { size: 6, mtime: 1.5 }));
 		let mut fetch = Fetch::default();
-		assert_eq!(
-			fetch.take(frame(serde_json::json!({"id": "r", "path": "/a/b.md", "kind": "file", "size": 6, "mtime": 1.5}))),
-			Some(Fetched::Coming { have: 0, size: 6 })
-		);
-		assert_eq!(fetch.take(frame(serde_json::json!({"id": "r", "at": 0, "data": "YWJj"}))), Some(Fetched::Coming { have: 3, size: 6 }));
-		assert_eq!(
-			fetch.take(frame(serde_json::json!({"id": "r", "at": 3, "data": "ZGVm", "end": true}))),
-			Some(Fetched::Whole { path: "/a/b.md".into(), facts: Facts { size: 6, mtime: 1.5 }, bytes: b"abcdef".to_vec() })
-		);
+		assert_eq!(fetch.take(head(6)), Some(Fetched::Bytes { bytes: vec![], have: 0, size: 6, whole: None }));
+		assert_eq!(fetch.take(frame(serde_json::json!({"id": "r", "at": 0, "data": "YWJj"}))), Some(Fetched::Bytes { bytes: b"abc".to_vec(), have: 3, size: 6, whole: None }));
+		assert_eq!(fetch.take(frame(serde_json::json!({"id": "r", "at": 3, "data": "ZGVm", "end": true}))), Some(Fetched::Bytes { bytes: b"def".to_vec(), have: 6, size: 6, whole }));
+		// Its head tells 3 GB: nothing is kept for them.
+		let mut large = Fetch::default();
+		assert_eq!(large.take(head(3_000_000_000)), Some(Fetched::Bytes { bytes: vec![], have: 0, size: 3_000_000_000, whole: None }));
+		// A piece out of its place, a read that ends short or goes on past its size.
 		let mut lost = Fetch::default();
-		lost.take(frame(serde_json::json!({"id": "r", "path": "/a", "kind": "file", "size": 6, "mtime": 1.0})));
+		lost.take(head(6));
 		assert!(matches!(lost.take(frame(serde_json::json!({"id": "r", "at": 3, "data": "ZGVm"}))), Some(Fetched::Failed(_))));
+		let mut short = Fetch::default();
+		short.take(head(6));
+		assert!(matches!(short.take(frame(serde_json::json!({"id": "r", "at": 0, "data": "YWJj", "end": true}))), Some(Fetched::Failed(_))));
+		let mut long = Fetch::default();
+		long.take(head(2));
+		assert!(matches!(long.take(frame(serde_json::json!({"id": "r", "at": 0, "data": "YWJj"}))), Some(Fetched::Failed(_))));
+		let mut changed = Fetch::default();
+		changed.take(head(6));
+		assert_eq!(changed.take(frame(serde_json::json!({"id": "r", "error": "It changed while it was read.", "changed": true}))), Some(Fetched::Changed));
 		let same = frame(serde_json::json!({"id": "r", "path": "/a", "kind": "file", "size": 6, "mtime": 1.0, "same": true, "end": true}));
 		assert_eq!(Fetch::default().take(same), Some(Fetched::Same { path: "/a".into(), facts: Facts { size: 6, mtime: 1.0 } }));
 		let folder = frame(serde_json::json!({"id": "r", "path": "/a", "kind": "folder", "end": true}));
 		assert_eq!(Fetch::default().take(folder), Some(Fetched::Folder { path: "/a".into() }));
 		let empty = frame(serde_json::json!({"id": "r", "path": "/e", "kind": "file", "size": 0, "mtime": 2.0, "end": true}));
-		assert_eq!(Fetch::default().take(empty), Some(Fetched::Whole { path: "/e".into(), facts: Facts { size: 0, mtime: 2.0 }, bytes: vec![] }));
+		assert_eq!(Fetch::default().take(empty), Some(Fetched::Bytes { bytes: vec![], have: 0, size: 0, whole: Some(("/e".into(), Facts { size: 0, mtime: 2.0 })) }));
 	}
 }

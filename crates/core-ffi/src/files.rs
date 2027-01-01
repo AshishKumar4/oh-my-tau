@@ -1,7 +1,9 @@
 //! Files: which words of a conversation name one, where a path is, how a file is shown, and how a folder's entries
 //! are ordered, as the core decides it for every app (`omoi_core::files`).
 
-use omoi_core::files::{self, Entry, EntryKind, Kind, Order, Target};
+use std::sync::{Arc, Mutex};
+
+use omoi_core::files::{self, Entry, EntryKind, Facts, Fetched, Kind, Order, ReadFrame, Target};
 
 /// A file a conversation names, as written there, and the lines it points at, counted from 1.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
@@ -195,4 +197,120 @@ pub fn file_size_text(bytes: u64) -> String {
 #[uniffi::export]
 pub fn file_table(text: String, name: String) -> Vec<Vec<String>> {
 	files::table(&text, &name)
+}
+
+// MARK: A file as it comes
+
+/// A file of the computer as it comes, piece by piece: the core reads each frame and checks it follows the one before,
+/// and the app writes its bytes where it keeps them. Nothing of the file is held here. Calls from any thread take
+/// their turn.
+#[derive(uniffi::Object)]
+pub struct FileFetch(Mutex<files::Fetch>);
+
+/// Where a read stands after a frame.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum FetchStep {
+	/// Bytes to write after those before them, `have` of `size` with them; the head brings none. `whole` once they were
+	/// the last and all the head told came.
+	Bytes { bytes: Vec<u8>, have: u64, size: u64, whole: Option<FetchedFile> },
+	/// What the app keeps still holds, as far as the computer can tell: the app checks its copy is whole.
+	Same { file: FetchedFile },
+	Folder { path: String },
+	/// The file changed or shrank while it was read: read it again.
+	Changed,
+	Failed { why: String },
+	/// A frame that tells nothing new.
+	Nothing,
+}
+
+/// A file as the computer had it when it was read: where, how large, and when it changed last (epoch milliseconds).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FetchedFile {
+	pub path: String,
+	pub size: u64,
+	pub mtime: f64,
+}
+
+impl FetchedFile {
+	fn of(path: String, facts: files::Facts) -> Self {
+		Self { path, size: facts.size, mtime: facts.mtime }
+	}
+}
+
+#[uniffi::export]
+impl FileFetch {
+	#[uniffi::constructor]
+	pub fn new() -> Arc<Self> {
+		Arc::new(Self(Mutex::new(files::Fetch::default())))
+	}
+
+	/// Takes the next frame of the read, as the hub sent it: `{"t":"read","id":…,…}`.
+	pub fn take(&self, frame: Vec<u8>) -> FetchStep {
+		let frame = match serde_json::from_slice::<ReadFrame>(&frame) {
+			Ok(frame) => frame,
+			Err(error) => return FetchStep::Failed { why: format!("This app cannot read what the computer sent: {error}") },
+		};
+		match self.0.lock().expect("a fetch no call panicked in").take(frame) {
+			None => FetchStep::Nothing,
+			Some(Fetched::Bytes { bytes, have, size, whole }) => FetchStep::Bytes { bytes, have, size, whole: whole.map(|(path, facts)| FetchedFile::of(path, facts)) },
+			Some(Fetched::Same { path, facts }) => FetchStep::Same { file: FetchedFile::of(path, facts) },
+			Some(Fetched::Folder { path }) => FetchStep::Folder { path },
+			Some(Fetched::Changed) => FetchStep::Changed,
+			Some(Fetched::Failed(why)) => FetchStep::Failed { why },
+		}
+	}
+}
+
+/// What the computer told of a file or folder that shows, against what shows: whether to read it again
+/// (`omoi_core::files::Told`). Calls from any thread take their turn.
+#[derive(uniffi::Object)]
+pub struct FileTold(Mutex<files::Told>);
+
+/// The size and time of a file as the computer tells them, time in epoch milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FileStamp {
+	pub size: u64,
+	pub mtime: f64,
+}
+
+fn facts(stamp: Option<FileStamp>) -> Option<Facts> {
+	stamp.map(|stamp| Facts { size: stamp.size, mtime: stamp.mtime })
+}
+
+impl FileTold {
+	fn told(&self) -> std::sync::MutexGuard<'_, files::Told> {
+		self.0.lock().expect("what was told, no call panicked in")
+	}
+}
+
+#[uniffi::export]
+impl FileTold {
+	#[uniffi::constructor]
+	pub fn new() -> Arc<Self> {
+		Arc::new(Self(Mutex::new(files::Told::default())))
+	}
+
+	pub fn begin(&self) {
+		self.told().begin();
+	}
+
+	/// A file's read ended, what shows as of `stamp`: true when what was told meanwhile is newer.
+	pub fn end(&self, stamp: Option<FileStamp>) -> bool {
+		self.told().end(facts(stamp))
+	}
+
+	/// A folder's list ended: true when a change was told meanwhile.
+	pub fn end_list(&self) -> bool {
+		self.told().end_list()
+	}
+
+	/// It was told: true when what shows is to be read again now.
+	pub fn hear(&self, stamp: Option<FileStamp>, is_answer: bool) -> bool {
+		self.told().hear(facts(stamp), is_answer)
+	}
+
+	/// The size and time of what shows.
+	pub fn shown(&self) -> Option<FileStamp> {
+		self.told().shown().map(|facts| FileStamp { size: facts.size, mtime: facts.mtime })
+	}
 }

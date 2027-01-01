@@ -5,7 +5,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import { PIECE_BYTES } from "../../src/remote/files";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { Files, PIECE_BYTES } from "../../src/remote/files";
 import { PIECE } from "../../src/remote/outbox";
 import { until } from "../home/lab";
 import { windowsTest } from "../home/tmux-at";
@@ -133,7 +135,9 @@ describe("the files of a computer", () => {
 		fs.chmodSync(`${work}/secret.txt`, 0);
 		const real = fs.realpathSync(work);
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
-		expect(((await wire.next(frame => frame.t === "ready")).features as string[]).includes("files")).toBe(true);
+		const ready = await wire.next(frame => frame.t === "ready");
+		expect((ready.features as string[]).includes("files")).toBe(true);
+		expect(ready.machine).toMatch(/^[0-9a-f]{32}$/);
 
 		// A folder named from home, with its hidden entries and where its links lead: the client sorts and hides.
 		const listing = fetch(wire, "list", { path: "~/work" });
@@ -198,6 +202,81 @@ describe("the files of a computer", () => {
 			[`${real}/src`, "folder"],
 		]);
 	}, 30_000);
+
+	it("tells a read whose file changed under it, and not one a log only grew under", async () => {
+		using dir = TempDir.createSync("@files-");
+		const file = path.join(dir.path(), "run.log");
+		const bytes = "a".repeat(PIECE_BYTES * 2 + 5);
+		// A line that takes one piece at a time: the test lets each go.
+		const sent: Frame[] = [];
+		let next: (() => void) | undefined;
+		const files = new Files({
+			send: frame => sent.push(frame),
+			flowing: () => true,
+			whenSent: (_stream, then) => {
+				next = then;
+			},
+		});
+		const readWhile = async (id: string, change: () => void): Promise<Frame[]> => {
+			const own = () => sent.filter(frame => frame.id === id);
+			files.receive({ id, op: "read", path: file });
+			await until(() => own().length === 1, "the head");
+			change();
+			for (let n = 1; !own().at(-1)?.end && !own().at(-1)?.error; n++) {
+				next?.();
+				await until(() => own().length > n, "the next piece");
+			}
+			return own();
+		};
+		try {
+			fs.writeFileSync(file, bytes);
+			const shrunk = await readWhile("shrunk", () => fs.truncateSync(file, PIECE_BYTES + 1));
+			expect(shrunk.at(-1)).toEqual({
+				t: "read",
+				id: "shrunk",
+				error: "It changed while it was read",
+				changed: true,
+			});
+			fs.writeFileSync(file, bytes);
+			const rewritten = await readWhile("rewritten", () => {
+				fs.writeFileSync(file, "b".repeat(bytes.length));
+				fs.utimesSync(file, 1, 1);
+			});
+			expect(rewritten.at(-1)).toMatchObject({ changed: true });
+			expect(rewritten.some(frame => frame.end)).toBe(false);
+			fs.writeFileSync(file, bytes);
+			const grown = await readWhile("grown", () => fs.appendFileSync(file, "more"));
+			expect(Buffer.concat(grown.map(frame => Buffer.from(String(frame.data ?? ""), "base64"))).toString()).toBe(
+				bytes,
+			);
+			expect(grown.at(-1)).toMatchObject({ end: true });
+		} finally {
+			files.close();
+		}
+	});
+
+	it("watches nothing for a client that looked away or left before the watch answered", async () => {
+		using dir = TempDir.createSync("@files-");
+		const file = path.join(dir.path(), "notes.md");
+		fs.writeFileSync(file, "1");
+		const real = fs.realpathSync(file);
+		const sent: Frame[] = [];
+		const client = () =>
+			new Files({ send: frame => sent.push(frame), flowing: () => true, whenSent: (_stream, then) => then() });
+		const [away, left, stays] = [client(), client(), client()];
+		away.receive({ id: "w1", op: "watch", path: file });
+		away.receive({ id: "u1", op: "unwatch", path: file });
+		left.receive({ id: "w2", op: "watch", path: file });
+		left.close();
+		stays.receive({ id: "w3", op: "watch", path: file });
+		await until(() => sent.length === 4, "every answer");
+		fs.writeFileSync(file, "22");
+		await until(() => sent.some(frame => frame.t === "changed"), "the change");
+		// One of the three watches: the others would have told it by then as well.
+		await Bun.sleep(300);
+		expect(sent.filter(frame => frame.t === "changed")).toMatchObject([{ path: real, size: 2 }]);
+		stays.close();
+	});
 
 	windowsTest(
 		"reads a large file over an airplane's line, paired, while answers and keystrokes still come at once, and gives it up",
