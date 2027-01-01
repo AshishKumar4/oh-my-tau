@@ -26,6 +26,7 @@ import { queueChipText } from "../session/queued-messages";
 import type { SessionManager } from "../session/session-manager";
 import { messageLabel, submissionOf, type TakenMessages } from "../session/taken-messages";
 import { compactEntry } from "./compact";
+import { RunningReply } from "./link";
 
 /** Text arrives this often and the phone types it out; smaller frames only cost packets, some 100 bytes each. */
 const TEXT_DELAY_MS = 100;
@@ -40,8 +41,6 @@ const CODE_CHARS = 420;
 /** Where a call keeps what it is for, and its code. */
 const INTENT_KEYS = [INTENT_FIELD, "description", "title", "path", "file_path"];
 const CODE_KEYS = ["command", "code", "content", "new_string", "input", "message", "prompt"];
-/** Blocks of a running reply for a phone that comes to it. */
-const REPLY_BLOCKS = 40;
 /** Two or three screens of a phone, and most often under 15 KB on the wire. */
 const DEFAULT_LIMIT = 16;
 
@@ -261,17 +260,17 @@ export class Follower {
 		this.#readSpend();
 		const { streamMessage } = this.#session.agent.state;
 		const running = streamMessage?.role === "assistant" ? streamMessage : undefined;
-		// Some providers write an hour of work as one reply; the phone shows its end.
-		this.#goTo(running, Math.max(0, (running?.content.length ?? 0) - REPLY_BLOCKS));
-		const reply: LiveFrame[] = [];
-		this.#tellReply(frame => reply.push(frame));
-		this.#tellCode(frame => reply.push(frame));
+		this.#goTo(running, 0);
+		const reply = new RunningReply();
+		reply.reset(running && []);
+		this.#tellReply(frame => reply.add(frame));
+		this.#tellCode(frame => reply.add(frame));
 		return {
 			entries: entries.map(entry => compactEntry(this.#session.taken.published(entry))),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
-			reply: running && reply,
+			reply: reply.frames(),
 		};
 	}
 

@@ -9,6 +9,7 @@ import { createConnection, type Socket } from "node:net";
 import * as os from "node:os";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -301,6 +302,46 @@ describe.skipIf(process.platform === "win32")("remote client of a live terminal 
 		await mode.handleNewCommand();
 		expect(await back.next(isFrame("snapshot"))).toMatchObject({ snapshot: { reset: true, entries: [] } });
 		back.close();
+	}, 20_000);
+
+	it("tells all the agent said in a reply of hours to a phone that comes while it goes on", async () => {
+		const said = Array.from({ length: 60 }, (_, round) => `Found ${round}`);
+		const step = { type: "toolCall" as const, name: "bash", arguments: { command: "x".repeat(300), i: "Look" } };
+		const thought = { type: "thinking" as const, thinking: "Where could it be? ".repeat(20) };
+		const { stream: hours } = createMockModel({
+			responses: [
+				{ content: said.flatMap(text => [text, step, thought, step, step]) },
+				{ content: ["All of it is found"] },
+			],
+		});
+		// agy's hundreds of calls are parts of one reply, which ends hours later.
+		const end = Promise.withResolvers<void>();
+		session.agent.streamFn = (...call) => {
+			const held = new AssistantMessageEventStream();
+			void (async () => {
+				for await (const event of await hours(...call)) {
+					if (event.type === "done") await end.promise;
+					held.push(event);
+				}
+			})();
+			return held;
+		};
+		const first = new Client();
+		await first.call({ type: "follow" });
+		await first.call({ type: "prompt", message: "Find it" });
+		await first.next(frame => frame.type === "live" && frame.text === said.at(-1));
+
+		const late = new Client();
+		const opened = await late.call({ type: "follow" });
+		const { reply } = opened.data as { reply: Frame[] };
+		expect(reply.flatMap(frame => frame.text ?? [])).toEqual(said);
+		expect(reply.filter(frame => frame.phase === "tool")).toHaveLength(180);
+		// What it did long ago is told as no more than that it did it.
+		expect(JSON.stringify(reply).length).toBeLessThan(35_000);
+		end.resolve();
+		await late.next(frame => frame.type === "live" && frame.phase === "end");
+		first.close();
+		late.close();
 	}, 20_000);
 
 	it("is named by hand live: its title's card takes the name, and every follower is told", async () => {
