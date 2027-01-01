@@ -68,6 +68,7 @@ const toolEnd = type({
 const compactionStart = type({ type: "'compaction_start' | 'auto_compaction_start' | 'manual_compaction_start'" });
 const compactionEnd = type({
 	type: "'compaction_end' | 'auto_compaction_end' | 'manual_compaction_end'",
+	"result?": { "summary?": "string", "tokensBefore?": "number" },
 	"aborted?": "boolean",
 	"errorMessage?": "string",
 });
@@ -112,6 +113,9 @@ const retryStart = type({
 });
 
 /** The events the agent reads. */
+/** omp: its commands changed (a skill or a prompt added); they are read anew. */
+const commandsUpdate = type({ type: "'available_commands_update'" });
+
 export const piEvent = agentStart
 	.or(agentEnd)
 	.or(agentSettled)
@@ -126,7 +130,8 @@ export const piEvent = agentStart
 	.or(retryStart)
 	.or(promptResult)
 	.or(subagentLifecycle)
-	.or(subagentProgress);
+	.or(subagentProgress)
+	.or(commandsUpdate);
 export type PiEvent = typeof piEvent.infer;
 
 const EVENT_TYPES: Record<PiEvent["type"], true> = {
@@ -149,6 +154,7 @@ const EVENT_TYPES: Record<PiEvent["type"], true> = {
 	prompt_result: true,
 	subagent_lifecycle: true,
 	subagent_progress: true,
+	available_commands_update: true,
 };
 
 /** Whether {@link piEvent} reads this frame; another kind of event is left out. */
@@ -192,7 +198,9 @@ export const piModels = type({
 });
 
 export const piLevels = type({ levels: "string[]" });
-export const piCommands = type({ commands: type({ name: "string", "description?": "string" }).array() });
+export const piCommands = type({
+	commands: type({ name: "string", "description?": "string", "source?": "string" }).array(),
+});
 /** The user's messages on the conversation's branch, each with its entry (pi's get_fork_messages, omp's get_branch_messages). */
 /**
  * The conversation's entries (get_entries), in the order they were written, each naming its parent, with the leaf the

@@ -312,11 +312,11 @@ class AcpAgent implements Agent {
 		throw new Error(`${this.#spec.name} compacts its conversation by itself`);
 	}
 
-	async fork(turn: string | undefined): Promise<string> {
+	async fork(conversation: string, turn?: string): Promise<string> {
 		if (turn !== undefined) throw new Error(`${this.#spec.name} copies a conversation only whole`);
 		const { connection } = this.#open();
 		const forked = await this.#call(() =>
-			connection.unstable_forkSession({ sessionId: this.#conversation(), cwd: this.#start.cwd, mcpServers: [] }),
+			connection.unstable_forkSession({ sessionId: conversation, cwd: this.#start.cwd, mcpServers: [] }),
 		);
 		return forked.sessionId;
 	}

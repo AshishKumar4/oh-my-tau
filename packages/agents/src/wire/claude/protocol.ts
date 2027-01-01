@@ -77,6 +77,8 @@ const init = type({
 	"claude_code_version?": "string",
 	"tools?": "string[]",
 	"slash_commands?": "string[]",
+	/** The skills among them. */
+	"skills?": "string[]",
 	"capabilities?": "string[]",
 });
 const compactBoundary = type({

@@ -73,12 +73,12 @@ if (resumed) {
 	}
 	last = at;
 }
-function save(entry: { type: string; uuid: string; message?: object }) {
+function save(entry: { type: string; uuid: string; message?: object; [field: string]: unknown }) {
 	fs.mkdirSync(projectDir, { recursive: true });
 	for (const kept of copied.splice(0)) fs.appendFileSync(transcript(sessionId), `${JSON.stringify(kept)}\n`);
 	fs.appendFileSync(
 		transcript(sessionId),
-		`${JSON.stringify({ ...entry, parentUuid: last, sessionId, cwd: process.cwd() })}\n`,
+		`${JSON.stringify({ ...entry, parentUuid: last, sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() })}\n`,
 	);
 	last = entry.uuid;
 }
@@ -87,7 +87,20 @@ let model = flag("--model") ?? "claude-standin-1";
 let effort = flag("--effort") ?? "medium";
 let mode = flag("--permission-mode") ?? "default";
 
-const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+const write = (frame: Record<string, unknown>) => {
+	process.stdout.write(`${JSON.stringify(frame)}\n`);
+	// As Claude: each message it tells is kept in the transcript too, a tool's result with what the tool told; a
+	// subagent's go to a transcript of its own.
+	const message = frame.message;
+	if ((frame.type !== "assistant" && frame.type !== "user") || typeof frame.uuid !== "string") return;
+	if (typeof message !== "object" || message === null || frame.parent_tool_use_id) return;
+	save({
+		type: frame.type,
+		uuid: frame.uuid,
+		message: { role: frame.type, ...message },
+		...(frame.tool_use_result !== undefined && { toolUseResult: frame.tool_use_result }),
+	});
+};
 /** The uuids of the user messages the running turn took. */
 let taken: string[] = [];
 const common = () => ({ uuid: crypto.randomUUID(), session_id: sessionId });
@@ -122,7 +135,6 @@ function block(index: number, content: { type: "text"; text: string } | { type: 
 	stream({ type: "content_block_stop", index });
 	const entry = common();
 	write({ type: "assistant", message: { id: "msg", model, content: [content] }, parent_tool_use_id: null, ...entry });
-	save({ type: "assistant", uuid: entry.uuid, message: { role: "assistant", content: [content] } });
 }
 
 async function toolCall(
@@ -208,7 +220,11 @@ function result(fields: { subtype?: string; isError?: boolean; text?: string; te
 	});
 }
 
+/** Skills added while it runs. */
+const skills: string[] = [];
+
 async function runTurn(text: string, uuid: string | undefined, content: unknown) {
+	const earlier = last;
 	taken = uuid ? [uuid] : [];
 	// Kept as it came: words, pictures or both.
 	save({ type: "user", uuid: uuid ?? crypto.randomUUID(), message: { role: "user", content } });
@@ -220,9 +236,13 @@ async function runTurn(text: string, uuid: string | undefined, content: unknown)
 		permissionMode: mode,
 		claude_code_version: "2.1.354",
 		tools: ["Bash", "Edit", "Read", "TodoWrite", "AskUserQuestion", "Agent"],
+		slash_commands: ["compact", "review", ...skills],
+		skills,
 		capabilities: ["interrupt_receipt_v1"],
 		...common(),
 	});
+	// A skill the user adds shows in the next turn's commands.
+	if (text.trim() === "learn") skills.push("tidy");
 	if (!email) {
 		write({
 			type: "assistant",
@@ -456,6 +476,11 @@ async function runTurn(text: string, uuid: string | undefined, content: unknown)
 			return;
 		}
 		case "compact": {
+			// As Claude: a conversation with nothing before the command has nothing to compact.
+			if (earlier === null) {
+				result({ isError: true, text: "Not enough messages to compact." });
+				return;
+			}
 			write({ type: "system", subtype: "status", status: "compacting", ...common() });
 			write({
 				type: "system",

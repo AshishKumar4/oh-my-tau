@@ -87,7 +87,12 @@ describe("pi as an agent over its RPC", () => {
 			["standin/model-a", ["minimal", "low", "medium", "high"], true],
 			["standin/model-b", ["low", "medium", "high", "xhigh"], false],
 		]);
-		expect(await run.agent.commands()).toEqual([{ name: "skill:review", description: "Review" }]);
+		// A skill, a prompt of the user's, and pi's own command (an extension's).
+		expect(await run.agent.commands()).toEqual([
+			{ name: "skill:review", description: "Review", kind: "skill" },
+			{ name: "fix", description: "Fix it", kind: "prompt" },
+			{ name: "plan" },
+		]);
 
 		await run.agent.prompt({ id: "1", text: "work" });
 		const turn = await run.turn();
@@ -119,7 +124,23 @@ describe("pi as an agent over its RPC", () => {
 
 		await run.agent.compact();
 		expect(await run.next(is("compaction"))).toEqual({ type: "compaction", phase: "start" });
+		expect(await run.next(is("compaction"))).toEqual({
+			type: "compaction",
+			phase: "end",
+			summary: "short",
+			tokensBefore: 4200,
+		});
 		await run.agent.close();
+
+		// Nothing to compact: the compaction asked for ends all the same, failed.
+		const empty = await start(dir);
+		await empty.agent.open(undefined, SETTINGS);
+		await empty.agent.compact();
+		expect(empty.events.filter(is("compaction"))).toEqual([
+			{ type: "compaction", phase: "start" },
+			{ type: "compaction", phase: "end", failed: "Nothing to compact" },
+		]);
+		await empty.agent.close();
 	});
 
 	it("steers, stops, asks an extension's question, and fails a turn on the provider's error", async () => {
@@ -209,7 +230,7 @@ describe("pi as an agent over its RPC", () => {
 			await first.agent.prompt({ id: number, text: words });
 			await first.turn();
 		}
-		const copy = await first.agent.fork("2");
+		const copy = await first.agent.fork(id, "2");
 		await first.agent.close();
 
 		const again = await start(dir);
@@ -407,6 +428,7 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 		const run = await start(dir, { program: "omp" });
 		await run.agent.open(undefined, SETTINGS);
 		expect(await run.agent.commands()).toEqual([{ name: "review", description: "Review" }]);
+		expect(await run.next(is("commands"))).toEqual({ type: "commands" });
 
 		await run.agent.prompt({ id: "1", text: "work" });
 		const turn = await run.turn();
@@ -448,8 +470,8 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 		expect(local.at(-1)).toMatchObject({ reason: "done" });
 
 		// Turn 1 holds "wait" and its steer; turn 3 the second "wait".
-		const whole = await run.agent.fork(undefined);
-		const copy = await run.agent.fork("1");
+		const whole = await run.agent.fork(id);
+		const copy = await run.agent.fork(id, "1");
 		await run.agent.rewind("1");
 		await run.agent.prompt({ id: "4", text: "four" });
 		expect((await run.turn())[0]).toEqual({ type: "turn_start", turn: "3" });

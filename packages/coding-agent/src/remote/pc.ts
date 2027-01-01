@@ -1,6 +1,7 @@
 /** What a phone can do on this PC outside a session: start, resume and end sessions, settings, account holds. */
 import * as path from "node:path";
 import { knownAgent } from "@oh-my-pi/agents/known";
+import { savedConversation, savedConversations } from "@oh-my-pi/agents/saved";
 import type { AggregatedStats, DashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import type { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
@@ -218,12 +219,16 @@ export interface RecentWork {
 	sessions: { sessionId: string; agent?: string; title: string; cwd: string; at: number }[];
 }
 
-/** Where a new session can start, and what can be resumed, of every agent. */
+/**
+ * Where a new session can start, and what can be resumed, of every agent: sessions of Omoi, and conversations begun in
+ * an agent's own program.
+ */
 export async function recentWork(): Promise<RecentWork> {
 	const roots = [
 		{ agent: undefined, sessionsRoot: getSessionsDir() },
 		...(await agentsWithTranscripts()).map(agent => ({ agent, sessionsRoot: agentTranscripts(agent) })),
 	];
+	const begun = savedConversations({ limit: RECENT_LIMIT });
 	const kept = await Promise.all(
 		roots.map(async ({ agent, sessionsRoot }) => {
 			const [projects, sessions] = await Promise.all([
@@ -252,33 +257,45 @@ export async function recentWork(): Promise<RecentWork> {
 				sessionId: latest.id,
 				title: sessionDisplayName(latest),
 			})),
-		sessions: kept
-			.flatMap(({ sessions }) => sessions)
-			.sort((a, b) => newestFirst(a.info, b.info))
-			.slice(0, RECENT_LIMIT)
-			.map(({ agent, info }) => ({
-				sessionId: info.id,
+		sessions: [
+			...kept.flatMap(({ sessions }) =>
+				sessions.map(({ agent, info }) => ({
+					sessionId: info.id,
+					agent,
+					title: sessionDisplayName(info),
+					cwd: info.cwd,
+					at: info.modified.getTime(),
+				})),
+			),
+			...(await begun).map(({ sessionId, agent, title, cwd, modified }) => ({
+				sessionId,
 				agent,
-				title: sessionDisplayName(info),
-				cwd: info.cwd,
-				at: info.modified.getTime(),
+				title: title ?? path.basename(cwd),
+				cwd,
+				at: modified,
 			})),
+		]
+			.sort((a, b) => b.at - a.at)
+			.slice(0, RECENT_LIMIT),
 	};
 }
 
 /**
- * Start a session in `cwd`, of Omoi Agent or of `agent`, or resume `sessionId` there, with the agent whose it is: its
- * pid, and its window in tmux, where it needs no screen, outlives this service, and opens on the PC as Home opens any
+ * Start a session in `cwd`, of Omoi Agent or of `agent`, resume `sessionId` there, or go on with a copy of `fork`, a
+ * conversation of another agent than Omoi Agent, each with the agent whose it is: its pid, and its window in tmux, where it needs no screen, outlives this service, and opens on the PC as Home opens any
  * terminal.
  */
 export async function startSession(
 	cwd: string,
-	{ sessionId, agent }: { sessionId?: string; agent?: string } = {},
+	{ sessionId, agent, fork }: { sessionId?: string; agent?: string; fork?: string } = {},
 ): Promise<{ pid: number; window: string }> {
 	// A conversation of another agent that is open goes on where it is: its program keeps it for one at a time.
 	const open = sessionId && (await agentSessions()).find(session => session.sessionId === sessionId);
 	if (open) return { pid: open.pid, window: (await windowOf(open.pid)) ?? "" };
-	const other = sessionId ? await agentOfSaved(sessionId) : agent;
+	const saved = fork ?? sessionId;
+	const other = saved ? ((await agentOfSaved(saved)) ?? (await savedConversation(saved))?.agent) : agent;
+	// A session of Omoi Agent forks itself, where it runs.
+	if (fork && !other) throw new Error("This conversation is not on this computer any more");
 	if (other) {
 		const program = await knownAgent(other).find();
 		if (!program.found) throw new Error(program.message);
@@ -286,7 +303,8 @@ export async function startSession(
 	// Named, since a launcher called `omoi` opens Home when it is given nothing. Another agent runs from the program of
 	// this service, whatever `omp` is beside it.
 	const session = other ? [...resolveCliEntryCmd(), "agent-session", other] : [...resolveRestartCmd(), "launch"];
-	const { id, pid } = await tmuxWorkspace().start(cwd, [...session, ...(sessionId ? ["--resume", sessionId] : [])]);
+	const from = fork ? ["--fork", fork] : sessionId ? ["--resume", sessionId] : [];
+	const { id, pid } = await tmuxWorkspace().start(cwd, [...session, ...from]);
 	return { pid, window: id };
 }
 

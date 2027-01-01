@@ -9,6 +9,7 @@ import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { canonicalProjectDir } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import {
 	agentSessionEndpoint,
+	agentTranscript,
 	agentTranscripts,
 	forgetAgentSession,
 	tellAgentSession,
@@ -22,6 +23,7 @@ import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { handover } from "../accounts/handover";
 import { knownAgent } from "../known";
+import { importConversation, savedConversation } from "../saved";
 import { showPage } from "./page";
 import { type SessionPlace, SessionServer } from "./server";
 import { Session, type SessionOptions } from "./session";
@@ -134,11 +136,18 @@ export async function serveSession(served: ServedSession): Promise<{ session: Se
 	};
 }
 
-/** The file of the saved session `id` of `agent`, in whichever project folder it lies. */
+/**
+ * The file of the saved session `id` of `agent`, in whichever project folder it lies. A conversation begun in the
+ * agent's own program gets one here, with its past.
+ */
 async function savedFile(agent: string, id: string): Promise<string> {
-	const root = agentTranscripts(agent);
-	for await (const file of new Bun.Glob(`*/*_${id}.jsonl`).scan(root)) return path.join(root, file);
-	throw new Error(`No saved session ${id} of ${agent} is on this computer.`);
+	const kept = await agentTranscript(agent, id);
+	if (kept) return kept;
+	const begun = await savedConversation(id);
+	if (begun?.agent === agent) await importConversation(begun);
+	const made = await agentTranscript(agent, id);
+	if (!made) throw new Error(`No saved session ${id} of ${agent} is on this computer.`);
+	return made;
 }
 
 async function openSaved(agent: string, id: string): Promise<SessionManager> {

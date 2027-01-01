@@ -8,7 +8,7 @@
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
  *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"agents"}               {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
- *          {id, op:"answer", pid, response}          {id, op:"start", cwd, agent? | sessionId?} {id, op:"end", pid}
+ *          {id, op:"answer", pid, response}          {id, op:"start", cwd, agent? | sessionId? | fork?} {id, op:"end", pid}
  *          {id, op:"folders", path}                  the folders that continue a path typed so far, to start in
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
  *                                                    {id, op:"unblock" | "use" | "signOut", provider, credentialId}
@@ -1599,6 +1599,7 @@ export class Hub {
 				return pc.startSession(request.cwd, {
 					sessionId: typeof request.sessionId === "string" ? request.sessionId : undefined,
 					agent: typeof request.agent === "string" ? request.agent : undefined,
+					fork: typeof request.fork === "string" ? request.fork : undefined,
 				});
 			case "settings":
 				return pc.listSettings();

@@ -41,12 +41,16 @@ export async function agentsWithTranscripts(): Promise<string[]> {
 	}
 }
 
-/** The agent whose saved conversation `sessionId` is; undefined for one of Omoi Agent. */
+/** The transcript of session `sessionId` of `agent`, in whichever project's directory it lies. */
+export async function agentTranscript(agent: string, sessionId: string): Promise<string | undefined> {
+	const root = agentTranscripts(agent);
+	for await (const file of new Bun.Glob(`*/*_${sessionId}.jsonl`).scan(root)) return path.join(root, file);
+	return undefined;
+}
+
+/** The agent whose saved session `sessionId` is; undefined for one of Omoi Agent. */
 export async function agentOfSaved(sessionId: string): Promise<string | undefined> {
-	for (const agent of await agentsWithTranscripts()) {
-		const files = new Bun.Glob(`*/*_${sessionId}.jsonl`).scan(agentTranscripts(agent));
-		if (!(await files.next()).done) return agent;
-	}
+	for (const agent of await agentsWithTranscripts()) if (await agentTranscript(agent, sessionId)) return agent;
 	return undefined;
 }
 

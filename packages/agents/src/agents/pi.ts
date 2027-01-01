@@ -5,10 +5,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
-import type { Agent, AgentStart, AgentToolCall, StartAgent } from "../agent";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
+import type { Agent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
+import { branchOf, jsonRecords, type TimedEvent } from "../history";
 import { findPi, piAgentDir } from "../wire/pi/program";
-import { decode, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
+import { callEnd, callStart, decode, errorSentence, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
 
 const pathInput = type({ path: "string", "offset?": "number", "limit?": "number" });
 const commandInput = type({ command: "string" });
@@ -128,6 +130,9 @@ async function piOnTokens({ own, homes }: PiFolders, tokens: ReadonlyMap<string,
 	};
 }
 
+/** pi's tools as omp's cards. */
+const PI_TOOLS = { tool: ompTool };
+
 const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	kind: "pi",
 	name: "pi",
@@ -175,4 +180,104 @@ export const startPi: StartAgent = async start => {
 /** pi at `program`, found beforehand; `folders` are pi's own and Omoi's for it. */
 export function piAgent(start: AgentStart, program: string, folders: PiFolders = piFolders(start.cwd)): Agent {
 	return rpcAgent(piSpec(folders), start, program);
+}
+
+const textPart = type({ type: "'text'", text: "string" });
+const imagePart = type({ type: "'image'", data: "string", mimeType: "string" });
+const thinkingPart = type({ type: "'thinking'", thinking: "string" });
+const callPart = type({ type: "'toolCall'", id: "string", name: "string", "arguments?": { "[string]": "unknown" } });
+
+/** The words and pictures of a message of the user's, as pi keeps it. */
+function userSaid(content: unknown): { text: string; images: ImageContent[] } {
+	if (typeof content === "string") return { text: content, images: [] };
+	const parts = Array.isArray(content) ? content : [];
+	let text = "";
+	const images: ImageContent[] = [];
+	for (const part of parts) {
+		const words = textPart(part);
+		if (!(words instanceof type.errors)) text += words.text;
+		const image = imagePart(part);
+		if (!(image instanceof type.errors)) images.push({ type: "image", data: image.data, mimeType: image.mimeType });
+	}
+	return { text, images };
+}
+
+/**
+ * pi's saved conversation (its session file), as this agent tells its turns: the branch its last entry ends, in the
+ * order pi wrote it, each event at its entry's time; `after`: the entry an earlier reading went to.
+ */
+export async function* piHistory(file: string, cwd: string, after?: string): AsyncGenerator<TimedEvent> {
+	const branch = await branchOf(file, record =>
+		record.type !== "session" && typeof record.id === "string"
+			? { id: record.id, parent: typeof record.parentId === "string" ? record.parentId : undefined }
+			: undefined,
+	);
+	if (after !== undefined && !branch.has(after))
+		throw new Error("pi's conversation went back before what Omoi took of it");
+	const paths = new Map<string, string | undefined>();
+	let time = 0;
+	let cursor = after ?? "";
+	let number = 0;
+	let turn: { id: string; reason: TurnEndReason; error?: string } | undefined;
+	let reached = after === undefined;
+	const at = (event: TimedEvent["event"]): TimedEvent => ({ at: time, event, cursor });
+	for await (const record of jsonRecords(file)) {
+		if (typeof record.id !== "string" || !branch.has(record.id)) continue;
+		if (record.type === "message" && isRecord(record.message) && record.message.role === "user") number++;
+		if (!reached) {
+			reached = record.id === after;
+			continue;
+		}
+		cursor = record.id;
+		const recorded = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
+		if (!Number.isNaN(recorded)) time = recorded;
+		if (record.type !== "message" || !isRecord(record.message)) continue;
+		const { message } = record;
+		if (message.role === "user") {
+			if (turn)
+				yield at({
+					type: "turn_end",
+					turn: turn.id,
+					reason: turn.reason,
+					...(turn.error && { error: turn.error }),
+				});
+			turn = { id: String(number), reason: "done" };
+			const { text, images } = userSaid(message.content);
+			yield at({ type: "turn_start", turn: turn.id });
+			yield at({ type: "user_message", text, ...(images.length > 0 && { images }) });
+		} else if (message.role === "assistant" && Array.isArray(message.content)) {
+			for (const part of message.content) {
+				const words = textPart(part);
+				if (!(words instanceof type.errors) && words.text) yield at({ type: "text", delta: words.text });
+				const thought = thinkingPart(part);
+				if (!(thought instanceof type.errors) && thought.thinking)
+					yield at({ type: "thinking", delta: thought.thinking });
+				const call = callPart(part);
+				if (call instanceof type.errors) continue;
+				const { started, path } = callStart(PI_TOOLS, call.id, call.name, call.arguments ?? {});
+				paths.set(call.id, path);
+				yield at(started);
+			}
+			if (turn && message.stopReason === "aborted") turn.reason = "stopped";
+			if (turn && message.stopReason === "error") {
+				turn.reason = "failed";
+				if (typeof message.errorMessage === "string") turn.error = errorSentence(message.errorMessage);
+			}
+		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+			const content =
+				typeof message.content === "string" || Array.isArray(message.content) ? message.content : undefined;
+			yield at(
+				callEnd(
+					cwd,
+					message.toolCallId,
+					paths.get(message.toolCallId),
+					{ content, details: message.details },
+					message.isError === true,
+				),
+			);
+			paths.delete(message.toolCallId);
+		}
+	}
+	if (turn)
+		yield at({ type: "turn_end", turn: turn.id, reason: turn.reason, ...(turn.error && { error: turn.error }) });
 }

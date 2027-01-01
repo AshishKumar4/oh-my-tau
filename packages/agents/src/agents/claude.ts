@@ -199,6 +199,9 @@ class ClaudeAgent implements Agent {
 	readonly #steered = new Set<string>();
 	/** The title last told. */
 	#title: string | undefined;
+	/** Its commands and skills, as the last turn began; undefined before one began. */
+	#slashCommands: readonly string[] | undefined;
+	#skills = new Set<string>();
 	/** Claude's choices of models (`default`, `opus`, …), as the last process told them: its command line takes them. */
 	#choices: readonly ClaudeModelInfo[] = [];
 	/** The inputs the conversation holds, as Claude counts them: the next one's position. */
@@ -217,6 +220,8 @@ class ClaudeAgent implements Agent {
 	/** Replies whose text and thinking came as deltas: their assistant messages repeat them. */
 	readonly #streamed = new Set<string>();
 	#compacting = false;
+	/** A compaction ended during the command's quiet turn. */
+	#compacted = false;
 	/** Claude tells its cost as a running total of the process. */
 	#costSoFar = 0;
 	#model: string | undefined;
@@ -324,10 +329,17 @@ class ClaudeAgent implements Agent {
 		const probe = this.#client ? undefined : await this.#run({}, false);
 		const client = this.#client ?? probe;
 		try {
-			return (client?.info.commands ?? []).map(command => ({
-				name: command.name,
-				...(command.description && { description: command.description }),
-			}));
+			const described = new Map((client?.info.commands ?? []).map(command => [command.name, command.description]));
+			// Its commands as the last turn began (skills added since among them), described as it started.
+			const names = this.#slashCommands ?? [...described.keys()];
+			return names.map(name => {
+				const description = described.get(name);
+				return {
+					name,
+					...(description && { description }),
+					...(this.#skills.has(name) && { kind: "skill" as const }),
+				};
+			});
 		} finally {
 			await probe?.close();
 		}
@@ -369,11 +381,13 @@ class ClaudeAgent implements Agent {
 		}
 	}
 
-	async fork(turn: string | undefined): Promise<string> {
-		const from = this.#conversationId();
+	async fork(conversation: string, turn?: string): Promise<string> {
+		const from = conversation;
 		const id = crypto.randomUUID();
+		// The steers this agent saw taken are known of the conversation it has open.
+		const steered = conversation === this.#conversation ? this.#steered : new Set<string>();
 		const at = turn
-			? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn, this.#steered)
+			? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn, steered)
 			: undefined;
 		await this.#keep({ resume: from, fork: true, sessionId: id, ...(at && { resumeAt: at }) });
 		if ((await readConversation(this.#configDir, this.#start.cwd, id)).length === 0) {
@@ -471,7 +485,8 @@ class ClaudeAgent implements Agent {
 			...(oauthToken !== undefined &&
 				credentials && {
 					onTokenRefresh: async () => {
-						const renewed = await credentials.oauthToken(ANTHROPIC);
+						// Claude asks after Anthropic refused the one it has: never that one again.
+						const renewed = await credentials.oauthToken(ANTHROPIC, this.#oauthToken);
 						// The process runs on the renewed one from now on.
 						if (this.#live === token) this.#oauthToken = renewed;
 						return renewed ?? null;
@@ -696,6 +711,15 @@ class ClaudeAgent implements Agent {
 				if (this.#turn?.quiet) {
 					this.#costSoFar = message.total_cost_usd ?? this.#costSoFar;
 					this.#turn = undefined;
+					// The compaction asked for ends, told even when Claude did none (nothing to compact).
+					if (!this.#compacted) {
+						const why =
+							message.errors?.join("\n") || message.result || "Claude Code did not compact the conversation";
+						if (!this.#compacting) this.#emit({ type: "compaction", phase: "start" });
+						this.#compacting = false;
+						this.#emit({ type: "compaction", phase: "end", failed: why });
+					}
+					this.#compacted = false;
 					return;
 				}
 				const window = this.#model ? message.modelUsage?.[this.#model]?.contextWindow : undefined;
@@ -772,6 +796,12 @@ class ClaudeAgent implements Agent {
 		switch (message.subtype) {
 			case "init": {
 				this.#model = message.model;
+				this.#skills = new Set(message.skills ?? []);
+				const told = this.#slashCommands;
+				this.#slashCommands = message.slash_commands;
+				if (told && message.slash_commands && told.join("\n") !== message.slash_commands.join("\n")) {
+					this.#emit({ type: "commands" });
+				}
 				this.#saved = true;
 				if (this.#conversation !== message.session_id) this.#conversation = message.session_id;
 				if (!this.#turn && this.#quiet.length > 0 && this.#pending.size === 0) {
@@ -791,20 +821,19 @@ class ClaudeAgent implements Agent {
 					this.#emit({ type: "compaction", phase: "start" });
 				} else if (message.compact_result && this.#compacting) {
 					this.#compacting = false;
-					this.#emit({ type: "compaction", phase: "end" });
-					if (message.compact_result === "failed") {
-						this.#emit({
-							type: "notice",
-							level: "warning",
-							message: message.compact_error ?? "Compaction failed",
-						});
-					}
+					this.#compacted = true;
+					this.#emit({
+						type: "compaction",
+						phase: "end",
+						...(message.compact_result === "failed" && { failed: message.compact_error ?? "Compaction failed" }),
+					});
 				}
 				return;
 			case "compact_boundary":
 				if (!this.#compacting) this.#emit({ type: "compaction", phase: "start" });
 				this.#compacting = false;
-				this.#emit({ type: "compaction", phase: "end" });
+				this.#compacted = true;
+				this.#emit({ type: "compaction", phase: "end", tokensBefore: message.compact_metadata.pre_tokens });
 				if (message.compact_metadata.post_tokens !== undefined) {
 					this.#emit({ type: "usage", contextTokens: message.compact_metadata.post_tokens });
 				}

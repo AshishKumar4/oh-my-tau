@@ -49,11 +49,11 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | Request | Answer |
 | --- | --- |
 | `{op:"ping"}` | `{}` at once, after everything sent before it on the connection was taken: the connection is read |
-| `{op:"usage"}`, `{op:"recent"}`, `{op:"settings"}` | Usage, recent folders and sessions, settings |
+| `{op:"usage"}`, `{op:"recent"}`, `{op:"settings"}` | Usage, recent folders and sessions, settings. Among the sessions are conversations begun in the program of another agent itself, such as Codex in a terminal: `agent` says whose, and a start with `sessionId` goes on with one, with what was said |
 | `{op:"stats", range?}` | Statistics of `24h`, `7d`, `30d` or `all` |
 | `{op:"folders", path}` | `{folders}`: whole paths of the folders that continue `path` as typed so far (`~/wo`, or `~/work/` for that folder and those in it), at most 200, hidden ones once their dot is typed. Only with the feature `folders` |
 | `{op:"agents"}` | The agents that can start beside Omoi Agent: `[{id, name, problem?}]`, where `problem` says why one cannot now and what to do. Only with the feature `agents` |
-| `{op:"start", cwd, agent?, sessionId?}` | A new session in `cwd`, of Omoi Agent or of `agent`, or the saved one resumed with the agent whose it is: `{pid, window}`. `agent` only with the feature `agents` |
+| `{op:"start", cwd, agent?, sessionId?, fork?}` | A new session in `cwd`, of Omoi Agent or of `agent`, or the saved one resumed with the agent whose it is: `{pid, window}`. `fork`: a conversation of another agent, which stays as it is while the new session goes on with a copy. `agent` and `fork` only with the feature `agents` |
 | `{op:"end", pid}` | `{}`; the session saves and ends |
 | `{op:"supervise", conversation, supervisor, prior}` | `{}`; the session of `conversation` is supervised by that of `supervisor` (both a `sessionId`; null: by none) from now on. `prior` is the supervisor the user saw it under, null for none: refused when it has another by now. A session's `supervisedBy` tells it. With `supervise` in `features` |
 | `{op:"answer", pid, response}` | `{}`; the answer to the question the session asks |

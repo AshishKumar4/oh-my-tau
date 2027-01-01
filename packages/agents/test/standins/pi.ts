@@ -340,7 +340,13 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type, { levels: ["off", "low", "medium", "high", "xhigh"] });
 				break;
 			case "get_commands":
-				respond(id, command.type, { commands: [{ name: "skill:review", description: "Review", source: "skill" }] });
+				respond(id, command.type, {
+					commands: [
+						{ name: "skill:review", description: "Review", source: "skill" },
+						{ name: "fix", description: "Fix it", source: "prompt" },
+						{ name: "plan", source: "extension" },
+					],
+				});
 				break;
 			case "get_session_stats":
 				if (failStats) {
@@ -386,6 +392,8 @@ process.stdin.on("data", chunk => {
 				break;
 			case "get_available_commands":
 				respond(id, command.type, { commands: [{ name: "review", description: "Review", source: "builtin" }] });
+				// omp tells when its commands change: a skill it found since.
+				write({ type: "available_commands_update", commands: [] });
 				break;
 			case "get_entries":
 				respond(id, command.type, entries());
@@ -408,9 +416,19 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type);
 				break;
 			case "compact":
+				// As pi: nothing to compact in a conversation without a message.
+				if (session.users.length === 0) {
+					write({ id, type: "response", command: command.type, success: false, error: "Nothing to compact" });
+					break;
+				}
 				write({ type: "compaction_start", reason: "manual" });
-				write({ type: "compaction_end", reason: "manual", result: { summary: "short" }, aborted: false });
-				respond(id, command.type, { summary: "short" });
+				write({
+					type: "compaction_end",
+					reason: "manual",
+					result: { summary: "short", tokensBefore: 4200 },
+					aborted: false,
+				});
+				respond(id, command.type, { summary: "short", tokensBefore: 4200 });
 				break;
 			case "fork":
 			case "clone": {
