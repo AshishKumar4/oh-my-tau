@@ -84,6 +84,17 @@ export interface AgentStart {
 	readonly home?: string;
 	/** Every event, in the order the agent reported it, from the start until {@link Agent.close}. */
 	readonly onEvent: (event: AgentEvent) => void;
+	/**
+	 * The account of Omoi Agent the program runs on, when it runs on one and not on its own sign-in. Omoi Agent's store
+	 * renews the token; the program never sees the refresh token. The token goes nowhere else: no log, argv or file
+	 * but the one the program reads it from.
+	 */
+	readonly credentials?: AgentCredentials;
+}
+
+export interface AgentCredentials {
+	/** The account's access token as it stands now, renewed first when it runs out soon. */
+	oauthToken(): Promise<string>;
 }
 
 /** One message of the user, or of whoever speaks in the user's place (a supervisor, `/reground`). */
@@ -320,7 +331,9 @@ export type AgentEvent =
 	/** The account reached a limit. `until`: epoch ms when it starts anew, when known. */
 	| { readonly type: "rate_limited"; readonly message: string; readonly until?: number }
 	| { readonly type: "signed_out"; readonly message: string }
-	/** Something the user should know that is none of the above: a retry, a warning. */
+	/** The program failed to reach its model and tries again by itself: the `attempt`th try, of `of` where it tells. */
+	| { readonly type: "retry"; readonly attempt: number; readonly of?: number; readonly message: string }
+	/** Something the user should know that is none of the above: a warning. */
 	| { readonly type: "notice"; readonly level: "info" | "warning" | "error"; readonly message: string }
 	| { readonly type: "turn_end"; readonly turn: string; readonly reason: TurnEndReason; readonly error?: string }
 	/** The program ended by itself. Nothing follows. */

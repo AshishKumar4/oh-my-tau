@@ -17,7 +17,10 @@ interface Run {
 	turn(): Promise<AgentEvent[]>;
 }
 
-async function start(dir: TempDir, options: { account?: string; home?: string } = {}): Promise<Run> {
+async function start(
+	dir: TempDir,
+	options: { account?: string; home?: string; token?: () => Promise<string> } = {},
+): Promise<Run> {
 	const home = options.home ?? dir.join("home");
 	await Bun.write(path.join(home, ".keep"), "");
 	if (options.account) await Bun.write(path.join(home, "standin-account"), options.account);
@@ -29,6 +32,7 @@ async function start(dir: TempDir, options: { account?: string; home?: string } 
 		{
 			cwd: dir.path(),
 			home,
+			...(options.token && { credentials: { oauthToken: options.token } }),
 			onEvent: event => {
 				events.push(event);
 				wake?.();
@@ -297,6 +301,32 @@ describe("Claude Code as an agent", () => {
 		expect(opened.id).toBe(copy);
 		expect(opened.inputs?.map(input => input.text)).toEqual(["one"]);
 		await forked.agent.close();
+	});
+
+	it("runs on the session's account token, renewed between turns and when Claude asks, and never in its environment", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		let token = "token-1";
+		const run = await start(dir, { token: async () => token });
+		const { id } = await run.agent.open(undefined, ASK);
+		await run.agent.prompt({ id: "1", text: "token" });
+		expect(text(await run.turn())).toBe("Token 1");
+
+		// A renewed token starts a new process on the same conversation before the next turn.
+		token = "token-2";
+		await run.agent.prompt({ id: "2", text: "token" });
+		expect(text(await run.turn())).toBe("Token 2");
+		const resumed = run.events.filter(event => event.type === "turn_start");
+		expect(resumed).toHaveLength(2);
+
+		// Claude asks for a fresh one within a turn.
+		token = "token-3";
+		await run.agent.prompt({ id: "3", text: "refresh" });
+		expect(text(await run.turn())).toBe("Token 3");
+		await run.agent.close();
+
+		const again = await start(dir, { token: async () => token });
+		expect((await again.agent.open(id, ASK)).inputs?.map(input => input.id)).toEqual(["1", "2", "3"]);
+		await again.agent.close();
 	});
 
 	it("is found on PATH, and says what to do when the program is missing or too old", async () => {

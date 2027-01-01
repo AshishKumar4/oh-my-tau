@@ -29,6 +29,12 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 		find: () => import("./wire/claude/program").then(({ findClaude }) => findClaude()),
 		load: () => import("./agents/claude").then(({ startClaude }) => startClaude),
 	},
+	{
+		kind: "agy",
+		name: "Antigravity CLI",
+		find: () => import("./agents/agy").then(({ findAgy }) => findAgy()),
+		load: () => import("./agents/agy").then(({ startAgy }) => startAgy),
+	},
 ];
 
 /** An agent as the apps offer it. */

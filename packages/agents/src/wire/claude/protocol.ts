@@ -317,6 +317,8 @@ export type ClaudeModelInfo = typeof modelInfo.infer;
 
 export const initializeResponse = type({
 	"models?": modelInfo.array(),
+	/** Its slash commands, skills included; `name` without the slash. */
+	"commands?": type({ name: "string", "description?": "string" }).array(),
 	"account?": {
 		"email?": "string",
 		"organization?": "string",
