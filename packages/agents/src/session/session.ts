@@ -32,9 +32,10 @@ import type {
 } from "../agent";
 import { type TimedEvent, WentBack } from "../history";
 import type { SavedSource } from "../saved";
-import { Delivery, type Reading, type Submission, type Turn } from "./delivery";
+import { Delivery, type Submission, type Turn } from "./delivery";
 import { lastRead } from "./line";
 import { Pauses } from "./pauses";
+import type { Reading } from "./reading";
 import { cutMessage, cutText } from "./secrets";
 import { modelPicker, sessionStatus, todoPhases } from "./status";
 import { Subagents } from "./subagents";
@@ -644,7 +645,8 @@ export class Session implements FollowedSession {
 			this.#problem = undefined;
 			this.#statusChanged();
 		}
-		if (!reading || reading.events.length === 0) return program;
+		if (!reading) return program;
+		// A reading that holds nothing new settles what was on its way all the same.
 		await this.#delivery.serial(() => this.#delivery.reconcile(opened, reading));
 		// The program holds the conversation as it opened it: a turn that came in is news to it.
 		return reading.events.some(({ event }) => event.type === "turn_end") ? this.#restart(program) : program;
@@ -903,6 +905,9 @@ export class Session implements FollowedSession {
 		this.#program = undefined;
 		const problem = error ?? `${program.name} ended`;
 		this.#compactionsEnd(`${program.name} ended before it finished compacting`);
+		// Its next start reads the conversation anew.
+		clearTimeout(this.#readRetry);
+		this.#unread = false;
 		if (this.#turn) this.#turnEnded("failed", problem);
 		this.#fault(`${problem}. It starts again with the next message.`);
 	}

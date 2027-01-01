@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { AgentEvent } from "../src/agent";
+import { forkConversation } from "../src/session/run";
 import { entryOf, type Frame, run, type Running, stops, useHomes } from "./harness";
 import { StandIn, StandInStore, type Step } from "./stand-in";
 
@@ -343,5 +344,53 @@ describe("a conversation that goes on in the program's own window", () => {
 				);
 			expect(results).toEqual(["c1", "c2"]);
 		});
+	});
+
+	it("takes into a copy of the session what the user did in the program's window since the session last read it", async () => {
+		const store = new StandInStore();
+		const first = await run({ store, reads: true });
+		await turn(first, "m1", "Start", "Started");
+		const conversation = first.agent().conversation;
+		if (conversation === undefined) throw new Error("No conversation is open");
+		const file = await closed(first);
+		store.outside(conversation, "In the terminal", "Done there");
+
+		const copied = await forkConversation(
+			file,
+			async from => new StandIn(store, () => {}, { capabilities: { fork: true } }).fork(from.conversation),
+			store.source(),
+		);
+		const copy = copied.getSessionFile();
+		if (!copy) throw new Error("The copy keeps no file");
+		await copied.close();
+		const opened = await run({ store, file: copy, reads: true });
+		expect(said(opened)).toEqual([
+			["user", "Start"],
+			["assistant", "Started"],
+			["user", "In the terminal"],
+			["assistant", "Done there"],
+		]);
+		expect(opened.agent().conversation).not.toBe(conversation);
+		// Once: the copy's next opening brings nothing again.
+		const again = await run({ store, file: await closed(opened), reads: true });
+		expect(said(again)).toHaveLength(4);
+	});
+
+	it("settles a message that was on its way by a reading that holds nothing, after one that failed", async () => {
+		const store = new StandInStore();
+		const first = await run({ store, reads: true });
+		first.agent().mishaps.push("hangsBefore");
+		await first.client.call({ type: "prompt", message: "Only once", submission: "m1" });
+		// On its way: the program has not taken it when the session ends.
+		await first.state(state => state.status === "running");
+		const file = await closed(first);
+
+		store.unreadable = true;
+		const second = await run({ store, file, reads: true });
+		await second.state(state => state.problem !== undefined);
+		store.unreadable = false;
+		// The next reading holds nothing of it: it goes again, once.
+		await second.client.next(entryOf("m1"));
+		expect(store.taken.map(input => input.id)).toEqual(["m1"]);
 	});
 });
