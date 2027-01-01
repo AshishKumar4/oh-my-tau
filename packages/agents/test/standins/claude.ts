@@ -236,6 +236,8 @@ async function runTurn(text: string, uuid: string | undefined, content: unknown)
 	taken = uuid ? [uuid] : [];
 	// Kept as it came: words, pictures or both.
 	save({ type: "user", uuid: uuid ?? crypto.randomUUID(), message: { role: "user", content } });
+	// `vanish`: Claude kept the message, then ended before it told anything of it.
+	if (text.trim().split(/\s+/)[0] === "vanish") process.exit(1);
 	write({
 		type: "system",
 		subtype: "init",

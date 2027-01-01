@@ -5,6 +5,7 @@ import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
 import { inputUuid } from "../src/agents/claude-transcript";
 import { ompTool } from "../src/agents/claude-translate";
+import { claudeSaved } from "../src/saved";
 import { findClaude } from "../src/wire/claude/program";
 import { standinProgram } from "./standins/launch";
 
@@ -355,6 +356,24 @@ describe("Claude Code as an agent", () => {
 		expect(opened.id).toBe(copy);
 		expect(opened.inputs?.map(input => input.text)).toEqual(["one"]);
 		await forked.agent.close();
+	});
+
+	it("reads back a message Claude kept before it ended, as a turn that did not end", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		const { id } = await run.agent.open(undefined, ASK);
+		await run.agent.prompt({ id: "1", text: "hello" });
+		await run.turn();
+		// It ended before it told it took the message: the prompt is refused.
+		await expect(run.agent.prompt({ id: "2", text: "vanish" })).rejects.toThrow("did not take");
+		await run.next(is("exit"));
+		const told = await Array.fromAsync(claudeSaved(dir.join("home")).history(id, dir.path()));
+		const typed = told.flatMap(({ event }) => (event.type === "user_message" ? [event] : []));
+		expect(typed.map(event => [event.text, event.id, event.entry])).toEqual([
+			["hello", "1", inputUuid("1")],
+			["vanish", "2", inputUuid("2")],
+		]);
+		expect(told.filter(({ event }) => event.type === "turn_end")).toHaveLength(1);
 	});
 
 	it("copies a conversation on the account the session picked before anything else, and none when none serves", async () => {

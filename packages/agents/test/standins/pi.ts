@@ -35,34 +35,42 @@ interface Saved {
 	file?: string;
 }
 
+/** Entries of a conversation with no answer yet: pi writes none of them before its first answer. */
+let unwritten: string[] = [];
+
+/** Whether pi's file of the conversation is on disk: once it had an answer. */
+const written = () => session.file !== undefined && fs.existsSync(session.file);
+
 /**
  * pi's session file, as pi keeps it: `<sessions>/--<folder>--/<time>_<id>.jsonl`, a header, then each message as it
- * ended, on its branch.
+ * ended, on its branch; written from the conversation's first answer on, with what came before it.
  */
 function keep(message: Record<string, unknown>, id = crypto.randomUUID().slice(0, 8)) {
 	if (omp) return;
-	if (!session.file) {
-		const folder = `--${process
-			.cwd()
-			.replace(/^[/\\]/, "")
-			.replace(/[/\\:]/g, "-")}--`;
-		session.file = path.join(dir, folder, `${new Date().toISOString().replace(/[:.]/g, "-")}_${session.id}.jsonl`);
-	}
-	const file = session.file;
-	if (!fs.existsSync(file)) {
-		fs.mkdirSync(path.dirname(file), { recursive: true });
-		const header = {
-			type: "session",
-			version: 3,
-			id: session.id,
-			timestamp: new Date().toISOString(),
-			cwd: process.cwd(),
-		};
-		fs.writeFileSync(file, `${JSON.stringify(header)}\n`);
-	}
 	const entry = { type: "message", id, parentId: session.leaf ?? null, timestamp: new Date().toISOString(), message };
-	fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
 	session.leaf = id;
+	save(session);
+	if (written() && session.file) {
+		fs.appendFileSync(session.file, `${JSON.stringify(entry)}\n`);
+		return;
+	}
+	unwritten.push(JSON.stringify(entry));
+	if (message.role !== "assistant") return;
+	const folder = `--${process
+		.cwd()
+		.replace(/^[/\\]/, "")
+		.replace(/[/\\:]/g, "-")}--`;
+	session.file = path.join(dir, folder, `${new Date().toISOString().replace(/[:.]/g, "-")}_${session.id}.jsonl`);
+	fs.mkdirSync(path.dirname(session.file), { recursive: true });
+	const header = {
+		type: "session",
+		version: 3,
+		id: session.id,
+		timestamp: new Date().toISOString(),
+		cwd: process.cwd(),
+	};
+	fs.writeFileSync(session.file, `${[JSON.stringify(header), ...unwritten].join("\n")}\n`);
+	unwritten = [];
 	save(session);
 }
 
@@ -204,6 +212,16 @@ async function runPrompt(text: string, images: number, request: string | undefin
 	run = { steers: [], aborted: false };
 	let result: { status: string; error?: { message: string; httpStatus?: number } } = { status: "completed" };
 	write({ type: "agent_start" });
+	// `vanish`: pi keeps the message as it does any (in its file once the conversation has an answer), then ends
+	// before it tells anything of it.
+	if (text.trim().split(/\s+/)[0] === "vanish") {
+		if (written()) {
+			const entryId = crypto.randomUUID().slice(0, 8);
+			session.users.push({ entryId, text, images });
+			keep({ role: "user", content: content(text, images) }, entryId);
+		}
+		process.exit(1);
+	}
 	addUser(text, images);
 	const credential = auth[session.model.provider];
 	// pi renews a sign-in about to run out first; one it cannot renew fails the run.
@@ -408,7 +426,7 @@ process.stdin.on("data", chunk => {
 					model: session.model,
 					thinkingLevel: session.thinking,
 					isStreaming: run !== undefined,
-					...(session.file && fs.existsSync(session.file) && { sessionFile: session.file }),
+					...(written() && session.file && { sessionFile: session.file }),
 					...(session.name && { sessionName: session.name }),
 				});
 				break;
