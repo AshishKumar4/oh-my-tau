@@ -10,7 +10,7 @@ import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { getAgentDir, getModelDbPath, isRecord } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
-import { branchOf, jsonRecords, type TimedEvent } from "../history";
+import { branchOf, jsonRecords, type Link, type TimedEvent } from "../history";
 import { findPi, piAgentDir } from "../wire/pi/program";
 import { callEnd, callStart, decode, errorSentence, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
 
@@ -222,16 +222,18 @@ function userSaid(content: unknown): { text: string; images: ImageContent[] } {
 	return { text, images };
 }
 
+/** An entry of a pi session file on its branches; its header is none. */
+export const piLink: Link = record =>
+	record.type !== "session" && typeof record.id === "string"
+		? { id: record.id, parent: typeof record.parentId === "string" ? record.parentId : undefined }
+		: undefined;
+
 /**
  * pi's saved conversation (its session file), as this agent tells its turns: the branch its last entry ends, in the
  * order pi wrote it, each event at its entry's time; `after`: the entry an earlier reading went to.
  */
 export async function* piHistory(file: string, cwd: string, after?: string): AsyncGenerator<TimedEvent> {
-	const branch = await branchOf(file, record =>
-		record.type !== "session" && typeof record.id === "string"
-			? { id: record.id, parent: typeof record.parentId === "string" ? record.parentId : undefined }
-			: undefined,
-	);
+	const branch = await branchOf(file, piLink);
 	if (after !== undefined && !branch.has(after))
 		throw new Error("pi's conversation went back before what Omoi took of it");
 	const paths = new Map<string, string | undefined>();

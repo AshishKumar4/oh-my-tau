@@ -9,7 +9,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentEvent, AgentToolCall, FileChange, TodoItem, TurnEndReason } from "../agent";
 import { sessionPath, unifiedDiff } from "../diff";
 import { textBlock, thinkingBlock, toolResultBlock, toolUseBlock } from "../wire/claude/protocol";
-import { branchOf, jsonRecords, type TimedEvent } from "../history";
+import { branchOf, jsonRecords, type Link, type TimedEvent } from "../history";
 import { INTERRUPT_MARKERS, typedMessage } from "./claude-transcript";
 
 // Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
@@ -255,17 +255,19 @@ function pictures(record: Record<string, unknown>): ImageContent[] {
 	});
 }
 
+/** A record of a Claude transcript on its branches: a subagent's (a sidechain) is none. */
+export const claudeLink: Link = record =>
+	typeof record.uuid === "string" && record.isSidechain !== true
+		? { id: record.uuid, parent: typeof record.parentUuid === "string" ? record.parentUuid : undefined }
+		: undefined;
+
 /**
  * Claude Code's saved conversation (its transcript file), as the live agent tells its turns: the current branch in
  * the order Claude wrote it, each event at its record's time. `after`: the record a reading before went to; only what
  * comes after it. The file is read twice, the second time along the branch only; only its records' ids stay in memory.
  */
 export async function* claudeHistory(file: string, cwd: string, after?: string): AsyncGenerator<TimedEvent> {
-	const branch = await branchOf(file, record =>
-		typeof record.uuid === "string" && record.isSidechain !== true
-			? { id: record.uuid, parent: typeof record.parentUuid === "string" ? record.parentUuid : undefined }
-			: undefined,
-	);
+	const branch = await branchOf(file, claudeLink);
 	if (after !== undefined && !branch.has(after)) {
 		throw new Error("Claude Code's conversation went back before what Omoi took of it");
 	}

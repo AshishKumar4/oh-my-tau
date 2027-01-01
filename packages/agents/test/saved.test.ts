@@ -252,8 +252,20 @@ describe("conversations the programs keep", () => {
 		await importConversation(row, { root, sources });
 		expect(await Bun.file(second.file).text()).toBe(before);
 
+		// Where the conversation stands: a reading from there takes only what comes after; one from a record no longer on
+		// its branch is refused.
+		const source = sources[0]!;
+		const standing = await source.cursor(row.id, row.cwd);
+		const all = await Array.fromAsync(source.history(row.id, row.cwd));
+		expect(standing).toBe(all.at(-1)?.cursor);
+		expect(await Array.fromAsync(source.history(row.id, row.cwd, standing))).toEqual([]);
+		await expect(Array.fromAsync(source.history(row.id, row.cwd, "gone"))).rejects.toThrow("went back");
+
 		// A reading cut in the middle leaves the transcript as it was.
 		await claudeTurn(dir, home, row.id, "more");
+		const since = await Array.fromAsync(source.history(row.id, row.cwd, standing));
+		expect(since.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : []))).toEqual(["more"]);
+		expect(since.at(-1)?.event.type).toBe("turn_end");
 		const broken: SavedSource = {
 			...sources[0]!,
 			async *history(id, cwd, after) {
@@ -332,6 +344,7 @@ describe("conversations the programs keep", () => {
 		);
 		const [row] = await piSaved(sessions).list(10);
 		if (!row) throw new Error("No conversation listed");
+		expect(await piSaved(sessions).cursor(id, "/work/app")).toBe("a2");
 		const root = dir.join("ours");
 		await importConversation(row, { root, sources: [piSaved(sessions)] });
 		const [file] = await Array.fromAsync(new Bun.Glob(`*/*_${id}.jsonl`).scan(root));
