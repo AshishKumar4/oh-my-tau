@@ -11,11 +11,11 @@ import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { AgentKind } from "./agent";
-import { claudeHistory } from "./agents/claude-translate";
+import type { AgentEvent, AgentKind } from "./agent";
+import { claudeHistory, claudeLink } from "./agents/claude-translate";
 import { CodexAgent } from "./agents/codex";
-import { piHistory } from "./agents/pi";
-import type { TimedEvent } from "./history";
+import { piHistory, piLink } from "./agents/pi";
+import { jsonRecords, type Link, type TimedEvent } from "./history";
 import { Steps } from "./session/steps";
 import { findCodex } from "./wire/codex/program";
 import { AGENT_SESSION_ENTRY, type AgentSessionRecord } from "./session/session";
@@ -48,8 +48,13 @@ export interface SavedSource {
 	list(limit: number, except?: ReadonlySet<string>): Promise<SavedConversation[]>;
 	/** The conversation of the program's id `id`, when it keeps one. */
 	find(id: string): Promise<SavedConversation | undefined>;
-	/** The conversation of the program's id `id` as its agent tells its turns; `after`: an earlier reading's cursor. */
+	/**
+	 * The conversation of the program's id `id` as its agent tells its turns; `after`: an earlier reading's cursor, or
+	 * {@link cursor}'s. It throws when `after` is no longer on the conversation's branch: the program went back.
+	 */
 	history(id: string, cwd: string, after?: string): AsyncIterable<TimedEvent>;
+	/** Where the conversation of the program's id `id` stands now: the cursor a reading of all of it would end at. */
+	cursor(id: string, cwd: string): Promise<string | undefined>;
 }
 
 /** How much of a conversation file's start and of its end is read to list it. */
@@ -113,6 +118,16 @@ async function rows(
 }
 
 /** The records of a JSONL file's start and of its end, whole lines only; the same record is not read twice. */
+/** The id of the last record `link` links: from the file's ends, or all of it when they hold none. */
+async function lastLinked(file: string, link: Link): Promise<string | undefined> {
+	const { head, tail } = await ends(file);
+	const near = [...head, ...tail].findLast(record => link(record) !== undefined);
+	if (near) return link(near)?.id;
+	let last: string | undefined;
+	for await (const record of jsonRecords(file)) last = link(record)?.id ?? last;
+	return last;
+}
+
 async function ends(file: string): Promise<{ head: Record<string, unknown>[]; tail: Record<string, unknown>[] }> {
 	const handle = await fs.open(file);
 	try {
@@ -236,6 +251,11 @@ export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.hom
 			if (!file) throw new Error(`Claude Code keeps no conversation ${id}`);
 			yield* claudeHistory(file, cwd, after);
 		},
+		async cursor(id, cwd) {
+			const file = await transcriptFile(root, cwd, id);
+			if (!file) throw new Error(`Claude Code keeps no conversation ${id}`);
+			return lastLinked(file, claudeLink);
+		},
 	};
 }
 
@@ -254,6 +274,22 @@ async function codexNames(root: string): Promise<Map<string, string>> {
 			names.set(record.id, record.thread_name);
 	}
 	return names;
+}
+
+/** A Codex thread's turns, as Codex itself reads them back, through the mapping its agent tells a running turn with. */
+async function codexThread(
+	root: string,
+	id: string,
+	cwd: string,
+): Promise<readonly { at: number; event: AgentEvent }[]> {
+	const found = await findCodex();
+	if (!found.found) throw new Error(found.message);
+	const codex = await CodexAgent.start(found.path, { cwd, home: root, onEvent: () => {} });
+	try {
+		return await codex.history(id);
+	} finally {
+		await codex.close();
+	}
 }
 
 /** What a Codex rollout's start tells: its thread id, folder and time, and the first message the user typed. */
@@ -328,26 +364,26 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 				: codexRow(file, modified, await codexNames(root));
 		},
 		async *history(id, cwd, after) {
-			// Codex itself reads its thread back, through the same mapping its agent tells a running turn with.
-			const found = await findCodex();
-			if (!found.found) throw new Error(found.message);
-			const codex = await CodexAgent.start(found.path, { cwd, home: root, onEvent: () => {} });
-			try {
-				const told = await codex.history(id);
-				// A turn is read whole: the cursor is the last turn read, and a later reading goes on after it.
-				let turn = "";
-				let reached = after === undefined;
-				for (const { at, event } of told) {
-					if (event.type === "turn_start") turn = event.turn;
-					if (!reached) {
-						reached = event.type === "turn_end" && event.turn === after;
-						continue;
-					}
-					yield { at, event, cursor: turn };
-				}
-			} finally {
-				await codex.close();
+			const told = await codexThread(root, id, cwd);
+			if (after !== undefined && !told.some(({ event }) => event.type === "turn_end" && event.turn === after)) {
+				throw new Error("Codex's thread went back before what Omoi took of it");
 			}
+			// A turn is read whole: the cursor is the last turn read, and a later reading goes on after it.
+			let turn = "";
+			let reached = after === undefined;
+			for (const { at, event } of told) {
+				if (event.type === "turn_start") turn = event.turn;
+				if (!reached) {
+					reached = event.type === "turn_end" && event.turn === after;
+					continue;
+				}
+				yield { at, event, cursor: turn };
+			}
+		},
+		async cursor(id, cwd) {
+			let turn: string | undefined;
+			for (const { event } of await codexThread(root, id, cwd)) if (event.type === "turn_start") turn = event.turn;
+			return turn;
 		},
 	};
 }
@@ -417,6 +453,11 @@ export function piSaved(sessions = piSessionsDir()): SavedSource {
 			const [file] = await files(name => piId(name) === id);
 			if (!file) throw new Error(`pi keeps no conversation ${id}`);
 			yield* piHistory(file, cwd, after);
+		},
+		async cursor(id) {
+			const [file] = await files(name => piId(name) === id);
+			if (!file) throw new Error(`pi keeps no conversation ${id}`);
+			return lastLinked(file, piLink);
 		},
 	};
 }

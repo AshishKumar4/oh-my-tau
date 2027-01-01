@@ -27,14 +27,14 @@ export async function* jsonRecords(file: string): AsyncGenerator<Record<string, 
 	}
 }
 
+/** A record's id and its parent's, where it is one of a conversation's branches. */
+export type Link = (record: Record<string, unknown>) => { id: string; parent: string | undefined } | undefined;
+
 /**
  * The ids of the records on the branch the file's last record ends: each names its parent (`link`; undefined for a
  * record of no branch). Only the ids stay in memory.
  */
-export async function branchOf(
-	file: string,
-	link: (record: Record<string, unknown>) => { id: string; parent: string | undefined } | undefined,
-): Promise<Set<string>> {
+export async function branchOf(file: string, link: Link): Promise<Set<string>> {
 	const parents = new Map<string, string | undefined>();
 	let last: string | undefined;
 	for await (const record of jsonRecords(file)) {

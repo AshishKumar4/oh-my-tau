@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import type { Agent, AgentCredentials, AgentEvent, AgentSettings, AgentStart } from "../src/agent";
@@ -10,7 +13,11 @@ import { standinProgram } from "./standins/launch";
 
 const SETTINGS: AgentSettings = { mode: { approval: "ask", plan: false } };
 /** pi's own folder and Omoi's folders for it, in the test's. */
-const FOLDERS = (dir: TempDir): PiFolders => ({ own: dir.join("pi-own"), homes: dir.join("pi-homes") });
+const FOLDERS = (dir: TempDir): PiFolders => ({
+	own: dir.join("pi-own"),
+	homes: dir.join("pi-homes"),
+	models: dir.join("models.db"),
+});
 
 function is<K extends AgentEvent["type"]>(kind: K) {
 	return (event: AgentEvent): event is Extract<AgentEvent, { type: K }> => event.type === kind;
@@ -341,6 +348,27 @@ describe("pi as an agent over its RPC", () => {
 			await run.agent.prompt({ id: "1", text: "key" });
 			expect(text(await run.turn())).toBe("Key: token-1, links sessions settings.json");
 			await run.agent.close();
+
+			// Omoi Agent found its Codex accounts serve other models, not that one: pi runs on the first of them it
+			// offers, as if it were its default. One the user chose stays.
+			const served = (id: string, priority: number) => ({ ...getBundledModels("openai-codex")[0]!, id, priority });
+			writeModelCache(
+				resolveModelCacheProviderId("openai-codex"),
+				Date.now(),
+				[served("gpt-6.1-sol", 2), served("gpt-7-nova", 1)],
+				true,
+				"test",
+				folders.models,
+			);
+			const moved = await start(dir, { credentials, folders });
+			expect((await moved.agent.open(undefined, SETTINGS)).model).toBe("openai-codex/gpt-6.1-sol");
+			await moved.agent.prompt({ id: "1", text: "work" });
+			expect(text(await moved.turn())).toStartWith("Working on openai-codex/gpt-6.1-sol");
+			await moved.agent.close();
+			const chosen = await start(dir, { credentials, folders });
+			const kept = await chosen.agent.open(undefined, { ...SETTINGS, model: "openai-codex/gpt-5.5" });
+			expect(kept.model).toBe("openai-codex/gpt-5.5");
+			await chosen.agent.close();
 		} finally {
 			if (previous === undefined) delete Bun.env.PI_CODING_AGENT_DIR;
 			else Bun.env.PI_CODING_AGENT_DIR = previous;
