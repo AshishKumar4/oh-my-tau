@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import type { Agent, AgentCredentials, AgentEvent, AgentSettings, AgentStart } from "../src/agent";
 import { findOmp, ompAgent } from "../src/agents/omp";
 import { type PiFolders, piAgent, piSessionFile } from "../src/agents/pi";
+import { piSaved } from "../src/saved";
 import { findPi } from "../src/wire/pi/program";
 import { standinProgram } from "./standins/launch";
 
@@ -286,6 +287,30 @@ describe("pi as an agent over its RPC", () => {
 		// A conversation pi does not hold yet begins under its id.
 		expect(await again.agent.open("a-new-one", SETTINGS)).toMatchObject({ id: "a-new-one", inputs: [] });
 		await again.agent.close();
+	});
+
+	it("keeps a message it ended on only once the conversation had an answer, as pi writes its file", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const sessions = dir.join(".pi-sessions");
+		const first = await start(dir);
+		const fresh = await first.agent.open(undefined, SETTINGS);
+		await expect(first.agent.prompt({ id: "1", text: "vanish" })).rejects.toThrow("exited");
+		await first.next(is("exit"));
+		// Nothing answered yet: pi wrote nothing of it.
+		expect(await piSessionFile(sessions, fresh.id)).toBeUndefined();
+
+		const second = await start(dir);
+		const { id } = await second.agent.open(undefined, SETTINGS);
+		await second.agent.prompt({ id: "1", text: "hello" });
+		await second.turn();
+		await expect(second.agent.prompt({ id: "2", text: "vanish" })).rejects.toThrow("exited");
+		await second.next(is("exit"));
+		const told = await Array.fromAsync(piSaved(sessions).history(id, dir.path()));
+		expect(told.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : []))).toEqual([
+			"hello",
+			"vanish",
+		]);
+		expect(told.filter(({ event }) => event.type === "turn_end")).toHaveLength(1);
 	});
 
 	it("copies a conversation on the account of its model's provider before anything else, and none when none serves", async () => {
