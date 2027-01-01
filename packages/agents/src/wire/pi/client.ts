@@ -1,0 +1,138 @@
+/** A client of `pi --mode rpc`: one process per conversation, its commands answered by id, its events in order. */
+import { type } from "@oh-my-pi/omptype";
+import { logger } from "@oh-my-pi/pi-utils";
+import { AgentProgram } from "../process";
+import {
+	isKnownEvent,
+	type PiEvent,
+	type PiUiRequest,
+	type PiUiResponse,
+	piEvent,
+	piResponse,
+	uiRequest,
+} from "./protocol";
+
+/** A frame pi wrote that this client knows by its type but could not read. */
+export interface PiFault {
+	type: "fault";
+	frame: string;
+	problem: string;
+}
+
+/** The program ended; nothing follows. */
+export interface PiExit {
+	type: "exit";
+	code: number;
+	stderr: string;
+}
+
+export type PiClientEvent = PiEvent | PiFault | PiExit;
+
+export interface PiStartOptions {
+	/** The `pi` program (see {@link findPi}). */
+	binary: string;
+	cwd: string;
+	/** Arguments after `--mode rpc`: the session, the model. */
+	args?: readonly string[];
+	env?: Record<string, string | undefined>;
+	onEvent(event: PiClientEvent): void;
+	/** An extension's dialog; answer it with {@link PiClient.answer}. Notices come here too, to be told. */
+	onUiRequest(request: PiUiRequest): void;
+}
+
+interface Pending {
+	resolve(data: unknown): void;
+	reject(error: Error): void;
+}
+
+export class PiClient {
+	readonly #program: AgentProgram;
+	readonly #options: PiStartOptions;
+	readonly #pending = new Map<string, Pending>();
+	#ended = false;
+	readonly closed: Promise<void>;
+
+	constructor(options: PiStartOptions) {
+		this.#options = options;
+		this.#program = new AgentProgram({
+			command: [options.binary, "--mode", "rpc", ...(options.args ?? [])],
+			cwd: options.cwd,
+			env: options.env ?? Bun.env,
+		});
+		this.closed = this.#read();
+	}
+
+	get pid(): number {
+		return this.#program.pid;
+	}
+
+	/** Sends a command and resolves with its answer's data; rejects with its error. */
+	request(command: { type: string } & Record<string, unknown>): Promise<unknown> {
+		if (this.#ended) return Promise.reject(this.#exitError());
+		const id = crypto.randomUUID();
+		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+		this.#pending.set(id, { resolve, reject });
+		this.#program.writeLine({ ...command, id }).catch(async () => {
+			await this.closed;
+			this.#pending.delete(id);
+			reject(this.#exitError());
+		});
+		return promise;
+	}
+
+	/** Answers an extension's dialog. */
+	answer(request: string, response: PiUiResponse): Promise<void> {
+		return this.#program.writeLine({ type: "extension_ui_response", id: request, ...response });
+	}
+
+	async close(): Promise<void> {
+		await this.#program.close();
+		await this.closed;
+	}
+
+	async #read(): Promise<void> {
+		try {
+			for await (const frame of this.#program.lines()) this.#receive(frame);
+		} catch (error) {
+			logger.warn("Reading pi's output failed", { pid: this.pid, error: String(error) });
+		} finally {
+			const code = await this.#program.exited;
+			this.#ended = true;
+			for (const pending of this.#pending.values()) pending.reject(this.#exitError());
+			this.#pending.clear();
+			this.#options.onEvent({ type: "exit", code, stderr: this.#program.stderr });
+		}
+	}
+
+	#receive(frame: Record<string, unknown>): void {
+		if (frame.type === "response") {
+			const response = piResponse(frame);
+			if (response instanceof type.errors) return this.#fault(frame, response.summary);
+			const pending = response.id === undefined ? undefined : this.#pending.get(response.id);
+			if (!pending || response.id === undefined) return;
+			this.#pending.delete(response.id);
+			if (response.success) pending.resolve(response.data);
+			else pending.reject(new Error(response.error ?? `pi refused ${response.command}`));
+			return;
+		}
+		if (frame.type === "extension_ui_request") {
+			const request = uiRequest(frame);
+			if (request instanceof type.errors) return this.#fault(frame, request.summary);
+			this.#options.onUiRequest(request);
+			return;
+		}
+		if (!isKnownEvent(frame)) return;
+		const event = piEvent(frame);
+		if (event instanceof type.errors) return this.#fault(frame, event.summary);
+		this.#options.onEvent(event);
+	}
+
+	#fault(frame: Record<string, unknown>, problem: string): void {
+		this.#options.onEvent({ type: "fault", frame: String(frame.type), problem });
+	}
+
+	#exitError(): Error {
+		const stderr = this.#program.stderr;
+		return new Error(stderr ? `pi ended: ${stderr.split("\n").at(-1)}` : "pi ended");
+	}
+}
