@@ -54,6 +54,43 @@ describe("the accounts of a session", () => {
 		expect(accounts.secrets).toContain(String(token));
 	});
 
+	it("picks anew at the next start after a start that found no account", async () => {
+		const auth = await store();
+		await auth.credentials.set("anthropic", [signIn("only")]);
+		const [only] = auth.credentials.list("anthropic");
+		if (!only) throw new Error("No account stored");
+		auth.holdCredential("anthropic", only.id);
+		const claude = handover("claude", auth, "session-3");
+		const { credentials } = await claude.start();
+		if (!credentials) throw new Error("Claude gets its token by asking");
+		await expect(credentials.oauthToken("anthropic")).rejects.toThrow();
+		auth.releaseCredential("anthropic", only.id);
+		expect(await credentials.oauthToken("anthropic")).toBe(accessOf(auth, only.id));
+
+		await auth.credentials.set("openai-codex", [signIn("codex")]);
+		const [codexAccount] = auth.credentials.list("openai-codex");
+		if (!codexAccount) throw new Error("No account stored");
+		auth.holdCredential("openai-codex", codexAccount.id);
+		const codex = handover("codex", auth, "session-4");
+		await expect(codex.start()).rejects.toThrow();
+		auth.releaseCredential("openai-codex", codexAccount.id);
+		expect((await codex.start()).home).toBeDefined();
+	});
+
+	it("answers a refused token with a renewed one, never with the refused", async () => {
+		const auth = await store();
+		await auth.credentials.set("anthropic", [signIn("renewed")]);
+		const claude = handover("claude", auth, "session-5");
+		const { credentials } = await claude.start();
+		if (!credentials) throw new Error("Claude gets its token by asking");
+		const refused = await credentials.oauthToken("anthropic");
+		// Another process renewed the account meanwhile: the store has the new token.
+		await auth.credentials.upsert("anthropic", { ...signIn("renewed"), access: "access-renewed-again" });
+		const renewed = await credentials.oauthToken("anthropic", refused);
+		expect(renewed).toBe("access-renewed-again");
+		expect(renewed).not.toBe(refused);
+	});
+
 	it("leaves a program its own sign-in where the store keeps no account of its provider", async () => {
 		const auth = await store();
 		const accounts = handover("codex", auth, "session-2");
