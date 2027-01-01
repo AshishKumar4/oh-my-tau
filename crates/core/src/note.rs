@@ -140,6 +140,101 @@ fn fenced(text: &str) -> String {
 	format!("{fence}text\n{text}\n{fence}")
 }
 
+/// A message of comments, read back from what [`feedback`] and [`feedback_on_each`] write: an app shows each comment
+/// under the words it is on, and not the headings and fences they travel in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Feedback {
+	/// What all of it is on, where the message says so: `your reply`, or `your reply that begins with "The…"`.
+	pub source: Option<String>,
+	pub comments: Vec<FeedbackComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackComment {
+	/// What this one is on, where comments on several texts came together.
+	pub source: Option<String>,
+	/// The words it is on; none when it is on all of the text.
+	pub quote: Vec<FeedbackQuote>,
+	pub text: String,
+}
+
+/// A stretch of quoted words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackQuote {
+	Words(String),
+	/// Lines selected in a table, whose cells come with tabs between; every line has as many cells as the longest.
+	Table(Vec<Vec<String>>),
+}
+
+/// The comments in `message`; none when it is any other message.
+pub fn read(message: &str) -> Option<Feedback> {
+	let (title, mut rest) = message.split_once("\n\n")?;
+	let source = match title.strip_prefix("# Feedback")? {
+		"" => None,
+		on => Some(on.strip_prefix(" on ")?.to_owned()),
+	};
+	let mut comments = Vec::new();
+	loop {
+		let (on, after) = rest.strip_prefix(&format!("## {}. ", comments.len() + 1))?.split_once("\n\n")?;
+		let (of, quote, after) = match on.strip_prefix("Feedback on this part") {
+			Some(part) => {
+				let (quote, after) = quote_in(after)?;
+				(part.strip_suffix(':')?.strip_prefix(" of ").map(str::to_owned), quoted_parts(quote), after)
+			}
+			None if on == "General feedback" => (None, Vec::new(), after),
+			None => (Some(on.strip_prefix("Feedback on all of ")?.to_owned()), Vec::new(), after),
+		};
+		let next = ["Feedback on ", "General feedback\n"].iter().filter_map(|on| after.find(&format!("\n\n## {}. {on}", comments.len() + 2))).min();
+		comments.push(FeedbackComment { source: of, quote, text: after[..next.unwrap_or(after.len())].to_owned() });
+		match next {
+			Some(next) => rest = &after[next + 2..],
+			None => return Some(Feedback { source, comments }),
+		}
+	}
+}
+
+/// The quote `text` begins with, in quotation marks or in a fence, and what is after it.
+fn quote_in(text: &str) -> Option<(&str, &str)> {
+	if let Some(line) = text.strip_prefix('"') {
+		return line.split_once("\"\n\n");
+	}
+	let fence = &text[..text.len() - text.trim_start_matches('`').len()];
+	text[fence.len()..].strip_prefix("text\n").filter(|_| fence.len() > 2)?.split_once(&format!("\n{fence}\n\n"))
+}
+
+/// A tab before a line is how far code is set in, and no cell.
+fn quoted_parts(quote: &str) -> Vec<FeedbackQuote> {
+	let is_cells = |line: &&str| line.contains('\t') && !line.starts_with('\t');
+	let lines: Vec<&str> = quote.split(is_line_end).collect();
+	let mut parts = Vec::new();
+	for lines in lines.chunk_by(|a, b| is_cells(a) == is_cells(b)) {
+		if lines.len() == 1 || !is_cells(&lines[0]) {
+			let words = lines.join("\n");
+			match parts.last_mut() {
+				Some(FeedbackQuote::Words(before)) => *before = format!("{before}\n{words}"),
+				_ => parts.push(FeedbackQuote::Words(words)),
+			}
+			continue;
+		}
+		let mut rows: Vec<Vec<String>> = lines.iter().map(|line| line.split('\t').map(str::to_owned).collect()).collect();
+		let columns = rows.iter().map(Vec::len).max().unwrap_or_default();
+		for (number, row) in rows.iter_mut().enumerate() {
+			// The empty corner of a table is not selected with its first line; elsewhere the last cells are missing.
+			let missing = vec![String::new(); columns - row.len()];
+			let at = if number == 0 { 0 } else { row.len() };
+			row.splice(at..at, missing);
+		}
+		parts.push(FeedbackQuote::Table(rows));
+	}
+	for part in &mut parts {
+		if let FeedbackQuote::Words(words) = part {
+			*words = quoted(words);
+		}
+	}
+	parts.retain(|part| !matches!(part, FeedbackQuote::Words(words) if words.is_empty()));
+	parts
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -190,6 +285,37 @@ mod tests {
 			feedback(&notes, "your reply"),
 			"# Feedback on your reply\n\n## 1. Feedback on this part:\n\n\"🚀 plan\"\n\nWhich one?\n\n## 2. Feedback on this part:\n\n```text\nUse `x`\nand y\n```\n\nOnly y.\n\n## 3. General feedback\n\nShorter, please."
 		);
+	}
+
+	/// Whatever was quoted and written, a message of comments is read back as it was made, also a comment on a message of
+	/// comments; any other message is none.
+	#[test]
+	fn a_message_of_comments_is_read_back() {
+		let on = |quote: Option<&str>, text: &str, source: &str| Note::on_words(text.into(), quote.map(Into::into), text.into(), Some(source.into()));
+		let words = |words: &str| vec![FeedbackQuote::Words(words.into())];
+		let inner = feedback(&[on(Some("a\n```text\nb\n```"), "First.", ""), on(None, "Second.", "")], "your reply");
+		let notes = [
+			on(Some("a \"b\" c"), "Why?\n\n## 2. Not a comment of mine\n\nStill the first.", "your reply"),
+			on(None, "Shorter.", "my message"),
+			on(Some(&inner), "", "your reply"),
+			on(Some("\tif x {\n\t\ty()\n\t}"), "Code.", "your reply"),
+		];
+		let read_back = read(&feedback_on_each(&notes)).expect("comments");
+		assert_eq!(read_back.source, None);
+		let shown: Vec<_> = read_back.comments.iter().map(|comment| (comment.source.as_deref(), comment.text.as_str())).collect();
+		assert_eq!(shown, notes.iter().map(|note| (note.source.as_deref(), note.text.as_str())).collect::<Vec<_>>());
+		let quotes: Vec<_> = read_back.comments.into_iter().map(|comment| comment.quote).collect();
+		assert_eq!(quotes, [words("a \"b\" c"), vec![], words(&inner), words("\tif x {\n\t\ty()\n\t}")]);
+
+		let table = "How:\n\nChat\tShared\nagy\tEasiest\tUnclear\npi\tRPC";
+		let one = read(&feedback(&[on(Some(table), "All of them do.", "your reply")], "your reply")).expect("a comment");
+		let cells = |row: [&str; 3]| row.map(str::to_owned).to_vec();
+		assert_eq!(one.source.as_deref(), Some("your reply"));
+		assert_eq!(one.comments[0].quote, [FeedbackQuote::Words("How:".into()), FeedbackQuote::Table(vec![cells(["", "Chat", "Shared"]), cells(["agy", "Easiest", "Unclear"]), cells(["pi", "RPC", ""])])]);
+
+		for other in ["", "# Feedback", "# Feedback on the site\n\nIt is good.", "Hello\n\n## 1. General feedback\n\nNo."] {
+			assert_eq!(read(other), None, "{other}");
+		}
 	}
 
 	/// Comments on two passages go out as two messages, each naming the passage it is on.
