@@ -1,0 +1,176 @@
+/**
+ * A Codex session from outside: the session process on a stand-in `codex app-server` that speaks Codex's protocol, and
+ * a client on the session's socket as the hub and the apps are. Each test runs whole turns and reads what reached
+ * Codex from the stand-in's log.
+ */
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
+import * as path from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { CodexAgent } from "../src/agents/codex";
+import type { AgentMode } from "../src/agent";
+import { entryOf, home, run, stops, useHomes } from "./harness";
+import { standinLog, standinProgram } from "./standins/launch";
+
+useHomes();
+setDefaultTimeout(20_000);
+
+const ASK: AgentMode = { approval: "ask", plan: false };
+
+async function codexSession(options: { file?: string; mode?: AgentMode } = {}) {
+	const binary = await standinProgram(home.path(), "codex");
+	const codexHome = home.join("codex-home");
+	const running = await run({
+		...options,
+		kind: "codex",
+		start: (onEvent, cwd) => CodexAgent.start(binary, { cwd, home: codexHome, onEvent }),
+	});
+	return {
+		...running,
+		/** What the stand-in read, requests and answers, in order. */
+		log: () => standinLog(path.join(codexHome, "standin.log")),
+	};
+}
+
+const requestsOf = (log: Record<string, unknown>[], method: string) =>
+	log.flatMap(message => (message.method === method && isRecord(message.params) ? [message.params] : []));
+
+const liveEnd = (frame: Record<string, unknown>) => frame.type === "live" && frame.phase === "end";
+
+describe("a Codex session", () => {
+	it("asks before a command, shows its output as it runs, and writes omp's cards", async () => {
+		const running = await codexSession({ mode: ASK });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "run ls", submission: "m1" });
+		const asked = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "select");
+		expect(String(asked.title)).toContain("ls");
+		client.send({ type: "extension_ui_response", id: asked.id, value: "Allow" });
+		await client.next(frame => frame.type === "tool" && frame.done === true);
+		await client.next(liveEnd);
+
+		const log = await running.log();
+		expect(requestsOf(log, "turn/start").map(params => params.clientUserMessageId)).toEqual(["m1"]);
+		expect(log.some(message => isRecord(message.result) && message.result.decision === "accept")).toBe(true);
+		expect(running.messages()).toEqual([
+			{ role: "user", text: "run ls", submission: "m1" },
+			{ role: "assistant", text: "", stopReason: "toolUse" },
+			{ role: "toolResult", text: "a.txt\nb.txt\n" },
+			{ role: "assistant", text: "Two files.", stopReason: "stop" },
+		]);
+		const call = running.session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "assistant" ? entry.message.content : []))
+			.find(block => block.type === "toolCall");
+		expect(call).toMatchObject({ name: "bash", arguments: { command: "ls" } });
+		const usage = running.session.status();
+		expect(usage.contextWindow).toBe(272_000);
+	});
+
+	it("steers the running turn with the user's words and answers Codex's questions", async () => {
+		const running = await codexSession({ mode: { approval: "yolo", plan: false } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "wait", submission: "m1" });
+		await client.next(frame => frame.type === "live" && frame.text === "Waiti");
+		await client.call({ type: "steer", message: "go left", submission: "m2" });
+		await client.next(entryOf("m2"));
+		await client.next(liveEnd);
+		await client.call({ type: "prompt", message: "ask", submission: "m3" });
+		const form = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "form_fields");
+		client.send({ type: "extension_ui_response", id: form.id, data: { color: "Blue" } });
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("You chose Blue."));
+
+		const log = await running.log();
+		const steer = requestsOf(log, "turn/steer");
+		expect(steer).toHaveLength(1);
+		expect(steer[0]).toMatchObject({ clientUserMessageId: "m2" });
+		expect(running.messages().filter(message => message.role !== "toolResult")).toEqual([
+			{ role: "user", text: "wait", submission: "m1" },
+			{ role: "assistant", text: "Waiting.", stopReason: "stop" },
+			{ role: "user", text: "go left", submission: "m2" },
+			{ role: "assistant", text: "Steered: go left", stopReason: "stop" },
+			{ role: "user", text: "ask", submission: "m3" },
+			{ role: "assistant", text: "You chose Blue.", stopReason: "stop" },
+		]);
+	});
+
+	it("goes on with its thread after the session process starts again, and tells a reached limit", async () => {
+		const first = await codexSession();
+		await first.client.call({ type: "prompt", message: "hello", submission: "m1" });
+		await first.client.next(liveEnd);
+		const thread = first.session.conversation;
+		const file = first.session.sessionManager.getSessionFile();
+		if (!file) throw new Error("The session keeps no file");
+		await first.session.sessionManager.flush();
+		for (const stop of stops.splice(0)) await stop();
+
+		const second = await codexSession({ file });
+		expect(second.session.conversation).toBe(thread);
+		// The app sends the first message again: Codex's thread has it, so it is neither taken nor sent again.
+		await second.client.call({ type: "prompt", message: "hello", submission: "m1" });
+		await second.client.call({ type: "prompt", message: "limit", submission: "m2" });
+		const notice = await second.client.next(frame => frame.type === "notice" && frame.level === "warning");
+		expect(String(notice.message)).toContain("usage limit");
+		await second.client.next(liveEnd);
+
+		const log = await second.log();
+		expect(requestsOf(log, "thread/resume").map(params => params.threadId)).toEqual([thread]);
+		expect(requestsOf(log, "turn/start").map(params => params.clientUserMessageId)).toEqual(["m1", "m2"]);
+		expect(second.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+	});
+
+	it("offers Codex's models and skills, compacts, and shows a file change with its diff", async () => {
+		const running = await codexSession({ mode: { approval: "yolo", plan: false } });
+		const { client } = running;
+		const picker = await client.call({ type: "get_model_picker" });
+		expect(isRecord(picker.answer.data) && picker.answer.data.rows).toEqual([
+			{ provider: "codex", id: "gpt-5.5", name: "GPT-5.5", thinking: ["low", "medium", "high"], thinkingLevel: "medium", current: true },
+			{ provider: "codex", id: "gpt-5.5-mini", name: "GPT-5.5 mini", thinking: ["low"], thinkingLevel: "low" },
+		]);
+		const commands = await client.call({ type: "get_available_commands" });
+		expect(commands.answer.data).toEqual({ commands: [{ name: "release", description: "Cut a release", source: "custom" }] });
+		await client.call({ type: "prompt", message: "/release now" });
+		await client.next(liveEnd);
+		await client.call({ type: "prompt", message: "edit a.txt", submission: "m2" });
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("Edited."));
+		const compacted = await client.call({ type: "compact" });
+		expect(compacted.answer.success).toBe(true);
+
+		const log = await running.log();
+		expect(requestsOf(log, "thread/compact/start")).toEqual([{ threadId: running.session.conversation }]);
+		const [release] = requestsOf(log, "turn/start");
+		expect(release?.input).toEqual([
+			{ type: "skill", name: "release", path: "/skills/release/SKILL.md" },
+			{ type: "text", text: "now", text_elements: [] },
+		]);
+		const details = running.session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.details] : []));
+		expect(details).toContainEqual({ perFileResults: [{ path: "a.txt", diff: "@@ -1 +1 @@\n-old\n+new" }] });
+		const status = running.session.status();
+		expect(status.can).toEqual(["compact", "fork", "plan", "approval"]);
+	});
+
+	it("shows Codex's own agents as subagents, and its plan as todos", async () => {
+		const running = await codexSession({ mode: { approval: "yolo", plan: false } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "plan", submission: "m1" });
+		const todos = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.todos));
+		expect(isRecord(todos.status) && todos.status.todos).toEqual([
+			{
+				name: "Plan",
+				tasks: [
+					{ content: "Read the code", status: "completed" },
+					{ content: "Fix the bug", status: "in_progress" },
+					{ content: "Run the tests", status: "pending" },
+				],
+			},
+		]);
+		await client.next(liveEnd);
+		await client.call({ type: "prompt", message: "helper", submission: "m2" });
+		const agents = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.agents));
+		expect(isRecord(agents.status) && agents.status.agents).toEqual([
+			expect.objectContaining({ name: "Codex", task: "Look at the tests", call: "collab-1" }),
+		]);
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("The helper is done."));
+		expect(running.session.agentRows()).toEqual([expect.objectContaining({ status: "completed", tools: 1 })]);
+	});
+});

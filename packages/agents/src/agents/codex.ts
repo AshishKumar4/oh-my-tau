@@ -122,6 +122,8 @@ export class CodexAgent implements Agent {
 	#policy: CodexPolicy | undefined;
 	#plan = false;
 	#turn: string | undefined;
+	/** The last turn that ended: an answer to its start that comes after its end begins nothing. */
+	#ended: string | undefined;
 	/** Inputs sent and not yet seen in the thread, by id. */
 	readonly #sent = new Map<string, Sent>();
 	/** Items whose text or thinking came in parts: their completion tells nothing more. */
@@ -390,7 +392,7 @@ export class CodexAgent implements Agent {
 	}
 
 	#began(turn: string): void {
-		if (this.#turn === turn) return;
+		if (this.#turn === turn || this.#ended === turn) return;
 		this.#turn = turn;
 		this.#emit({ type: "turn_start", turn });
 	}
@@ -634,6 +636,7 @@ export class CodexAgent implements Agent {
 		for (const request of this.#asked.keys()) this.#emit({ type: "request_closed", request });
 		this.#asked.clear();
 		this.#turn = undefined;
+		this.#ended = turn.id;
 		this.#emit({ type: "turn_end", turn: turn.id, reason, error: error?.message });
 	}
 
