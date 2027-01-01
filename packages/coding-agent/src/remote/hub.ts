@@ -76,6 +76,7 @@ import { cut } from "./compact";
 import { OpenSession, runningReply } from "./open-session";
 import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
+import { agentSessionEndpoint, agentSessions, type AgentSessionState } from "./agent-sessions";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
@@ -123,6 +124,8 @@ type Dialog = Extract<RpcExtensionUIRequest, { method: "select" | "editor" | "fo
 
 export interface HubSession {
 	pid: number;
+	/** The agent it runs, such as `codex`; absent for Omoi Agent. */
+	agent?: string;
 	sessionId?: string;
 	/** What the owner calls it: the name of its tmux window. */
 	name?: string;
@@ -498,6 +501,7 @@ type Json = Record<string, unknown>;
  */
 export class SessionWatch implements SessionLink {
 	readonly #pid: number;
+	readonly #endpoint: string;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
 	#socket: Socket;
@@ -554,11 +558,13 @@ export class SessionWatch implements SessionLink {
 	/** `readUpTo`: up to when the answers of a conversation are read. */
 	constructor(
 		pid: number,
+		endpoint: string,
 		changed: (delay?: number) => void,
 		closed: (wasReady: boolean) => void,
 		readUpTo: (sessionId: string) => Promise<number>,
 	) {
 		this.#pid = pid;
+		this.#endpoint = endpoint;
 		this.#readUpTo = readUpTo;
 		this.#changed = changed;
 		this.#closed = closed;
@@ -573,7 +579,7 @@ export class SessionWatch implements SessionLink {
 	}
 
 	#connect(): Socket {
-		const socket = createConnection(sessionEndpoint(this.#pid));
+		const socket = createConnection(this.#endpoint);
 		const attempt = { connected: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() };
 		this.#attempt = attempt;
 		const decoder = new RpcFrameDecoder();
@@ -1110,6 +1116,8 @@ export class Hub {
 	#peers = new Map<number, MeshPeer>();
 	/** Running processes whose session socket lies in its folder: listed once they answer there, room or not. */
 	#sockets = new Set<number>();
+	/** The running sessions of other agents, which are in no room. */
+	#agents = new Map<number, AgentSessionState>();
 	readonly #rejoinBackoff = new RejoinBackoff();
 	readonly #read = new ReadMarks();
 	#timer: NodeJS.Timeout | undefined;
@@ -1148,7 +1156,7 @@ export class Hub {
 
 	/** Every session the room or a socket tells of, once. */
 	#pids(): Set<number> {
-		return new Set([...this.#peers.keys(), ...this.#sockets]);
+		return new Set([...this.#peers.keys(), ...this.#sockets, ...this.#agents.keys()]);
 	}
 
 	sessions(): HubSession[] {
@@ -1166,6 +1174,7 @@ export class Hub {
 			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
 			const session: HubSession = {
 				pid: peer.pid,
+				agent: this.#agents.get(pid)?.agent,
 				sessionId: peer.sessionId,
 				name: terminal?.name,
 				tty: terminal?.tty,
@@ -1178,11 +1187,11 @@ export class Hub {
 				asks: live ? undefined : facts?.asks,
 				reply: reply && peer.sessionId && !this.#read.isRead(peer.sessionId, reply.at) ? reply : undefined,
 				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
-				runningAgents: this.#peers.has(pid)
+				runningAgents: this.#member(pid)
 					? peer.agents.filter(agent => agent.status === "running").length
 					: (facts?.agents?.length ?? 0),
 				controllable: live !== undefined,
-				supervisedBy: this.#peers.get(pid)?.supervisedBy?.supervisor,
+				supervisedBy: this.#member(pid)?.supervisedBy?.supervisor,
 			};
 			return [session];
 		});
@@ -1209,12 +1218,17 @@ export class Hub {
 			});
 	}
 
+	/** What a session tells of itself beside its socket: in the room, or as another agent's in its file. */
+	#member(pid: number): MeshPeer | undefined {
+		return this.#peers.get(pid) ?? this.#agents.get(pid);
+	}
+
 	/**
 	 * The session, as the room and its own socket tell it. What the socket says of its conversation wins: in a jam the
 	 * room may still name the one it left.
 	 */
 	peer(pid: number): MeshPeer | undefined {
-		const room = this.#peers.get(pid);
+		const room = this.#member(pid);
 		const watch = this.#watches.get(pid);
 		if (!room) return this.#sockets.has(pid) ? watch?.peer : undefined;
 		const own = watch?.liveSessionId === undefined ? undefined : watch.peer;
@@ -1241,7 +1255,7 @@ export class Hub {
 	 */
 	#conversationOf(pid: number): string | undefined {
 		const told = this.#watches.get(pid)?.toldSessionId;
-		const room = this.#peers.get(pid)?.sessionId;
+		const room = this.#member(pid)?.sessionId;
 		if (told !== undefined && room !== undefined && told !== room) return undefined;
 		return told ?? room;
 	}
@@ -1324,6 +1338,16 @@ export class Hub {
 			},
 			error => logger.warn("Could not read which answers were read", { error: String(error) }),
 		);
+		agentSessions().then(
+			states => {
+				if (this.#lifetime.signal.aborted) return;
+				const running = new Map(states.filter(({ pid }) => isRunning(pid)).map(state => [state.pid, state]));
+				if (JSON.stringify([...running]) === JSON.stringify([...this.#agents])) return;
+				this.#agents = running;
+				this.#peersChanged();
+			},
+			error => logger.warn("Could not read the sessions of other agents", { error: String(error) }),
+		);
 		sessionEndpointPids().then(
 			pids => {
 				if (this.#lifetime.signal.aborted) return;
@@ -1350,7 +1374,7 @@ export class Hub {
 		for (const pid of joined) this.#watch(pid);
 		if (joined.length > 0) this.#readTerminals();
 		for (const client of this.#clients) client.peersChanged();
-		for (const peer of this.#peers.values()) this.#readIfSilent(peer);
+		for (const peer of [...this.#peers.values(), ...this.#agents.values()]) this.#readIfSilent(peer);
 		this.#changed();
 	}
 
@@ -1358,10 +1382,11 @@ export class Hub {
 		let waitsSince = Date.now();
 		const watch = new SessionWatch(
 			pid,
+			this.#agents.has(pid) ? agentSessionEndpoint(pid) : sessionEndpoint(pid),
 			delay => this.#changed(delay),
 			wasReady => {
 				if (this.#watches.get(pid) !== watch) return;
-				this.#readIfSilent(this.#peers.get(pid));
+				this.#readIfSilent(this.#member(pid));
 				// A session that restarts keeps its pid and opens its socket anew.
 				if (wasReady) waitsSince = Date.now();
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
@@ -1556,7 +1581,10 @@ export class Hub {
 				return { folders: (await foldersAt(request.path)).slice(0, FOLDERS_LIMIT) };
 			case "start":
 				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
-				return pc.startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
+				return pc.startSession(request.cwd, {
+					sessionId: typeof request.sessionId === "string" ? request.sessionId : undefined,
+					agent: typeof request.agent === "string" ? request.agent : undefined,
+				});
 			case "settings":
 				return pc.listSettings();
 			case "set":

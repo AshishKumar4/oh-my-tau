@@ -1,0 +1,69 @@
+/**
+ * The sessions of other agents (Codex, Claude Code, agy and the like) on this computer. Each is a process of its own
+ * that serves the protocol of a terminal session on a socket here, with what the list shows of it in a file beside.
+ * They stay out of the room in which the sessions of Omoi Agent see each other: only the hub knows both.
+ */
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { ipcEndpoint } from "@oh-my-pi/pi-natives";
+import { getBaseConfigRoot, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import type { MeshPeer } from "../irc/mesh-protocol";
+
+export interface AgentSessionState extends MeshPeer {
+	/** Which agent it is, such as `codex`; sessions of Omoi Agent name none. */
+	agent: string;
+	/** Epoch ms. */
+	startedAt: number;
+}
+
+export function agentSessionsDir(): string {
+	return path.join(getBaseConfigRoot(), "run", "agents");
+}
+
+/** Local socket on which the agent session of process `pid` serves RPC. */
+export function agentSessionEndpoint(pid: number): string {
+	return ipcEndpoint(agentSessionsDir(), String(pid));
+}
+
+const stateFile = (pid: number): string => path.join(agentSessionsDir(), `${pid}.json`);
+
+/** Tells what the list shows of the session, in place of what it told before. */
+export async function tellAgentSession(state: AgentSessionState): Promise<void> {
+	await fs.mkdir(agentSessionsDir(), { recursive: true, mode: 0o700 });
+	const next = `${stateFile(state.pid)}.next`;
+	await fs.writeFile(next, JSON.stringify(state), { mode: 0o600 });
+	await fs.rename(next, stateFile(state.pid));
+}
+
+/** The session ended: nothing of it stays listed. */
+export async function forgetAgentSession(pid: number): Promise<void> {
+	await fs.rm(stateFile(pid), { force: true });
+}
+
+function readState(json: string): AgentSessionState | undefined {
+	const state: unknown = JSON.parse(json);
+	return isRecord(state) && typeof state.pid === "number" && typeof state.agent === "string" && Array.isArray(state.agents)
+		? (state as unknown as AgentSessionState)
+		: undefined;
+}
+
+/** What each agent session told last, by process; of one that ended too. */
+export async function agentSessions(): Promise<AgentSessionState[]> {
+	let names: string[];
+	try {
+		names = await fs.readdir(agentSessionsDir());
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const states = names.filter(name => name.endsWith(".json")).map(async name => {
+		try {
+			return readState(await fs.readFile(path.join(agentSessionsDir(), name), "utf8"));
+		} catch (error) {
+			// It ended between the two readings.
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+	});
+	return (await Promise.all(states)).filter(state => state !== undefined).sort((a, b) => a.pid - b.pid);
+}

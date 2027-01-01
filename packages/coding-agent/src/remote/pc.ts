@@ -18,7 +18,7 @@ import { tmuxWorkspace } from "../home/tmux";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { listRecentProjects, listRecentSessions, sessionDisplayName } from "../session/session-listing";
 import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
-import { resolveRestartCmd } from "../subprocess/worker-client";
+import { resolveExecutablePath, resolveRestartCmd } from "../subprocess/worker-client";
 import type { AgyAccounts } from "./agy";
 
 const REPORT_TIMEOUT_MS = 60_000;
@@ -234,10 +234,14 @@ export async function recentWork(): Promise<RecentWork> {
  * Start a terminal session in `cwd`, or resume `sessionId` there: its pid, and its window in tmux, where it needs no
  * screen, outlives this service, and opens on the PC as Home opens any terminal.
  */
-export async function startSession(cwd: string, sessionId?: string): Promise<{ pid: number; window: string }> {
-	// Named, since a launcher called `omoi` opens Home when it is given nothing.
-	const session = [...resolveRestartCmd(), "launch", ...(sessionId ? ["--resume", sessionId] : [])];
-	const { id, pid } = await tmuxWorkspace().start(cwd, session);
+export async function startSession(
+	cwd: string,
+	{ sessionId, agent }: { sessionId?: string; agent?: string } = {},
+): Promise<{ pid: number; window: string }> {
+	// Named, since a launcher called `omoi` opens Home when it is given nothing. Another agent runs from the program of
+	// this service, whatever `omp` is beside it.
+	const session = agent ? [resolveExecutablePath(), "agent-session", agent] : [...resolveRestartCmd(), "launch"];
+	const { id, pid } = await tmuxWorkspace().start(cwd, [...session, ...(sessionId ? ["--resume", sessionId] : [])]);
 	return { pid, window: id };
 }
 

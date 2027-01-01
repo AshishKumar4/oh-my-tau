@@ -504,8 +504,8 @@ impl Window {
 	}
 
 	fn start_session(self: &Rc<Self>, part: &Rc<Part>, showed: Option<String>, start: new::Start) {
-		let new::Start { computer, cwd, session_id, .. } = start;
-		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id });
+		let new::Start { computer, cwd, session_id, agent, .. } = start;
+		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id, agent });
 		let (weak, part) = (Rc::downgrade(self), Rc::downgrade(part));
 		glib::spawn_future_local(async move {
 			let started = call.await;

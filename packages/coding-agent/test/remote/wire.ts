@@ -10,6 +10,7 @@ import { quotePosixArgument } from "../../src/utils/shell-quote";
 import { labEnv, socketOf } from "../home/lab-env";
 import { sizedSession } from "../home/sized-session";
 import { ServerWatch } from "../home/server-watch";
+import { sessionEndpoint } from "../../src/remote/session-endpoint";
 
 export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
 
@@ -17,6 +18,7 @@ export const CLI = path.join(import.meta.dir, "..", "..", "src", "cli.ts");
 export function linkTo(pid: number): SessionWatch {
 	const link: SessionWatch = new SessionWatch(
 		pid,
+		sessionEndpoint(pid),
 		() => {},
 		() => void setTimeout(() => link.retry(), 20).unref(),
 		async () => 0,

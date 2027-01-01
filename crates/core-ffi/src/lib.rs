@@ -1075,6 +1075,19 @@ pub fn quick_starts(recent: Vec<u8>, most: u32) -> Result<Vec<QuickStart>, Frame
 		.collect())
 }
 
+/// The sign of an agent that is not Omoi Agent, and the place of its color among the tints of a theme.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AgentMark {
+	pub sign: String,
+	pub tint: u32,
+}
+
+#[uniffi::export]
+pub fn agent_mark(agent: String) -> AgentMark {
+	let (sign, tint) = omoi_core::list::agent_mark(&agent);
+	AgentMark { sign, tint: tint as u32 }
+}
+
 /// The list of every computer given, in the one order of every client (crates/core list.rs); bytes that hold no list
 /// say why.
 #[uniffi::export]

@@ -25,6 +25,9 @@ pub struct Agent {
 #[serde(rename_all = "camelCase")]
 pub struct HubSession {
 	pub pid: i64,
+	/// The agent it runs, such as `codex`; none for Omoi Agent.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub session_id: Option<String>,
 	/// What the owner calls it: the name of its tmux window.
@@ -306,7 +309,12 @@ pub enum Request {
 		cwd: String,
 		#[serde(skip_serializing_if = "Option::is_none")]
 		session_id: Option<String>,
+		/// The agent to run there; none for Omoi Agent.
+		#[serde(skip_serializing_if = "Option::is_none")]
+		agent: Option<String>,
 	},
+	/// The agents this computer can start ([`AgentOffer`]s).
+	Agents,
 	/// Ends it only while it still shows that conversation.
 	End {
 		pid: i64,
@@ -417,9 +425,22 @@ pub struct RecentProject {
 #[serde(rename_all = "camelCase")]
 pub struct SavedSession {
 	pub session_id: String,
+	/// The agent whose conversation it is; none for Omoi Agent.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<String>,
 	pub title: String,
 	pub cwd: String,
 	pub at: f64,
+}
+
+/// An agent this computer can start beside Omoi Agent, or why it cannot now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOffer {
+	pub id: String,
+	pub name: String,
+	/// Why it cannot start now, and what to do about it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -476,6 +497,8 @@ mod tests {
 		let end = serde_json::to_value(Request::End { pid: 3, session_id: Some("s".into()) }).unwrap();
 		assert_eq!(end, serde_json::json!({"op": "end", "pid": 3, "sessionId": "s"}));
 		assert_eq!(serde_json::to_value(Request::Recent).unwrap(), serde_json::json!({"op": "recent"}));
+		let codex = serde_json::to_value(Request::Start { cwd: "/a".into(), session_id: None, agent: Some("codex".into()) }).unwrap();
+		assert_eq!(codex, serde_json::json!({"op": "start", "cwd": "/a", "agent": "codex"}));
 		// What is closed or run is named with its process, as it was shown.
 		let pane = PaneRef { id: "d.1@0%1".into(), pid: 42 };
 		let close = serde_json::to_value(Request::Terminal(TerminalAct::Close { terminal: "d.1@0".into(), panes: vec![pane.clone()] })).unwrap();
