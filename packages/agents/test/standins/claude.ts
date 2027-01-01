@@ -209,6 +209,7 @@ function result(fields: { subtype?: string; isError?: boolean; text?: string; te
 }
 
 async function runTurn(text: string, uuid: string | undefined, content: unknown) {
+	const earlier = last;
 	taken = uuid ? [uuid] : [];
 	// Kept as it came: words, pictures or both.
 	save({ type: "user", uuid: uuid ?? crypto.randomUUID(), message: { role: "user", content } });
@@ -456,6 +457,11 @@ async function runTurn(text: string, uuid: string | undefined, content: unknown)
 			return;
 		}
 		case "compact": {
+			// As Claude: a conversation with nothing before the command has nothing to compact.
+			if (earlier === null) {
+				result({ isError: true, text: "Not enough messages to compact." });
+				return;
+			}
 			write({ type: "system", subtype: "status", status: "compacting", ...common() });
 			write({
 				type: "system",

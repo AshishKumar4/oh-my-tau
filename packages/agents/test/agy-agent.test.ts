@@ -190,7 +190,7 @@ describe("agy as an agent over ACP", () => {
 		await first.turn();
 		await first.agent.prompt({ id: "2", text: "two" });
 		await first.turn();
-		const copy = await first.agent.fork(undefined);
+		const copy = await first.agent.fork(id);
 		await first.agent.close();
 
 		const again = await start(dir);

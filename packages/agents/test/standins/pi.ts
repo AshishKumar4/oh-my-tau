@@ -408,9 +408,19 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type);
 				break;
 			case "compact":
+				// As pi: nothing to compact in a conversation without a message.
+				if (session.users.length === 0) {
+					write({ id, type: "response", command: command.type, success: false, error: "Nothing to compact" });
+					break;
+				}
 				write({ type: "compaction_start", reason: "manual" });
-				write({ type: "compaction_end", reason: "manual", result: { summary: "short" }, aborted: false });
-				respond(id, command.type, { summary: "short" });
+				write({
+					type: "compaction_end",
+					reason: "manual",
+					result: { summary: "short", tokensBefore: 4200 },
+					aborted: false,
+				});
+				respond(id, command.type, { summary: "short", tokensBefore: 4200 });
 				break;
 			case "fork":
 			case "clone": {

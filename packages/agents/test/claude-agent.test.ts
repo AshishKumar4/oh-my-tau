@@ -253,10 +253,25 @@ describe("Claude Code as an agent", () => {
 			),
 		).toEqual([
 			{ type: "compaction", phase: "start" },
-			{ type: "compaction", phase: "end" },
+			// Claude tells the context it held before.
+			{ type: "compaction", phase: "end", tokensBefore: 150000 },
 			{ type: "usage", contextTokens: 9000 },
 		]);
 		await run.agent.close();
+
+		// Nothing to compact: the compaction asked for ends all the same, failed.
+		const empty = await start(dir, { account: "ada@example.com" });
+		await empty.agent.open(undefined, ASK);
+		await empty.agent.compact();
+		await empty.next(
+			(event): event is Extract<AgentEvent, { type: "compaction" }> =>
+				event.type === "compaction" && event.phase === "end",
+		);
+		expect(empty.events.filter(event => event.type === "compaction")).toEqual([
+			{ type: "compaction", phase: "start" },
+			{ type: "compaction", phase: "end", failed: "Not enough messages to compact." },
+		]);
+		await empty.agent.close();
 
 		await using signedOutDir = await TempDir.create("@claude-agent-");
 		const signedOut = await start(signedOutDir);
@@ -301,7 +316,7 @@ describe("Claude Code as an agent", () => {
 		// A copy up to the first turn; the conversation itself goes back to it.
 		const firstTurn = first.events.find(event => event.type === "turn_start");
 		if (firstTurn?.type !== "turn_start") throw new Error("No first turn");
-		const copy = await again.agent.fork(firstTurn.turn);
+		const copy = await again.agent.fork(id, firstTurn.turn);
 		await again.agent.rewind(firstTurn.turn);
 		await again.agent.prompt({ id: "4", text: "four" });
 		await again.turn();
@@ -323,7 +338,7 @@ describe("Claude Code as an agent", () => {
 	it("copies a conversation up to a turn with the steer that went into it", async () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		const run = await start(dir, { account: "ada@example.com" });
-		await run.agent.open(undefined, ASK);
+		const { id } = await run.agent.open(undefined, ASK);
 		await run.agent.prompt({ id: "1", text: "wait" });
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
 		await run.turn();
@@ -331,7 +346,7 @@ describe("Claude Code as an agent", () => {
 		await run.turn();
 		const first = run.events.find(event => event.type === "turn_start");
 		if (first?.type !== "turn_start") throw new Error("No first turn");
-		const copy = await run.agent.fork(first.turn);
+		const copy = await run.agent.fork(id, first.turn);
 		await run.agent.close();
 
 		const forked = await start(dir, { account: "ada@example.com" });

@@ -207,6 +207,8 @@ class ClaudeAgent implements Agent {
 	/** Replies whose text and thinking came as deltas: their assistant messages repeat them. */
 	readonly #streamed = new Set<string>();
 	#compacting = false;
+	/** A compaction ended during the command's quiet turn. */
+	#compacted = false;
 	/** Claude tells its cost as a running total of the process. */
 	#costSoFar = 0;
 	#model: string | undefined;
@@ -346,11 +348,13 @@ class ClaudeAgent implements Agent {
 		}
 	}
 
-	async fork(turn: string | undefined): Promise<string> {
-		const from = this.#conversationId();
+	async fork(conversation: string, turn?: string): Promise<string> {
+		const from = conversation;
 		const id = crypto.randomUUID();
+		// The steers this agent saw taken are known of the conversation it has open.
+		const steered = conversation === this.#conversation ? this.#steered : new Set<string>();
 		const at = turn
-			? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn, this.#steered)
+			? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn, steered)
 			: undefined;
 		await this.#keep({ resume: from, fork: true, sessionId: id, ...(at && { resumeAt: at }) });
 		if ((await readConversation(this.#configDir, this.#start.cwd, id)).length === 0) {
@@ -662,6 +666,15 @@ class ClaudeAgent implements Agent {
 				if (this.#turn?.quiet) {
 					this.#costSoFar = message.total_cost_usd ?? this.#costSoFar;
 					this.#turn = undefined;
+					// The compaction asked for ends, told even when Claude did none (nothing to compact).
+					if (!this.#compacted) {
+						const why =
+							message.errors?.join("\n") || message.result || "Claude Code did not compact the conversation";
+						if (!this.#compacting) this.#emit({ type: "compaction", phase: "start" });
+						this.#compacting = false;
+						this.#emit({ type: "compaction", phase: "end", failed: why });
+					}
+					this.#compacted = false;
 					return;
 				}
 				const window = this.#model ? message.modelUsage?.[this.#model]?.contextWindow : undefined;
@@ -757,20 +770,19 @@ class ClaudeAgent implements Agent {
 					this.#emit({ type: "compaction", phase: "start" });
 				} else if (message.compact_result && this.#compacting) {
 					this.#compacting = false;
-					this.#emit({ type: "compaction", phase: "end" });
-					if (message.compact_result === "failed") {
-						this.#emit({
-							type: "notice",
-							level: "warning",
-							message: message.compact_error ?? "Compaction failed",
-						});
-					}
+					this.#compacted = true;
+					this.#emit({
+						type: "compaction",
+						phase: "end",
+						...(message.compact_result === "failed" && { failed: message.compact_error ?? "Compaction failed" }),
+					});
 				}
 				return;
 			case "compact_boundary":
 				if (!this.#compacting) this.#emit({ type: "compaction", phase: "start" });
 				this.#compacting = false;
-				this.#emit({ type: "compaction", phase: "end" });
+				this.#compacted = true;
+				this.#emit({ type: "compaction", phase: "end", tokensBefore: message.compact_metadata.pre_tokens });
 				if (message.compact_metadata.post_tokens !== undefined) {
 					this.#emit({ type: "usage", contextTokens: message.compact_metadata.post_tokens });
 				}

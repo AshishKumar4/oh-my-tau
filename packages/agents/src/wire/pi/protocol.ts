@@ -68,6 +68,7 @@ const toolEnd = type({
 const compactionStart = type({ type: "'compaction_start' | 'auto_compaction_start' | 'manual_compaction_start'" });
 const compactionEnd = type({
 	type: "'compaction_end' | 'auto_compaction_end' | 'manual_compaction_end'",
+	"result?": { "summary?": "string", "tokensBefore?": "number" },
 	"aborted?": "boolean",
 	"errorMessage?": "string",
 });

@@ -232,6 +232,8 @@ class RpcAgent implements Agent {
 	readonly #steered = new Set<number>();
 	/** Settings given during a turn, for the next one. */
 	#next: AgentSettings | undefined;
+	/** A compaction told begun and not ended. */
+	#compacting = false;
 	/** A prompt being prepared (its settings, its account) before it goes to the program; a stop marks it. */
 	#preparing: { stopped: boolean } | undefined;
 	/** The token asked for while a turn or the conversation is prepared: one ask each, the session's pick. */
@@ -491,16 +493,28 @@ class RpcAgent implements Agent {
 	}
 
 	async compact(): Promise<void> {
-		await this.#open().request({ type: "compact" });
+		try {
+			await this.#open().request({ type: "compact" });
+		} catch (error) {
+			// It could not compact (nothing to compact): the compaction asked for ends, failed.
+			await this.#work;
+			if (!this.#compacting) this.#emit({ type: "compaction", phase: "start" });
+			this.#compacting = false;
+			this.#emit({
+				type: "compaction",
+				phase: "end",
+				failed: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
-	async fork(turn: string | undefined): Promise<string> {
-		const conversation = this.#conversation;
-		if (!conversation) throw new Error("No conversation is open");
-		// A fork moves the process it runs in onto the copy: a second one does it, and this one stays.
+	async fork(conversation: string, turn?: string): Promise<string> {
+		// A fork moves the process it runs in onto the copy: a second one does it, and this one stays as it was.
 		const copy = this.#run(this.#spec.resume(conversation), false);
+		// The steers this agent saw taken are known of the conversation it has open.
+		const steered = conversation === this.#conversation ? this.#steered : new Set<number>();
 		try {
-			const next = turn === undefined ? undefined : await this.#nextTurn(copy, turn);
+			const next = turn === undefined ? undefined : await this.#nextTurn(copy, turn, steered);
 			if (!next) await copy.request({ type: this.#spec.copyWhole });
 			else if (this.#spec.forkCuts === "before") await copy.request({ type: "fork", entryId: next.entry });
 			else if (next.parent) await copy.request({ type: "fork", entryId: next.parent });
@@ -514,7 +528,7 @@ class RpcAgent implements Agent {
 	async rewind(turn: string): Promise<void> {
 		if (!this.#spec.capabilities.rewind) throw new Error(`${this.#spec.name} cannot go back to a turn in place`);
 		const client = this.#open();
-		const next = await this.#nextTurn(client, turn);
+		const next = await this.#nextTurn(client, turn, this.#steered);
 		if (!next) return;
 		// Going to a message of the user leaves the conversation where it was before it: at the end of `turn`.
 		await client.request({ type: "navigate_tree", entryId: next.entry });
@@ -527,12 +541,16 @@ class RpcAgent implements Agent {
 	 * A message taken as a steer belongs to its turn. Which ones were is known while this agent runs; of a conversation
 	 * it went on with, each message before counts as a turn's.
 	 */
-	async #nextTurn(client: PiClient, turn: string): Promise<({ number: number } & BranchInput) | undefined> {
+	async #nextTurn(
+		client: PiClient,
+		turn: string,
+		steered: ReadonlySet<number>,
+	): Promise<({ number: number } & BranchInput) | undefined> {
 		if (!/^\d+$/.test(turn)) throw new Error(`${this.#spec.name}'s conversation holds no message of that turn`);
 		const { inputs } = await this.#branch(client);
 		for (let number = Number(turn) + 1; number <= inputs.length; number++) {
 			const input = inputs[number - 1];
-			if (input && !this.#steered.has(number)) return { number, ...input };
+			if (input && !steered.has(number)) return { number, ...input };
 		}
 		return undefined;
 	}
@@ -760,14 +778,24 @@ class RpcAgent implements Agent {
 			case "compaction_start":
 			case "auto_compaction_start":
 			case "manual_compaction_start":
+				this.#compacting = true;
 				this.#emit({ type: "compaction", phase: "start" });
 				return;
 			case "compaction_end":
 			case "auto_compaction_end":
-			case "manual_compaction_end":
-				this.#emit({ type: "compaction", phase: "end" });
-				if (event.errorMessage) this.#emit({ type: "notice", level: "warning", message: event.errorMessage });
+			case "manual_compaction_end": {
+				this.#compacting = false;
+				const failed =
+					event.errorMessage ?? (event.aborted ? `${this.#spec.name} stopped the compaction` : undefined);
+				this.#emit({
+					type: "compaction",
+					phase: "end",
+					...(event.result?.summary && { summary: event.result.summary }),
+					...(event.result?.tokensBefore !== undefined && { tokensBefore: event.result.tokensBefore }),
+					...(failed && { failed }),
+				});
 				return;
+			}
 			case "auto_retry_start":
 				this.#emit({
 					type: "retry",
