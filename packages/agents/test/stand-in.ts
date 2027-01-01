@@ -160,6 +160,7 @@ export class StandInStore {
 							type: "user_message",
 							text: input.text,
 							entry: told.turns[index],
+							...(told.origins?.[index] !== undefined && { origin: told.origins[index] }),
 							...(keepsIds && input.id !== undefined && { id: input.id }),
 						},
 					};
@@ -218,7 +219,11 @@ export class StandInStore {
 	}
 
 	/** A new conversation holding what `conversation` holds. */
-	copy(conversation: string): string {
+	/**
+	 * A new conversation holding what `conversation` holds; `anew`: each record of the copy is a new one, naming the
+	 * one it was copied from, as Claude Code copies.
+	 */
+	copy(conversation: string, anew = false): string {
 		const held = this.held(conversation);
 		if (!held) throw new Error(`No conversation ${conversation}`);
 		const copy = this.create();
@@ -227,7 +232,8 @@ export class StandInStore {
 		this.#told.set(copy, {
 			answers: { ...told.answers },
 			times: { ...told.times },
-			turns: [...told.turns],
+			turns: anew ? told.turns.map(() => crypto.randomUUID()) : [...told.turns],
+			...(anew && { origins: [...told.turns] }),
 			running: [...told.running],
 		});
 		this.#save();
@@ -253,6 +259,8 @@ interface Told {
 	times: Record<number, number>;
 	/** Each turn's id: where the history stands once it ended. */
 	turns: string[];
+	/** In a copy made anew, the turn each was copied from. */
+	origins?: string[];
 	running: number[];
 }
 
@@ -302,6 +310,8 @@ export interface StandInOptions {
 	onHung?: (input: AgentInput) => void;
 	/** Its copy of a conversation never ends, as one the process is stopped in. */
 	forkHangs?: boolean;
+	/** Its copy of a conversation names each record anew, as Claude Code's does. */
+	copiesAnew?: boolean;
 }
 
 export class StandIn implements Agent {
@@ -511,7 +521,7 @@ export class StandIn implements Agent {
 	async fork(conversation: string): Promise<string> {
 		if (!this.capabilities.fork) throw new Error("The stand-in cannot copy a conversation");
 		if (this.#options.forkHangs) return new Promise<never>(() => {});
-		return this.#store.copy(conversation);
+		return this.#store.copy(conversation, this.#options.copiesAnew);
 	}
 
 	rewind(): Promise<void> {

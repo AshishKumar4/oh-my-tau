@@ -63,6 +63,8 @@ export type LineRecord =
 			readonly op: "took";
 			readonly id?: string;
 			readonly entry?: string;
+			/** The record `entry` is a copy of: the same input, in a conversation copied from another. */
+			readonly origin?: string;
 			readonly position?: number;
 			readonly text?: string;
 			readonly images?: number;
@@ -152,7 +154,8 @@ export function agreed(branch: readonly SessionEntry[]): Agreed {
 		if (record?.op !== "took") continue;
 		if (record.id !== undefined) ids.add(record.id);
 		if (record.entry !== undefined) entries.add(record.entry);
-		if (record.entry !== undefined && record.id !== undefined) byEntry.set(record.entry, record.id);
+		const owner = record.id ?? (record.origin === undefined ? undefined : byEntry.get(record.origin));
+		if (record.entry !== undefined && owner !== undefined) byEntry.set(record.entry, owner);
 		if (record.position !== undefined) position = Math.max(position ?? record.position, record.position);
 		if (record.id === undefined) continue;
 		if (record.text !== undefined && record.position === undefined && record.entry === undefined) {
@@ -230,6 +233,7 @@ export class Comparison {
 		if (placed) return { placed: placed.id, ...at };
 		const known =
 			(input.entry !== undefined && record.entries.has(input.entry)) ||
+			(input.origin !== undefined && record.entries.has(input.origin)) ||
 			(input.id !== undefined && record.ids.has(input.id));
 		if (known) return { known: true, ...at };
 		// Two ids that differ are two inputs; else only the words can tell.
@@ -298,6 +302,8 @@ export function since(branch: readonly SessionEntry[], conversation: string, rec
 			continue;
 		}
 		const took = tookOf(entry);
+		// A copy's record of an input the transcript named already: the same input.
+		if (took?.origin !== undefined) continue;
 		if (took?.entry !== undefined) {
 			// Its record in the program's conversation is known: the one of this id, else the typed one just before.
 			const index =
@@ -456,6 +462,7 @@ function lineRecord(data: unknown): LineRecord | undefined {
 			op: "took",
 			...(typeof data.id === "string" && { id: data.id }),
 			...(typeof data.entry === "string" && { entry: data.entry }),
+			...(typeof data.origin === "string" && { origin: data.origin }),
 			...(typeof data.position === "number" && { position: data.position }),
 			...(typeof data.text === "string" && { text: data.text }),
 			...(typeof data.images === "number" && { images: data.images }),

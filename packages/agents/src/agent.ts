@@ -125,6 +125,8 @@ export interface HeldInput {
 	 * Stable across readings: one typed again after the user went back is another entry.
 	 */
 	readonly entry?: string;
+	/** The record `entry` was copied from, where the program made the conversation as a copy of another. */
+	readonly origin?: string;
 	/** Its words; empty for pictures alone. */
 	readonly text: string;
 	/** How many pictures it carries, where it carries any. */
@@ -308,6 +310,8 @@ export type AgentEvent =
 			readonly id?: string;
 			/** Read back: its record in the program's saved conversation (see {@link HeldInput.entry}). */
 			readonly entry?: string;
+			/** Read back: the record it was copied from (see {@link HeldInput.origin}). */
+			readonly origin?: string;
 	  }
 	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
 	| ({ readonly type: "thinking"; readonly delta: string } & OfSubagent)
