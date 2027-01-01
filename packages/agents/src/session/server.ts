@@ -2,21 +2,16 @@
  * Serves an agent's session on its own socket, as omp's terminal sessions serve theirs, and tells the service where it
  * is and what it does by a state file beside the socket. It joins no room: nothing of it reaches Omoi Agent sessions.
  */
-import { IpcServer } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ToldAgentSession } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import type { Question } from "../agent";
 import { SessionClient } from "./client";
 import { permissionAnswer, permissionChoice, questionAnswers, questionForm } from "./dialogs";
+import { Door, type SessionPlace } from "./door";
 import type { Dialogs, PermissionAsk, Session } from "./session";
 
-/** Where the session is found: its socket, and its state file, written whole at each change and gone when it ends. */
-export interface SessionPlace {
-	readonly endpoint: string;
-	tell(state: ToldAgentSession): Promise<void>;
-	forget(): Promise<void>;
-}
+export type { SessionPlace } from "./door";
 
 /** Times one client is asked: again after an answer that does not fit, but not without end. */
 const MAX_ASKS = 3;
@@ -33,7 +28,7 @@ export class SessionServer implements Dialogs {
 	/** Shows each open dialog on a client that connects while it is open. */
 	readonly #dialogs = new Set<(client: SessionClient) => void>();
 	#session: Session | undefined;
-	#server: IpcServer | undefined;
+	#door: Door | undefined;
 	#telling: NodeJS.Timeout | undefined;
 	#told: Promise<void> = Promise.resolve();
 	#lastActivity = Date.now();
@@ -46,10 +41,15 @@ export class SessionServer implements Dialogs {
 		this.#project = project;
 	}
 
-	/** Serves `session`: accepts clients and tells its state from now on. */
-	async start(session: Session): Promise<void> {
+	/**
+	 * Serves `session`: accepts clients and tells its state from now on, at the door the process opened already where
+	 * it did (see {@link Door}).
+	 */
+	async start(session: Session, door?: Door): Promise<void> {
 		this.#session = session;
-		const server = await IpcServer.listen(this.#place.endpoint, { framing: "raw" }, connection => {
+		const opened = door ?? (await Door.open(this.#place));
+		this.#door = opened;
+		opened.serve(connection => {
 			if (this.#stopped) return connection.destroy();
 			const client = new SessionClient(session, this.#name, connection, () => this.#clients.delete(client));
 			this.#clients.add(client);
@@ -57,7 +57,6 @@ export class SessionServer implements Dialogs {
 			// An answer nobody gave is asked again of whoever comes.
 			session.askDoubts();
 		});
-		this.#server = server;
 		const later = () => this.#tellLater();
 		session.subscribe(event => {
 			if (event.type === "agent_start" || event.type === "agent_end") {
@@ -74,7 +73,7 @@ export class SessionServer implements Dialogs {
 		this.#stopped = true;
 		clearTimeout(this.#telling);
 		for (const client of this.#clients) client.close();
-		await this.#server?.close();
+		await this.#door?.close();
 		await this.#told;
 		await this.#place.forget();
 	}
