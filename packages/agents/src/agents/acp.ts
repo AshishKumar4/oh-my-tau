@@ -498,11 +498,14 @@ class AcpAgent implements Agent {
 	}
 
 	async #update({ update }: SessionNotification): Promise<void> {
-		if (this.#loading) {
+		// A conversation loading replays its turns; what it tells of the session itself (its commands, settings, title)
+		// stands as told.
+		const turns = Object.hasOwn(TURN_UPDATES, update.sessionUpdate);
+		if (this.#loading && turns) {
 			this.#load(update);
 			return;
 		}
-		if (Object.hasOwn(TURN_UPDATES, update.sessionUpdate)) this.#begin();
+		if (turns) this.#begin();
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 				if (update.content.type === "text" && update.content.text) {
@@ -546,6 +549,7 @@ class AcpAgent implements Agent {
 				return;
 			case "available_commands_update":
 				this.#commands = update.availableCommands;
+				this.#emit({ type: "commands" });
 				return;
 			case "session_info_update":
 				if (update.title) this.#emit({ type: "title", title: update.title });

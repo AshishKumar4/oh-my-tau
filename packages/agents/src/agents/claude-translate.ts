@@ -8,6 +8,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentEvent, AgentToolCall, FileChange, TodoItem, TurnEndReason } from "../agent";
 import { sessionPath, unifiedDiff } from "../diff";
+import { mcpToolName } from "../mcp";
 import { textBlock, thinkingBlock, toolResultBlock, toolUseBlock } from "../wire/claude/protocol";
 import { branchOf, jsonRecords, type Link, type Step, type TimedEvent, TurnEnds, WentBack } from "../history";
 import { INTERRUPT_MARKERS, typedMessage } from "./claude-transcript";
@@ -115,6 +116,9 @@ export function ompTool(name: string, input: Record<string, unknown>): AgentTool
 			break;
 		}
 	}
+	// Claude names an MCP server's tool `mcp__<server>__<tool>`.
+	const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
+	if (mcp?.[1] && mcp[2]) return { tool: mcpToolName(mcp[1], mcp[2]), args: input };
 	return { tool: name, args: input };
 }
 

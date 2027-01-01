@@ -197,6 +197,10 @@ describe("agy as an agent over ACP", () => {
 		const resumed = await again.agent.open(id, ASK);
 		expect(resumed.inputs).toEqual([{ text: "one" }, { text: "two" }]);
 		expect(again.events.some(event => event.type === "text")).toBe(false);
+		// Its commands and title, told while it loaded, stand.
+		expect(again.events).toContainEqual({ type: "commands" });
+		expect(again.events).toContainEqual({ type: "title", title: "A stand-in's conversation" });
+		expect(await again.agent.commands()).toEqual([{ name: "review", description: "Review the changes" }]);
 		await again.agent.prompt({ id: "3", text: "three" });
 		expect(text(await again.turn())).toBe("Echo: three");
 		expect((await again.agent.open(copy, ASK)).inputs).toEqual([{ text: "one" }, { text: "two" }]);

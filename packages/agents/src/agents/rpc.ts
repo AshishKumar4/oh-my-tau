@@ -16,6 +16,7 @@ import type {
 	AgentSettings,
 	AgentStart,
 	AgentToolCall,
+	TodoItem,
 	TurnEndReason,
 } from "../agent";
 import { sessionPath } from "../diff";
@@ -105,6 +106,32 @@ export function rpcAgent(spec: RpcAgentSpec, start: AgentStart, program: string)
 }
 
 const patched = type({ patch: "string" });
+/** What omp's web search found. */
+const searched = type({ response: { sources: type({ title: "string", url: "string" }).array() } });
+/** omp's to-do list, whole, as its `todo` tool (`todo_write` before) tells it after a change. */
+const todoPhases = type({
+	phases: type({ tasks: type({ content: "string", status: "string" }).array() }).array(),
+	"op?": "string",
+});
+const TODO_STATUSES: Record<string, TodoItem["status"]> = {
+	pending: "pending",
+	in_progress: "in_progress",
+	completed: "completed",
+};
+
+/** omp's to-dos as a plan; a task it gave up is none of it. Undefined for a result that changed none. */
+function plan(tool: string, result: { details?: unknown }, isError: boolean): AgentEvent | undefined {
+	if (isError || (tool !== "todo" && tool !== "todo_write")) return undefined;
+	const phases = todoPhases(result.details);
+	if (phases instanceof type.errors || phases.op === "view") return undefined;
+	const todos = phases.phases.flatMap(phase =>
+		phase.tasks.flatMap(task => {
+			const status = TODO_STATUSES[task.status];
+			return status ? [{ text: task.content, status }] : [];
+		}),
+	);
+	return { type: "plan", todos };
+}
 
 function textOf(content: string | readonly unknown[] | undefined): string {
 	if (typeof content === "string") return content;
@@ -137,6 +164,7 @@ export function callEnd(
 	isError: boolean,
 ): AgentEvent {
 	const patch = patched(result.details);
+	const found = searched(result.details);
 	const file = path === undefined ? undefined : sessionPath(cwd, path);
 	return {
 		type: "tool_end",
@@ -145,6 +173,10 @@ export function callEnd(
 		isError,
 		...(file &&
 			!(patch instanceof type.errors) && { changes: [{ path: file, kind: "update" as const, diff: patch.patch }] }),
+		...(!(found instanceof type.errors) &&
+			found.response.sources.length > 0 && {
+				sources: found.response.sources.map(source => ({ title: source.title, url: source.url })),
+			}),
 	};
 }
 
@@ -243,6 +275,8 @@ class RpcAgent implements Agent {
 	#client: PiClient | undefined;
 	/** The accounts of Omoi Agent the process runs on; its own sign-in when undefined. */
 	#account: (RpcAccountRun & { tokens: ReadonlyMap<string, string> }) | undefined;
+	/** The conversation's name as last told. */
+	#title: string | undefined;
 	#conversation: string | undefined;
 	#turn: Turn | undefined;
 	/** The user's messages the conversation holds: a turn is named by the number of its first. */
@@ -371,6 +405,8 @@ class RpcAgent implements Agent {
 		this.#typed = branch.inputs.length;
 		this.#steered.clear();
 		const now = decode(piState, await client.request({ type: "get_state" }), "state");
+		this.#title = undefined;
+		this.#tellTitle(now.sessionName);
 		// A model it has no sign-in or key for is none: pi names such a one "unknown".
 		const { models } = decode(piModels, await client.request({ type: "get_available_models" }), "models");
 		const offers = (provider: string, id: string) =>
@@ -808,6 +844,8 @@ class RpcAgent implements Agent {
 				const path = this.#calls.get(event.toolCallId)?.path;
 				this.#calls.delete(event.toolCallId);
 				this.#emit(callEnd(this.#start.cwd, event.toolCallId, path, event.result ?? {}, event.isError ?? false));
+				const todos = plan(event.toolName, event.result ?? {}, event.isError ?? false);
+				if (todos) this.#emit(todos);
 				return;
 			}
 			case "compaction_start":
@@ -922,10 +960,10 @@ class RpcAgent implements Agent {
 					contextWindow: usage.contextWindow,
 				});
 			}
+			const state = decode(piState, await client.request({ type: "get_state" }), "state");
+			this.#tellTitle(state.sessionName);
 			// It wrote the turn's entries as they came: its file holds the whole turn now.
-			const file =
-				this.#spec.cursor && decode(piState, await client.request({ type: "get_state" }), "state").sessionFile;
-			if (file && this.#spec.cursor) cursor = await this.#spec.cursor(file);
+			if (state.sessionFile && this.#spec.cursor) cursor = await this.#spec.cursor(state.sessionFile);
 		} finally {
 			// The turn ends whatever the stats did. Steers it did not take answer no, once the agent holds none of them.
 			const left = this.#steers.splice(0);
@@ -936,6 +974,13 @@ class RpcAgent implements Agent {
 				this.#endTurn(turn.stopping ? "stopped" : (turn.reason ?? reason ?? "done"), error ?? turn.error, cursor);
 			}
 		}
+	}
+
+	/** Tells the conversation's name when it has one not told yet. */
+	#tellTitle(name: string | undefined): void {
+		if (name === undefined || name === this.#title) return;
+		this.#title = name;
+		this.#emit({ type: "title", title: name });
 	}
 
 	#endTurn(reason: TurnEndReason, error: string | undefined, cursor?: string): void {

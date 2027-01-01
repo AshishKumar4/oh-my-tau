@@ -29,6 +29,8 @@ interface Saved {
 	thinking: string;
 	/** pi's: the last entry of its session file. */
 	leaf?: string;
+	/** Its name: the user's, or the one omp gave it. */
+	name?: string;
 }
 
 /** pi's session file, as pi writes it: a header, then each message as it ended, on its branch. */
@@ -255,6 +257,47 @@ async function runPrompt(text: string, images: number, request: string | undefin
 					},
 				});
 				write({ type: "subagent_lifecycle", payload: { ...subagent, status: "completed" } });
+				// Its to-dos, a task given up among them, and a web search with what it found.
+				write({ type: "tool_execution_start", toolCallId: "t4", toolName: "todo", args: { op: "init" } });
+				write({
+					type: "tool_execution_end",
+					toolCallId: "t4",
+					toolName: "todo",
+					result: {
+						content: [{ type: "text", text: "3 tasks" }],
+						details: {
+							op: "init",
+							storage: "session",
+							phases: [
+								{
+									name: "Build",
+									tasks: [
+										{ content: "Read the code", status: "completed" },
+										{ content: "Fix the bug", status: "in_progress" },
+										{ content: "Rewrite it all", status: "abandoned" },
+									],
+								},
+								{ name: "Check", tasks: [{ content: "Run the tests", status: "pending" }] },
+							],
+						},
+					},
+					isError: false,
+				});
+				write({ type: "tool_execution_start", toolCallId: "t5", toolName: "web_search", args: { query: "bun" } });
+				write({
+					type: "tool_execution_end",
+					toolCallId: "t5",
+					toolName: "web_search",
+					result: {
+						content: [{ type: "text", text: "Bun is fast" }],
+						details: {
+							response: { provider: "exa", sources: [{ title: "Bun", url: "https://bun.sh", snippet: "x" }] },
+						},
+					},
+					isError: false,
+				});
+				// omp names the conversation after its first turn.
+				session.name ??= "Fix the bug";
 			}
 			say("Done.");
 			break;
@@ -338,6 +381,7 @@ process.stdin.on("data", chunk => {
 					thinkingLevel: session.thinking,
 					isStreaming: run !== undefined,
 					...(fs.existsSync(sessionFile(session.id)) && { sessionFile: sessionFile(session.id) }),
+					...(session.name && { sessionName: session.name }),
 				});
 				break;
 			case "set_model":

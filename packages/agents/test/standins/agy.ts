@@ -134,6 +134,12 @@ new AgentSideConnection(
 						messageId: `m${index}`,
 					});
 				}
+				// What it tells of the session itself comes while it loads, too.
+				await tell(sessionId, {
+					sessionUpdate: "available_commands_update",
+					availableCommands: [{ name: "review", description: "Review the changes", input: null }],
+				});
+				await tell(sessionId, { sessionUpdate: "session_info_update", title: "A stand-in's conversation" });
 				return { configOptions: saved.config, modes };
 			},
 			unstable_forkSession: ({ sessionId }) => {
