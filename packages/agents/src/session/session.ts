@@ -131,6 +131,8 @@ export class Session implements FollowedSession {
 	 * conversation in the program's own window.
 	 */
 	#idle = true;
+	/** Why the session can only be read: its program cannot go on with the conversation. */
+	#readOnly: string | undefined;
 	/** The program's conversation could not be read: nothing goes to it until it can (see {@link #unreadable}). */
 	#unread = false;
 	readonly #readPauses = new Pauses();
@@ -327,7 +329,8 @@ export class Session implements FollowedSession {
 			cwd: this.sessionManager.getCwd(),
 			settings: this.#settings,
 			models: this.#models,
-			capabilities: this.#capabilities,
+			// A session that can only be read offers nothing that writes.
+			capabilities: this.#readOnly === undefined ? this.#capabilities : undefined,
 			working: this.isWorking,
 			compacting: this.#compacting,
 			contextTokens: this.#contextTokens,
@@ -344,8 +347,9 @@ export class Session implements FollowedSession {
 	}
 
 	/** Takes a message into the line (see {@link Delivery.submit}); it is on disk when this settles. */
-	submit(submission: Submission): Promise<void> {
-		return this.#delivery.submit(submission);
+	async submit(submission: Submission): Promise<void> {
+		if (this.#readOnly !== undefined) throw new Error(this.#readOnly);
+		await this.#delivery.submit(submission);
 	}
 
 	/** Changes a waiting numbered message where it stands; false once the agent has it. */
@@ -473,6 +477,7 @@ export class Session implements FollowedSession {
 	/** The program, started and on the conversation; started again after it ended. */
 	#agent(): Promise<Agent> {
 		if (this.#program) return Promise.resolve(this.#program);
+		if (this.#readOnly !== undefined) return Promise.reject(new Error(this.#readOnly));
 		this.#starting ??= this.#open()
 			.catch(error => {
 				this.#fault(`${error instanceof Error ? error.message : String(error)}`);
@@ -494,6 +499,13 @@ export class Session implements FollowedSession {
 
 	async #open(): Promise<Agent> {
 		const program = await this.#options.start(event => this.#onEvent(program, event));
+		if (this.#conversation !== undefined && !program.capabilities.resume) {
+			// It cannot go on with the conversation it had: the session is there to be read, and takes no message.
+			this.#left.add(program);
+			await program.close();
+			this.#readOnly = `${program.name} cannot go on with a conversation it had before, so this session can be read but takes no more messages.`;
+			throw new Error(this.#readOnly);
+		}
 		let opened: AgentConversation;
 		try {
 			opened = await program.open(this.#conversation, this.#settings);

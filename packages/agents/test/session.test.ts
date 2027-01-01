@@ -563,6 +563,32 @@ describe("an agent's session", () => {
 		expect(running.agents.every(agent => agent.closed)).toBe(true);
 	});
 
+	it("can only be read where its program cannot go on with the conversation it had", async () => {
+		const store = new StandInStore();
+		const standIn = { capabilities: { resume: false } };
+		const first = await run({ store, standIn });
+		await first.client.call({ type: "prompt", message: "Once", submission: "m1" });
+		await first.client.next(entryOf("m1"));
+		first.agent().end();
+		const file = first.session.sessionManager.getSessionFile();
+		if (!file) throw new Error("The session keeps no file");
+		await first.session.sessionManager.flush();
+		for (const stop of stops.splice(0)) await stop();
+
+		const second = await run({ store, file, standIn });
+		await second.state(state => state.problem !== undefined);
+		const refused = await second.client.call({ type: "prompt", message: "Twice", submission: "m2" });
+		expect(refused.answer.success).toBe(false);
+		const status = await second.client.call({ type: "follow" });
+		expect(
+			isRecord(status.answer.data) && isRecord(status.answer.data.status) && status.answer.data.status.can,
+		).toEqual([]);
+		expect(second.agents.every(agent => agent.closed)).toBe(true);
+		expect(second.messages().filter(message => message.role === "user")).toEqual([
+			{ role: "user", text: "Once", submission: "m1" },
+		]);
+	});
+
 	it("stays readable with the reason when its program cannot start, and starts it with the next message", async () => {
 		const running = await run({ failures: ["Stand-in is not installed"] });
 		const { client } = running;
