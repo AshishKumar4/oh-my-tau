@@ -600,6 +600,11 @@ pub struct ConversationState {
 	pub can_remove_waiting: bool,
 	/// An unpin went out and neither the pins changed nor the session answered it: no other goes meanwhile.
 	pub is_unpinning: bool,
+	/// The agent was asked and has not begun to answer, and no step of its runs.
+	pub is_thinking: bool,
+	/// Our messages it has though the conversation does not show them yet, by number: they stand before its thinking,
+	/// and the others after it.
+	pub with_agent: Vec<String>,
 }
 
 impl From<conversation::State> for ConversationState {
@@ -616,6 +621,8 @@ impl From<conversation::State> for ConversationState {
 			can_edit_waiting: state.can_edit_waiting,
 			can_remove_waiting: state.can_remove_waiting,
 			is_unpinning: state.is_unpinning,
+			is_thinking: state.is_thinking,
+			with_agent: state.with_agent,
 		}
 	}
 }

@@ -211,6 +211,11 @@ pub struct State {
 	/// An unpin went out and neither the pins changed nor the session answered it: the places of the others may move,
 	/// so no other goes meanwhile.
 	pub is_unpinning: bool,
+	/// The agent was asked and has not begun to answer, and no step of its runs.
+	pub is_thinking: bool,
+	/// Our messages it has though the conversation does not show them yet, by number: it thinks about these, so they
+	/// stand before that, and the others, which wait until it is done, after it.
+	pub with_agent: Vec<String>,
 }
 
 /// What changed for the views, by kind: only this crosses to an app that keeps its own copy, never the whole
@@ -684,7 +689,31 @@ impl Conversation {
 			can_edit_waiting: self.edits_allowed,
 			can_remove_waiting: self.removes_allowed,
 			is_unpinning: self.is_unpinning(),
+			is_thinking: self.is_thinking(),
+			with_agent: self.with_agent(),
 		}
+	}
+
+	fn is_thinking(&self) -> bool {
+		let answers = self.reply.as_ref().is_some_and(|reply| !reply.blocks.is_empty());
+		let runs = self.turns.last().and_then(|turn| turn.steps().last()).is_some_and(|step| step.result.is_none());
+		self.is_working() && !answers && !runs
+	}
+
+	fn with_agent(&self) -> Vec<String> {
+		if !self.is_working() {
+			return Vec::new();
+		}
+		let in_line = |message: &Pending| self.status.waiting.iter().flatten().any(|item| item.submission.as_deref() == Some(&message.id));
+		let here: Vec<&Pending> = self.outbox.iter().filter(|message| message.sent && message.problem.is_none() && !message.in_doubt && !message.taken_back && !in_line(message)).collect();
+		// The computer that changes or takes back by number tells its whole line: what it took and is not in it, the agent has.
+		let has: Vec<String> = here.iter().filter(|message| message.taken && (self.edits_allowed || self.removes_allowed)).map(|message| message.id.clone()).collect();
+		if !has.is_empty() {
+			return has;
+		}
+		// Its last turn is over, and it works: for the first of them, though the computer did not tell of that one yet.
+		let is_over = self.turns.last().is_some_and(|turn| matches!(turn.work.iter().rfind(|work| !matches!(work, Work::Event(_))), Some(Work::Said { .. })));
+		here.first().filter(|_| is_over || self.turns.is_empty()).map(|message| message.id.clone()).into_iter().collect()
 	}
 
 	/// What the user pinned for the agents, in order; none in a session of an older omp.
