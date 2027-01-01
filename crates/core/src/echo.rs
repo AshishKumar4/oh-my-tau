@@ -198,7 +198,7 @@ impl Echo {
 		}
 		self.expire(now);
 		// The cursor went where no letter took it: the program is at something else, such as the next question.
-		let is_here = seen.is_visible && seen.line == self.line && if self.guesses.is_empty() { seen.column == self.cursor } else { seen.column <= self.start + self.guesses.len() };
+		let is_here = seen.is_visible && seen.line == self.line && if self.guesses.is_empty() { seen.column == self.cursor } else { (self.start..=self.start + self.guesses.len()).contains(&seen.column) };
 		if !is_here {
 			self.guesses.clear();
 			self.distrust();
@@ -467,6 +467,11 @@ mod tests {
 		assert_eq!(echo.ahead(320), Some(Ahead { line: 7, column: 4, text: "bc".into(), cursor: 6 }));
 		echo.stepped(seen(5, &stars), 620);
 		assert_eq!(echo.ahead(620), None, "it shows a star for the letter");
+		// Nor does a letter still on its way show once the cursor went back for something else.
+		echo.stepped(seen(5, &stars), 1_000);
+		echo.typed("no", seen(5, &stars), 1_010);
+		echo.stepped(seen(0, &[]), 1_400);
+		assert_eq!((echo.ahead(1_400), echo.line()), (None, None));
 		// In the middle of a line, or without a cursor, nothing is guessed.
 		echo.stepped(seen(5, &stars), 2_000);
 		echo.typed("x", seen(2, &stars), 2_010);
