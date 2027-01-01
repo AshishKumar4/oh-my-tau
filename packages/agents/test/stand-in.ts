@@ -275,6 +275,8 @@ export interface StandInOptions {
 	keepsNoIds?: boolean;
 	/** Settles when `open` may answer: the program is slow to open its conversation. */
 	opens?: Promise<void>;
+	/** `open` refuses, with this reason: the program cannot go on with a conversation. */
+	refusesOpen?: string;
 	/** Hears of each input a mishap left hanging. */
 	onHung?: (input: AgentInput) => void;
 	/** Its copy of a conversation never ends, as one the process is stopped in. */
@@ -336,6 +338,7 @@ export class StandIn implements Agent {
 
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.#options.opens;
+		if (this.#options.refusesOpen !== undefined) throw new Error(this.#options.refusesOpen);
 		const id = conversation !== undefined && this.#store.held(conversation) ? conversation : this.#store.create();
 		this.conversation = id;
 		const held = this.#store.held(id) ?? [];

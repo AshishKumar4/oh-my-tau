@@ -556,6 +556,13 @@ describe("an agent's session", () => {
 		expect(yolo.agent().answers).toEqual([{ request: "p2", reply: { type: "allow", always: false } }]);
 	});
 
+	it("ends a program that started but could not open the conversation, and tells why", async () => {
+		const running = await run({ standIn: { refusesOpen: "It loads no conversation again" } });
+		await running.state(state => state.problem !== undefined);
+		expect(running.agents.length).toBeGreaterThan(0);
+		expect(running.agents.every(agent => agent.closed)).toBe(true);
+	});
+
 	it("stays readable with the reason when its program cannot start, and starts it with the next message", async () => {
 		const running = await run({ failures: ["Stand-in is not installed"] });
 		const { client } = running;

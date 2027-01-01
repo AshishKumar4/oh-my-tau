@@ -493,10 +493,17 @@ export class Session implements FollowedSession {
 
 	async #open(): Promise<Agent> {
 		const program = await this.#options.start(event => this.#onEvent(program, event));
-		const opened = await program.open(this.#conversation, this.#settings);
-		if (this.#closed) {
-			await program.close();
-			throw new Error("The session ended");
+		let opened: AgentConversation;
+		try {
+			opened = await program.open(this.#conversation, this.#settings);
+			if (this.#closed) throw new Error("The session ended");
+		} catch (error) {
+			// A program that did not open the conversation runs on for nobody: it ends, and is heard no more.
+			this.#left.add(program);
+			await program.close().catch(closing => {
+				logger.warn("The agent did not close", { error: this.#redact(String(closing)) });
+			});
+			throw error;
 		}
 		this.#program = program;
 		this.#capabilities = program.capabilities;
