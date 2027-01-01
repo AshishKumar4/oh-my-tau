@@ -4,6 +4,7 @@
  * Codex from the stand-in's log.
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CodexAgent } from "../src/agents/codex";
@@ -137,6 +138,29 @@ describe("a Codex session", () => {
 		]);
 		// The reason stays in the chat, as a step of its own.
 		expect(second.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+	});
+
+	it("keeps its thread when Codex cannot read it for a moment", async () => {
+		const first = await codexSession();
+		await first.client.call({ type: "prompt", message: "hello", submission: "m1" });
+		await first.client.next(entry => entry.type === "entry" && JSON.stringify(entry.entry).includes("Done: hello"));
+		const thread = first.session.conversation;
+		const file = first.session.sessionManager.getSessionFile();
+		if (!file) throw new Error("The session keeps no file");
+		for (const stop of stops.splice(0)) await stop();
+
+		const busy = home.join("codex-home", "standin-resume-fails");
+		fs.writeFileSync(busy, "");
+		const second = await codexSession({ file });
+		// It does not start over: it tells why it cannot go on, and the next message tries the same thread again.
+		expect(second.session.problem).toBeDefined();
+		fs.rmSync(busy);
+		await second.client.call({ type: "prompt", message: "again", submission: "m2" });
+		await second.client.next(entry => entry.type === "entry" && JSON.stringify(entry.entry).includes("Done: again"));
+		expect(second.session.conversation).toBe(thread);
+		const log = await second.log();
+		expect(requestsOf(log, "thread/start")).toHaveLength(1);
+		expect(requestsOf(log, "turn/start").map(params => params.threadId)).toEqual([thread, thread]);
 	});
 
 	it("offers Codex's models and skills, compacts, and shows a file change with its diff", async () => {

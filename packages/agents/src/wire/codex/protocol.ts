@@ -18,6 +18,8 @@ const heldItem = type({ type: "string", "id?": "string", "clientId?": "string | 
 
 const turnItems = type({ id: "string", "items?": heldItem.array() });
 
+export const threadListResult = type({ data: type({ id: "string" }).array() });
+
 export const threadResult = type({
 	thread: { id: "string", "turns?": turnItems.array() },
 	"model?": "string",

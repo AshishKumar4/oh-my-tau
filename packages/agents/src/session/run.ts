@@ -20,8 +20,8 @@ import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { handover } from "../accounts/handover";
 import { knownAgent } from "../known";
-import { SessionServer } from "./server";
-import { Session } from "./session";
+import { type SessionPlace, SessionServer } from "./server";
+import { Session, type SessionOptions } from "./session";
 
 export interface AgentSessionArgs {
 	readonly agent: string;
@@ -46,40 +46,60 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 	const auth = await discoverSessionAuthStorage(undefined, { settings, cwd: sessionManager.getCwd() });
 	const accounts = handover(known.kind, auth, sessionManager.getSessionId());
 	const pid = process.pid;
-	const server = new SessionServer(
-		known.name,
-		{
+	const served = await serveSession({
+		name: known.name,
+		place: {
 			endpoint: agentSessionEndpoint(pid),
 			tell: state => tellAgentSession(state),
 			forget: () => forgetAgentSession(pid),
 		},
-		await canonicalProjectDir(sessionManager.getCwd()),
-	);
-	const session = new Session({
-		kind: known.kind,
-		sessionManager,
-		settings: { mode: { approval: cfgToolsApprovalMode.get(settings) === "yolo" ? "yolo" : "ask", plan: false } },
-		dialogs: server,
-		start: async onEvent => start({ cwd: sessionManager.getCwd(), onEvent, ...(await accounts.start()) }),
-		accounts,
+		session: {
+			kind: known.kind,
+			sessionManager,
+			settings: { mode: { approval: cfgToolsApprovalMode.get(settings) === "yolo" ? "yolo" : "ask", plan: false } },
+			start: async onEvent => start({ cwd: sessionManager.getCwd(), onEvent, ...(await accounts.start()) }),
+			accounts,
+		},
 	});
 	const stopped = Promise.withResolvers<void>();
 	postmortem.exitCleanlyOnStopSignals();
 	const stopCleanup = postmortem.register("agent-session", async () => {
-		await server.stop();
-		await session.close();
-		await sessionManager.close();
+		await served.stop();
 		auth.close();
 		stopped.resolve();
 	});
 	try {
-		// Served first: the session is there and readable while its program starts, and when it cannot.
-		await server.start(session);
-		await session.start();
 		await stopped.promise;
 	} finally {
 		stopCleanup();
 	}
+}
+
+/** A session as {@link serveSession} serves it; the server asks the user the agent's questions. */
+export interface ServedSession {
+	readonly name: string;
+	readonly place: SessionPlace;
+	readonly session: Omit<SessionOptions, "dialogs">;
+}
+
+/**
+ * Serves a session on its socket: at once, so that it is there and readable while it settles what a crash left and
+ * while its program starts, and when it cannot start. Clients are answered once it settled.
+ */
+export async function serveSession(served: ServedSession): Promise<{ session: Session; stop(): Promise<void> }> {
+	const { sessionManager } = served.session;
+	const server = new SessionServer(served.name, served.place, await canonicalProjectDir(sessionManager.getCwd()));
+	const session = new Session({ ...served.session, dialogs: server });
+	await server.start(session);
+	await session.start();
+	return {
+		session,
+		stop: async () => {
+			await server.stop();
+			await session.close();
+			await sessionManager.close();
+		},
+	};
 }
 
 /** The saved session `id` of `agent`, in whichever project folder it lies. */

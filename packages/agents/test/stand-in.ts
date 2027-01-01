@@ -2,6 +2,8 @@
  * A stand-in agent for the session's tests: it does what a test tells it, reports what it was asked, and keeps its
  * conversation as a program would across starts.
  */
+import * as fs from "node:fs";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type {
 	Agent,
 	AgentCapabilities,
@@ -15,19 +17,61 @@ import type {
 	HeldInput,
 } from "../src/agent";
 
-/** What the stand-in program keeps on disk: its conversations and the inputs each holds. */
+/**
+ * What the stand-in program keeps: its conversations and the inputs each holds; in a file too, where it is given one,
+ * so that it outlives the session's process as a program's own store does.
+ */
 export class StandInStore {
 	readonly conversations = new Map<string, HeldInput[]>();
 	/** Every input any start of the program took, in order. */
 	readonly taken: AgentInput[] = [];
-	#next = 0;
+	readonly #file: string | undefined;
+
+	constructor(file?: string) {
+		this.#file = file;
+		if (!file || !fs.existsSync(file)) return;
+		const saved: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (!isRecord(saved) || !isRecord(saved.conversations) || !Array.isArray(saved.taken)) return;
+		for (const [id, inputs] of Object.entries(saved.conversations)) {
+			if (Array.isArray(inputs)) this.conversations.set(id, inputs.filter(isHeld));
+		}
+		this.taken.push(...saved.taken.filter(isHeld).map(input => ({ id: input.id ?? "", text: input.text })));
+	}
 
 	create(): string {
-		const id = `conversation-${++this.#next}`;
+		const id = `conversation-${this.conversations.size + 1}`;
 		this.conversations.set(id, []);
+		this.save();
 		return id;
 	}
+
+	/** Takes `input` into `conversation`, at once on disk. */
+	hold(conversation: string, input: AgentInput): void {
+		this.conversations.get(conversation)?.push({ id: input.id, text: input.text });
+		this.taken.push(input);
+		this.save();
+	}
+
+	save(): void {
+		if (!this.#file) return;
+		const conversations = Object.fromEntries(this.conversations);
+		const taken = this.taken.map(({ id, text }) => ({ id, text }));
+		fs.writeFileSync(this.#file, JSON.stringify({ conversations, taken }));
+	}
 }
+
+function isHeld(value: unknown): value is HeldInput & { id?: string } {
+	return isRecord(value) && typeof value.text === "string" && (value.id === undefined || typeof value.id === "string");
+}
+
+/** What the program does with the next input it is sent, instead of taking it and telling so. */
+export type Mishap =
+	/** Takes it into its conversation and hangs, as a program does that is killed then. */
+	| "hangs"
+	/** Hangs before it takes it. */
+	| "hangsBefore"
+	/** Refuses it, and takes nothing. */
+	| "refuses";
 
 export const MODELS: readonly AgentModel[] = [
 	{ id: "fast", name: "Fast", efforts: ["low", "high"], defaultEffort: "low", images: true, isDefault: true },
@@ -40,6 +84,10 @@ export interface StandInOptions {
 	tellsNoInputs?: boolean;
 	/** The program keeps only the words of its inputs. */
 	keepsNoIds?: boolean;
+	/** Settles when `open` may answer: the program is slow to open its conversation. */
+	opens?: Promise<void>;
+	/** Hears of each input a mishap left hanging. */
+	onHung?: (input: AgentInput) => void;
 }
 
 export class StandIn implements Agent {
@@ -64,6 +112,8 @@ export class StandIn implements Agent {
 	dropsNextTold = false;
 	/** The next prompt ends the program before it takes its input. */
 	diesBeforeTaking = false;
+	/** What befalls the next inputs sent, in order. */
+	readonly mishaps: Mishap[] = [];
 
 	constructor(store: StandInStore, onEvent: (event: AgentEvent) => void, options: StandInOptions = {}) {
 		this.#store = store;
@@ -94,6 +144,7 @@ export class StandIn implements Agent {
 	}
 
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
+		await this.#options.opens;
 		const id =
 			conversation !== undefined && this.#store.conversations.has(conversation) ? conversation : this.#store.create();
 		this.conversation = id;
@@ -101,7 +152,7 @@ export class StandIn implements Agent {
 		const inputs = this.#options.tellsNoInputs
 			? undefined
 			: held.map(input => (this.#options.keepsNoIds ? { text: input.text } : input));
-		return { id, model: settings.model ?? "fast", effort: settings.effort ?? "low", inputs };
+		return { id, model: settings.model ?? "fast", effort: settings.effort ?? "low", inputs, inputsFrom: 0 };
 	}
 
 	prompt(input: AgentInput): Promise<void> {
@@ -109,6 +160,8 @@ export class StandIn implements Agent {
 			this.diesBeforeTaking = false;
 			return this.#die();
 		}
+		const mishap = this.#mishap(input);
+		if (mishap) return mishap;
 		this.prompts.push(input);
 		this.#running = `turn-${++this.#turn}`;
 		this.#onEvent({ type: "turn_start", turn: this.#running });
@@ -117,16 +170,31 @@ export class StandIn implements Agent {
 
 	steer(input: AgentInput): Promise<boolean> {
 		if (!this.#running) return Promise.resolve(false);
+		const mishap = this.#mishap(input);
+		if (mishap) return mishap.then(() => false);
 		this.steers.push(input);
 		return this.#take(input).then(() => true);
 	}
+
+	/** What befalls `input`, where a mishap is due; undefined when it goes as usual. */
+	#mishap(input: AgentInput): Promise<never> | undefined {
+		const mishap = this.mishaps.shift();
+		if (mishap === undefined) return undefined;
+		if (mishap === "refuses") return Promise.reject(new Error("The stand-in refuses this input"));
+		if (mishap === "hangs" && this.conversation !== undefined) this.#store.hold(this.conversation, input);
+		this.hung.push(input);
+		this.#options.onHung?.(input);
+		return new Promise<never>(() => {});
+	}
+
+	/** Inputs a mishap left hanging. */
+	readonly hung: AgentInput[] = [];
 
 	/** Takes `input` into the conversation, and tells so unless it dies first. */
 	#take(input: AgentInput): Promise<void> {
 		const conversation = this.conversation;
 		if (conversation === undefined) throw new Error("No conversation is open");
-		this.#store.conversations.get(conversation)?.push({ id: input.id, text: input.text });
-		this.#store.taken.push(input);
+		this.#store.hold(conversation, input);
 		if (this.dropsNextTold) {
 			this.dropsNextTold = false;
 			return this.#die();
