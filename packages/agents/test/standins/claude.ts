@@ -1,0 +1,567 @@
+/**
+ * A stand-in for `claude -p` speaking stream-json, for tests: it keeps no model, and each prompt's first word picks
+ * what the turn does. Every frame it reads is appended to `$STANDIN_LOG`, after one line with its arguments.
+ *
+ * Prompts: `work` (thinking, text, Bash asked for, Edit, TodoWrite), `ask` (AskUserQuestion), `plan` (ExitPlanMode),
+ * `wait` (holds until a steer or an interrupt), `limit` (the account's limit), `compact`, `subagent`, anything else
+ * (one line of text). The account is `$CLAUDE_CONFIG_DIR/standin-account`; without it the stand-in is signed out.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const args = process.argv.slice(2);
+const flag = (name: string): string | undefined => {
+	const at = args.indexOf(name);
+	return at >= 0 ? args[at + 1] : undefined;
+};
+const log = process.env.STANDIN_LOG;
+const record = (value: unknown) => {
+	if (log) fs.appendFileSync(log, `${JSON.stringify(value)}\n`);
+};
+record({ args, configDir: process.env.CLAUDE_CONFIG_DIR ?? null });
+
+const configDir = process.env.CLAUDE_CONFIG_DIR ?? path.join(process.env.HOME ?? "/", ".claude");
+const accountFile = path.join(configDir, "standin-account");
+const email = fs.existsSync(accountFile) ? fs.readFileSync(accountFile, "utf8").trim() : undefined;
+const resumed = flag("--resume");
+const sessionId = flag("--session-id") ?? (resumed && !args.includes("--fork-session") ? resumed : crypto.randomUUID());
+let model = flag("--model") ?? "claude-standin-1";
+let effort = flag("--effort") ?? "medium";
+let mode = flag("--permission-mode") ?? "default";
+
+const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+/** The uuids of the user messages the running turn took. */
+let taken: string[] = [];
+const common = () => ({ uuid: crypto.randomUUID(), session_id: sessionId });
+
+let turn: { steer: (text: string, uuid: string | undefined) => void; interrupt: () => void } | undefined;
+const pending = new Map<string, (response: Record<string, unknown>) => void>();
+
+function ask(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+	const id = crypto.randomUUID();
+	write({ type: "control_request", request_id: id, request });
+	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
+	pending.set(id, resolve);
+	return promise;
+}
+
+function stream(event: object, parent: string | null = null) {
+	write({ type: "stream_event", event, parent_tool_use_id: parent, user_message_uuids: taken, ...common() });
+}
+
+function block(index: number, content: { type: "text"; text: string } | { type: "thinking"; thinking: string }) {
+	const empty = content.type === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" };
+	stream({ type: "content_block_start", index, content_block: empty });
+	const whole = content.type === "text" ? content.text : content.thinking;
+	for (const piece of whole.match(/.{1,6}/gs) ?? []) {
+		stream({
+			type: "content_block_delta",
+			index,
+			delta:
+				content.type === "text" ? { type: "text_delta", text: piece } : { type: "thinking_delta", thinking: piece },
+		});
+	}
+	stream({ type: "content_block_stop", index });
+	write({
+		type: "assistant",
+		message: { id: "msg", model, content: [content] },
+		parent_tool_use_id: null,
+		...common(),
+	});
+}
+
+async function toolCall(
+	index: number,
+	name: string,
+	input: Record<string, unknown>,
+	result: { content: string; isError?: boolean; structured?: unknown },
+	parent: string | null = null,
+): Promise<string> {
+	const id = `toolu_${crypto.randomUUID().slice(0, 8)}`;
+	stream({ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } }, parent);
+	const json = JSON.stringify(input);
+	stream(
+		{ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json.slice(0, 5) } },
+		parent,
+	);
+	stream(
+		{ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: json.slice(5) } },
+		parent,
+	);
+	stream({ type: "content_block_stop", index }, parent);
+	write({
+		type: "assistant",
+		message: { id: "msg", model, content: [{ type: "tool_use", id, name, input }] },
+		parent_tool_use_id: parent,
+		...common(),
+	});
+	write({
+		type: "user",
+		message: {
+			role: "user",
+			content: [
+				{ type: "tool_result", tool_use_id: id, content: result.content, is_error: result.isError ?? false },
+			],
+		},
+		parent_tool_use_id: parent,
+		...(result.structured !== undefined && { tool_use_result: result.structured }),
+		...common(),
+	});
+	return id;
+}
+
+async function permitted(name: string, input: Record<string, unknown>, id: string): Promise<Record<string, unknown>> {
+	return ask({
+		subtype: "can_use_tool",
+		tool_name: name,
+		input,
+		tool_use_id: id,
+		title: `Claude wants to use ${name}`,
+	});
+}
+
+function result(fields: { subtype?: string; isError?: boolean; text?: string; terminal?: string; errors?: string[] }) {
+	write({
+		type: "result",
+		subtype: fields.subtype ?? "success",
+		is_error: fields.isError ?? false,
+		result: fields.text ?? "",
+		...(fields.errors && { errors: fields.errors }),
+		num_turns: 1,
+		stop_reason: "end_turn",
+		terminal_reason: fields.terminal ?? "completed",
+		total_cost_usd: 0.0125,
+		usage: { input_tokens: 120, output_tokens: 40, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 },
+		modelUsage: {
+			[model]: {
+				inputTokens: 120,
+				outputTokens: 40,
+				cacheReadInputTokens: 1000,
+				cacheCreationInputTokens: 0,
+				costUSD: 0.0125,
+				contextWindow: 200000,
+			},
+		},
+		...common(),
+	});
+}
+
+async function runTurn(text: string, uuid: string | undefined) {
+	taken = uuid ? [uuid] : [];
+	write({
+		type: "system",
+		subtype: "init",
+		cwd: process.cwd(),
+		model,
+		permissionMode: mode,
+		claude_code_version: "2.1.354",
+		tools: ["Bash", "Edit", "Read", "TodoWrite", "AskUserQuestion", "Agent"],
+		capabilities: ["interrupt_receipt_v1"],
+		...common(),
+	});
+	if (!email) {
+		write({
+			type: "assistant",
+			message: {
+				id: "msg",
+				model: "<synthetic>",
+				content: [{ type: "text", text: "Not logged in · Please run /login" }],
+			},
+			parent_tool_use_id: null,
+			error: "authentication_failed",
+			...common(),
+		});
+		result({ isError: true, text: "Not logged in · Please run /login" });
+		return;
+	}
+	stream({
+		type: "message_start",
+		message: { id: "msg", model, usage: { input_tokens: 120, cache_read_input_tokens: 1000 } },
+	});
+	const word = text.trim().split(/\s+/)[0];
+	switch (word) {
+		case "work": {
+			block(0, { type: "thinking", thinking: "Let me look at the files." });
+			block(1, { type: "text", text: `Working with ${model} at ${effort}.` });
+			const command = { command: "ls", description: "List files" };
+			const id = `toolu_bash`;
+			stream({
+				type: "content_block_start",
+				index: 2,
+				content_block: { type: "tool_use", id, name: "Bash", input: {} },
+			});
+			stream({
+				type: "content_block_delta",
+				index: 2,
+				delta: { type: "input_json_delta", partial_json: JSON.stringify(command) },
+			});
+			stream({ type: "content_block_stop", index: 2 });
+			write({
+				type: "assistant",
+				message: { id: "msg", model, content: [{ type: "tool_use", id, name: "Bash", input: command }] },
+				parent_tool_use_id: null,
+				...common(),
+			});
+			const answer = mode === "bypassPermissions" ? { behavior: "allow" } : await permitted("Bash", command, id);
+			const allowed = answer.behavior === "allow";
+			write({
+				type: "user",
+				message: {
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							tool_use_id: id,
+							content: allowed ? "a.txt\nb.txt" : String(answer.message),
+							is_error: !allowed,
+						},
+					],
+				},
+				parent_tool_use_id: null,
+				...(allowed && { tool_use_result: { stdout: "a.txt\nb.txt", stderr: "", interrupted: false } }),
+				...common(),
+			});
+			await toolCall(
+				3,
+				"Edit",
+				{ file_path: `${process.cwd()}/a.txt`, old_string: "one", new_string: "two" },
+				{
+					content: "The file a.txt has been updated.",
+					structured: {
+						filePath: `${process.cwd()}/a.txt`,
+						oldString: "one",
+						newString: "two",
+						originalFile: "one\n",
+						structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-one", "+two"] }],
+						userModified: false,
+						replaceAll: false,
+					},
+				},
+			);
+			await toolCall(
+				4,
+				"TodoWrite",
+				{
+					todos: [
+						{ content: "List files", status: "completed", activeForm: "Listing files" },
+						{ content: "Edit a.txt", status: "in_progress", activeForm: "Editing a.txt" },
+					],
+				},
+				{ content: "Todos have been modified successfully." },
+			);
+			block(5, { type: "text", text: "Done." });
+			stream({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 40 } });
+			stream({ type: "message_stop" });
+			result({ text: "Done." });
+			return;
+		}
+		case "ask": {
+			const input = {
+				questions: [
+					{
+						question: "Which color?",
+						header: "Color",
+						multiSelect: false,
+						options: [
+							{ label: "Red", description: "Warm" },
+							{ label: "Blue", description: "Cool" },
+						],
+					},
+				],
+			};
+			const id = "toolu_ask";
+			write({
+				type: "assistant",
+				message: { id: "msg", model, content: [{ type: "tool_use", id, name: "AskUserQuestion", input }] },
+				parent_tool_use_id: null,
+				...common(),
+			});
+			const answer = await permitted("AskUserQuestion", input, id);
+			const chosen = answerOf(answer.updatedInput, "Which color?") ?? "(none)";
+			write({
+				type: "user",
+				message: {
+					role: "user",
+					content: [{ type: "tool_result", tool_use_id: id, content: `Answered: ${chosen}` }],
+				},
+				parent_tool_use_id: null,
+				...common(),
+			});
+			block(0, { type: "text", text: `You chose ${chosen}.` });
+			result({ text: `You chose ${chosen}.` });
+			return;
+		}
+		case "plan": {
+			const input = { plan: "# Plan\n\n1. Edit a.txt\n2. Run the tests" };
+			const id = "toolu_plan";
+			write({
+				type: "assistant",
+				message: { id: "msg", model, content: [{ type: "tool_use", id, name: "ExitPlanMode", input }] },
+				parent_tool_use_id: null,
+				...common(),
+			});
+			const answer = await permitted("ExitPlanMode", input, id);
+			if (answer.behavior === "allow") mode = "default";
+			write({
+				type: "user",
+				message: {
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							tool_use_id: id,
+							content: answer.behavior === "allow" ? "Plan approved." : String(answer.message),
+							is_error: answer.behavior !== "allow",
+						},
+					],
+				},
+				parent_tool_use_id: null,
+				...common(),
+			});
+			block(0, { type: "text", text: answer.behavior === "allow" ? "Starting." : "I will revise the plan." });
+			result({ text: "" });
+			return;
+		}
+		case "wait": {
+			block(0, { type: "text", text: "Waiting." });
+			const waited = Promise.withResolvers<{ steer: string } | "interrupted">();
+			turn = {
+				steer: (text, id) => {
+					if (id) taken = [...taken, id];
+					waited.resolve({ steer: text });
+				},
+				interrupt: () => waited.resolve("interrupted"),
+			};
+			const outcome = await waited.promise;
+			turn = undefined;
+			if (outcome === "interrupted") {
+				write({
+					type: "user",
+					message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+					parent_tool_use_id: null,
+					...common(),
+				});
+				result({
+					subtype: "error_during_execution",
+					isError: true,
+					terminal: "aborted_streaming",
+					errors: ["Request was aborted."],
+				});
+				return;
+			}
+			block(1, { type: "text", text: `Heard: ${outcome.steer}` });
+			result({ text: `Heard: ${outcome.steer}` });
+			return;
+		}
+		case "limit": {
+			const resetsAt = 1_900_000_000;
+			write({
+				type: "rate_limit_event",
+				rate_limit_info: { status: "rejected", resetsAt, rateLimitType: "five_hour", utilization: 1 },
+				...common(),
+			});
+			write({
+				type: "assistant",
+				message: {
+					id: "msg",
+					model: "<synthetic>",
+					content: [{ type: "text", text: "You've hit your limit · resets 5am" }],
+				},
+				parent_tool_use_id: null,
+				error: "rate_limit",
+				...common(),
+			});
+			result({ isError: true, text: "You've hit your limit · resets 5am", terminal: "blocking_limit" });
+			return;
+		}
+		case "compact": {
+			write({ type: "system", subtype: "status", status: "compacting", ...common() });
+			write({
+				type: "system",
+				subtype: "compact_boundary",
+				compact_metadata: { trigger: "manual", pre_tokens: 150000, post_tokens: 9000 },
+				...common(),
+			});
+			write({ type: "system", subtype: "status", status: null, compact_result: "success", ...common() });
+			result({ text: "" });
+			return;
+		}
+		case "subagent": {
+			const input = {
+				description: "Read the notes",
+				prompt: "Read notes.md and sum it up",
+				subagent_type: "general-purpose",
+			};
+			const id = "toolu_agent";
+			write({
+				type: "assistant",
+				message: { id: "msg", model, content: [{ type: "tool_use", id, name: "Agent", input }] },
+				parent_tool_use_id: null,
+				...common(),
+			});
+			write({
+				type: "system",
+				subtype: "task_started",
+				task_id: "task_1",
+				tool_use_id: id,
+				description: "Read the notes",
+				subagent_type: "general-purpose",
+				task_type: "local_agent",
+				prompt: input.prompt,
+				...common(),
+			});
+			await toolCall(0, "Read", { file_path: `${process.cwd()}/notes.md` }, { content: "1\tnotes" }, id);
+			write({
+				type: "system",
+				subtype: "task_progress",
+				task_id: "task_1",
+				tool_use_id: id,
+				description: "Read the notes",
+				usage: { total_tokens: 900, tool_uses: 1, duration_ms: 1200 },
+				last_tool_name: "Read",
+				summary: "Reading notes.md",
+				...common(),
+			});
+			write({
+				type: "system",
+				subtype: "task_notification",
+				task_id: "task_1",
+				tool_use_id: id,
+				status: "completed",
+				summary: "The notes say hello.",
+				output_file: "",
+				usage: { total_tokens: 1000, tool_uses: 1, duration_ms: 1500 },
+				...common(),
+			});
+			write({
+				type: "user",
+				message: {
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "The notes say hello." }] },
+					],
+				},
+				parent_tool_use_id: null,
+				...common(),
+			});
+			block(1, { type: "text", text: "The subagent read the notes." });
+			result({ text: "The subagent read the notes." });
+			return;
+		}
+		default:
+			block(0, { type: "text", text: `Echo: ${text}${uuid ? ` (${uuid})` : ""}` });
+			result({ text: `Echo: ${text}` });
+	}
+}
+
+const queue: { text: string; uuid?: string }[] = [];
+let running = false;
+
+async function drain() {
+	if (running) return;
+	running = true;
+	while (queue.length) {
+		const next = queue.shift();
+		if (next) await runTurn(next.text, next.uuid);
+	}
+	running = false;
+}
+
+function answerOf(input: unknown, question: string): string | undefined {
+	if (!input || typeof input !== "object" || !("answers" in input)) return undefined;
+	const { answers } = input;
+	if (!answers || typeof answers !== "object" || !(question in answers)) return undefined;
+	const answer: unknown = Reflect.get(answers, question);
+	return typeof answer === "string" ? answer : undefined;
+}
+
+function textOf(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map(part =>
+			part && typeof part === "object" && "text" in part && typeof part.text === "string" ? part.text : "",
+		)
+		.join("");
+}
+
+let buffered = "";
+process.stdin.on("data", chunk => {
+	buffered += chunk.toString();
+	let newline = buffered.indexOf("\n");
+	while (newline >= 0) {
+		const line = buffered.slice(0, newline);
+		buffered = buffered.slice(newline + 1);
+		newline = buffered.indexOf("\n");
+		if (!line.trim()) continue;
+		const frame = JSON.parse(line);
+		record(frame);
+		if (frame.type === "control_response") {
+			const resolve = pending.get(frame.response.request_id);
+			pending.delete(frame.response.request_id);
+			resolve?.(frame.response.response ?? {});
+			continue;
+		}
+		if (frame.type === "control_request") {
+			const request = frame.request;
+			let response: Record<string, unknown> = {};
+			switch (request.subtype) {
+				case "initialize":
+					response = {
+						models: [
+							{
+								value: "default",
+								displayName: "Default",
+								description: "Standin",
+								supportsEffort: true,
+								supportedEffortLevels: ["low", "medium", "high"],
+							},
+							{
+								value: "claude-standin-2",
+								displayName: "Standin 2",
+								description: "Faster",
+								supportsEffort: false,
+							},
+						],
+						account: email ? { email, subscriptionType: "max" } : {},
+						claude_code_version: "2.1.354",
+					};
+					break;
+				case "set_model":
+					model = request.model === "default" ? "claude-standin-1" : request.model;
+					break;
+				case "apply_flag_settings":
+					effort = request.settings.effortLevel ?? "medium";
+					break;
+				case "set_permission_mode":
+					mode = request.mode;
+					response = { mode };
+					break;
+				case "interrupt":
+					turn?.interrupt();
+					break;
+				default:
+					write({
+						type: "control_response",
+						response: { subtype: "error", request_id: frame.request_id, error: `unknown ${request.subtype}` },
+					});
+					continue;
+			}
+			write({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response } });
+			continue;
+		}
+		if (frame.type === "user") {
+			const text = textOf(frame.message.content);
+			if (turn && frame.priority === "next") {
+				turn.steer(text, frame.uuid);
+				continue;
+			}
+			queue.push({ text, uuid: frame.uuid });
+			void drain();
+		}
+	}
+});
+process.stdin.on("end", async () => {
+	while (running) await Bun.sleep(5);
+	process.exit(0);
+});
