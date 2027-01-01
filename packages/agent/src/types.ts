@@ -28,6 +28,7 @@ import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
+import type { SettledSteering } from "./live-steering";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { AgentTelemetryConfig } from "./telemetry";
 
@@ -495,6 +496,18 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * live steering uses it to deliver asides into the turn the client is running.
 	 */
 	hasAsideMessages?: () => boolean | Promise<boolean>;
+	/**
+	 * Called when an agent client lost part of the conversation while its response runs (see
+	 * `LiveSteering.contextLost`): what the host restates after a compaction is due as an aside now, not only with
+	 * the next request.
+	 */
+	onContextLost?: () => void;
+	/**
+	 * Receives asides live steering took that the run could not record: what an agent client settled only after the run
+	 * ended, as an abort, a failure or its deadline cut it off. `accepted` reached the model and belongs in the
+	 * transcript; `deferred` did not, and no queue holds it any more.
+	 */
+	onAsidesLeft?: (left: SettledSteering) => void;
 	/**
 	 * Receives a tool's `onUpdate` frames that arrive after this run's event
 	 * stream ended: a call that returned while its background job keeps

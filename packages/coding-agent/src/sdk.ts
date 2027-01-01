@@ -5292,7 +5292,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
 		const heldViews = new HeldHistory(
-			messages => convertToLlm(messages, undefined, secrets.obfuscator),
+			// As the live request sends them: a client is asked what it holds by the bytes it got.
+			messages => convertToLlm(wrapSteeringForModel(messages), undefined, secrets.obfuscator),
 			() => secrets.obfuscator,
 		);
 		// An agent client keeps its conversation: what precedes its latest reply reaches it as it is, read only where

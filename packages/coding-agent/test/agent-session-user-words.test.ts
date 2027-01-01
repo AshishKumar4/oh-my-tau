@@ -214,8 +214,8 @@ describe("the user's own words a compaction keeps", () => {
 		expect(block).toContain("look at this:");
 		expect(block).toContain("DOC-HEAD");
 		expect(block).toContain("DOC-TAIL");
-		expect(block).not.toContain("const inner = 1;\n".repeat(20));
-		expect(block).not.toContain("more of the file\n".repeat(20));
+		expect(block).not.toContain("const inner = 1;\n".repeat(80));
+		expect(block).not.toContain("more of the file\n".repeat(80));
 		expect(block).toContain(`conversation?entry=${ids.quoted}`);
 	});
 
@@ -324,7 +324,7 @@ describe("the user's own words a compaction keeps", () => {
 	it("quotes the rest of a message after a ``` mark left open, as markdown does", async () => {
 		const ids: Record<string, string> = {};
 		const session = sessionWith(OPUS, {}, manager => {
-			ids.open = say(manager, OPUS, `why does this fail?\n\`\`\`\nTRACE-HEAD ${"at frame\n".repeat(600)}TRACE-TAIL`);
+			ids.open = say(manager, OPUS, `why does this fail?\n\`\`\`\nTRACE-HEAD ${"at frame\n".repeat(900)}TRACE-TAIL`);
 			say(manager, OPUS, "FILLER");
 		});
 		stubSummary();
@@ -335,7 +335,7 @@ describe("the user's own words a compaction keeps", () => {
 		expect(block).toContain("why does this fail?");
 		expect(block).toContain("TRACE-HEAD");
 		expect(block).toContain("TRACE-TAIL");
-		expect(block).not.toContain("at frame\n".repeat(60));
+		expect(block).not.toContain("at frame\n".repeat(200));
 		expect(block).toContain(`conversation?entry=${ids.open}`);
 	});
 

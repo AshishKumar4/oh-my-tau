@@ -4,6 +4,7 @@
 
 ### Added
 
+- `LiveSteering.contextLost`: an agent client tells in the middle of its response that it no longer holds the conversation whole, so what the caller restates can reach it at once
 - Added several Antigravity CLI accounts: `/login antigravity-cli` can sign in more Google accounts through agy's own login, each in a home of its own that shares the user's conversations, rules and settings. When one runs out of quota, the session continues the same conversation, and the reply it was writing, on the next one
 - Added `StreamOptions.rotateApiKey`: a provider that can continue a reply it has begun on another credential asks for the next one
 - `AntigravityCliPayload.compacted`: agy compacted the conversation by itself during the step (a `CHECKPOINT` record in its call log), so it holds its summary from there, not the conversation; the mock provider can return a `providerPayload`
@@ -12,6 +13,9 @@
 
 ### Fixed
 
+- Antigravity CLI: a session goes on with agy's conversation after a restart, a changed tool set or an account switch when the saved copy holds a text block more or fewer than was counted. agy saves a message that arrives while its tools run only after them and loses it when its process ends before then; such a copy was given up for a 48 KB brief, and agy's hundreds of thousands of tokens of context with it. The copy is now judged by what it holds, and agy gets again what it lost
+- Antigravity CLI: a session keeps its agy process while it waits. It was stopped after ten idle minutes and started again with the next message, and agy then told the model that all its subagents and background tasks had been stopped, which made a main agent restart subagents that were running. A finished subagent's process still ends when the subagent is parked
+- Antigravity CLI: a new conversation that takes over an earlier one is briefed with up to 140 KB of it instead of 48, each message with its time, and the summary that leads it says when it was written and that what follows is newer
 - Antigravity CLI reconciles with the whole transcript without reading what agy holds: its record of what agy received recognizes a message by origin and version, measures only agy's latest reply, and a new conversation's brief reads the history newest first, stopping at its budget
 - Credential selection and model usage health read the usage they already know instead of waiting on a quota fetch: a slow or unreachable usage endpoint or auth broker no longer delays model requests (up to 15 s before), and the fetch finishes in the background for later requests
 - Codex retries a response the gateway ends with `upstream_stream_truncated`, as it does a stream that ends before its terminal event
