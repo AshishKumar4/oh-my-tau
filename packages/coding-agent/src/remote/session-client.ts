@@ -41,7 +41,7 @@ import { parseSlashCommand } from "../slash-commands/helpers/parse";
 import { supervisorOf } from "../supervisor";
 import { idEnd, sessionName } from "../supervisor/names";
 import { type Supervised, supervisedOf, type Terminal } from "../supervisor/supervised";
-import { Follower } from "./follower";
+import { Follower, phoneStatus, SubagentRows } from "./follower";
 
 type StreamingBehavior = "steer" | "followUp";
 
@@ -227,7 +227,12 @@ export class SessionClient {
 			case "follow":
 				// From here on the client gets compact changes in place of session events.
 				this.#events.setFilter([]);
-				this.#follower ??= new Follower(session, () => this.#commands.status(), this.#subagents, this.#output);
+				this.#follower ??= new Follower(
+					session,
+					() => phoneStatus(this.#commands.status()),
+					this.#subagents && new SubagentRows(this.#subagents),
+					this.#output,
+				);
 				return rpcSuccess(id, command.type, this.#follower.snapshot(command.after, command.limit));
 
 			case "set_form_dialog":
