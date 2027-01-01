@@ -161,8 +161,9 @@ class HomeHandover extends AccountHandover {
 	/** Starts on the account picked for the turn: a start that no turn picked for picks with the model asked last. */
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
 		const renewal = this.takeRenewal();
-		const account = renewal || !this.#pick ? await this.#served(this.#model, renewal) : this.#pick.account;
+		const account = renewal || !this.#pick?.account ? await this.#served(this.#model, renewal) : this.#pick.account;
 		this.#pick = undefined;
+		if (account && account.secret === renewal?.refused) throw new Error(`The token of ${account.label} could not be renewed`);
 		if (!account && this.#accounts.keeps()) throw new Error("No account of Omoi Agent serves this agent now");
 		this.account = account;
 		if (!account) return {};
@@ -222,13 +223,16 @@ class TokenHandover extends AccountHandover {
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
 		return {
 			credentials: {
-				oauthToken: async provider => {
-					const renewal = this.account?.provider === provider ? this.takeRenewal() : undefined;
+				oauthToken: async (provider, refused) => {
+					const renewal: Renewal | undefined =
+						refused !== undefined ? { refused } : this.account?.provider === provider ? this.takeRenewal() : undefined;
 					const picked = this.#pick;
+					// The turn's pick, where it found an account; a pick that found none is made anew.
 					const account =
-						picked?.provider === provider && !renewal
+						picked?.provider === provider && picked.account && !renewal
 							? picked.account
 							: await this.#pickFor(provider, picked?.model, renewal);
+					if (account && account.secret === refused) throw new Error(`The token of ${account.label} could not be renewed`);
 					if (!account) {
 						// The store keeps accounts of the provider and serves none: the program does not run on its own.
 						if (this.#of(provider).keeps()) throw new Error(`No account of Omoi Agent serves ${provider} now`);

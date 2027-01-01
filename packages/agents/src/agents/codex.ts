@@ -378,7 +378,7 @@ export class CodexAgent implements Agent {
 	async commands(): Promise<readonly AgentCommand[]> {
 		const listed = await this.#client.request("skills/list", { cwds: [this.#cwd] }, skillsListResult);
 		this.#skills = listed.data.flatMap(entry => entry.skills.filter(skill => skill.enabled !== false));
-		return this.#skills.map(skill => ({ name: skill.name, description: skill.description }));
+		return this.#skills.map(skill => ({ name: skill.name, description: skill.description, kind: "skill" }));
 	}
 
 	async compact(): Promise<void> {
@@ -541,6 +541,9 @@ export class CodexAgent implements Agent {
 				if (!(decoded instanceof type.errors)) this.#usage(decoded.tokenUsage);
 				return;
 			}
+			case "skills/changed":
+				this.#emit({ type: "commands" });
+				return;
 			case "thread/name/updated": {
 				const decoded = threadNameUpdated(params);
 				if (!(decoded instanceof type.errors) && decoded.threadName) this.#emit({ type: "title", title: decoded.threadName });

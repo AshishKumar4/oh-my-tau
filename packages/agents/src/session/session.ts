@@ -196,6 +196,7 @@ export class Session implements FollowedSession {
 	readonly #asking = new Map<string, AbortController>();
 	#closed = false;
 	readonly #statusListeners = new Set<() => void>();
+	readonly #commandListeners = new Set<() => void>();
 
 	constructor(options: SessionOptions) {
 		this.#options = options;
@@ -356,6 +357,12 @@ export class Session implements FollowedSession {
 	subscribe(listener: (event: AgentSessionEvent) => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Called when the agent's own commands changed. */
+	onCommandsChanged(listener: () => void): () => void {
+		this.#commandListeners.add(listener);
+		return () => this.#commandListeners.delete(listener);
 	}
 
 	onStatusChanged(listener: () => void): () => void {
@@ -698,8 +705,13 @@ export class Session implements FollowedSession {
 	 * tells, the user is asked (see {@link askDoubts}).
 	 */
 	async #reconcile(opened: AgentConversation): Promise<void> {
-		const doubts = this.#inDoubt;
+		// What was on its way and what is in doubt from before are one question to the reopened conversation.
+		const asked = [...this.#doubts.values()];
+		for (const doubt of asked) doubt.asking?.abort();
+		this.#doubts.clear();
+		const doubts = [...this.#inDoubt, ...asked.map(({ waiting, release }) => ({ waiting, release }))];
 		this.#inDoubt = [];
+		const recorded = new Set(asked.map(doubt => doubt.waiting.input.id));
 		const held = opened.inputs;
 		const fresh = held && freshInputs(held, opened.inputsFrom, agreed(this.sessionManager.getBranch()));
 		const keepsNumbers = held?.some(input => input.id !== undefined) === true;
@@ -730,7 +742,7 @@ export class Session implements FollowedSession {
 				this.#line.unshift(doubt.waiting);
 				doubt.release();
 			} else {
-				await this.#note({ op: "doubt", id });
+				if (!recorded.has(id)) await this.#note({ op: "doubt", id });
 				this.#doubts.set(id, doubt);
 			}
 		}
@@ -1054,6 +1066,9 @@ export class Session implements FollowedSession {
 				// A token the provider refused in a turn is renewed first; the turn's end tells if that fails.
 				if (this.#turn && this.#renewsRefused()) return;
 				return this.#fault(event.message);
+			case "commands":
+				for (const listener of this.#commandListeners) listener();
+				return;
 			case "title":
 				if (event.title !== this.sessionManager.getSessionName())
 					void this.sessionManager.setSessionName(this.#redact(event.title), "auto");
@@ -1178,9 +1193,11 @@ export class Session implements FollowedSession {
 			const account = accounts.current;
 			if (account !== undefined && this.#limited.has(account.id)) return this.#stopAtLimit(this.#limitUntil);
 			const last = this.#lastTaken;
-			const held = last && this.#opened ? holdsInput(this.#opened, last) : undefined;
-			if (!last || (!held && this.#resent)) {
-				this.#problem = `${next.name} went on with ${account?.label ?? "its own sign-in"} without your last message: send it again.`;
+			const known = last && this.#opened ? holdsInput(this.#opened, last) : undefined;
+			// Where the conversation cannot tell, the user does; only absence told sends the input again.
+			const held = known ?? (last && (await this.#askHolds(last.input)));
+			if (!last || held === undefined || (!held && this.#resent)) {
+				this.#problem = `${next.name} went on with ${account?.label ?? "its own sign-in"} without your last message: send it again if its answer lacks it.`;
 				return this.#turnOver();
 			}
 			const input: AgentInput = held ? { id: crypto.randomUUID(), text: CONTINUE } : last.input;
@@ -1212,6 +1229,24 @@ export class Session implements FollowedSession {
 			this.#moving = false;
 		}
 		void this.#pump();
+	}
+
+	/**
+	 * Whether the conversation on the next account holds `input`, as the user tells where nothing else does: true for
+	 * "it arrived", false to send it again, undefined while nobody answers.
+	 */
+	async #askHolds(input: AgentInput): Promise<boolean | undefined> {
+		const asking = new AbortController();
+		const key = `holds-${input.id}`;
+		this.#asking.set(key, asking);
+		try {
+			const answer = await this.#options.dialogs
+				.doubt(queueChipText(userMessage(input, input.id, undefined)), asking.signal)
+				.catch(() => undefined);
+			return answer === undefined ? undefined : answer === "arrived";
+		} finally {
+			this.#asking.delete(key);
+		}
 	}
 
 	/** Every account met its limit in this turn: the session stops, telling when the first one serves again. */
@@ -1396,7 +1431,9 @@ function holdsInput(opened: AgentConversation, last: { id: string; position?: nu
 	if (!held) return undefined;
 	if (held.some(input => input.id === last.id)) return true;
 	if (last.position !== undefined && opened.inputsFrom !== undefined) return opened.inputsFrom + held.length > last.position;
-	return held.some(input => input.id !== undefined) ? false : undefined;
+	// A program that keeps ids, or a conversation told whole that holds no input at all, lacks it.
+	if (held.some(input => input.id !== undefined) || (opened.inputsFrom === 0 && held.length === 0)) return false;
+	return undefined;
 }
 
 /** Whether a held input without a number has the words and pictures of `input`. */

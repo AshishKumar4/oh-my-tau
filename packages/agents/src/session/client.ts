@@ -27,7 +27,12 @@ import {
 	rpcError,
 	rpcSuccess,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-commands";
-import type { RpcCommand, RpcFormFormat, RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type {
+	RpcAvailableSlashCommand,
+	RpcCommand,
+	RpcFormFormat,
+	RpcResponse,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { compactEntry, isCompactable } from "@oh-my-pi/pi-coding-agent/remote/compact";
 import { Follower } from "@oh-my-pi/pi-coding-agent/remote/follower";
@@ -68,6 +73,7 @@ export class SessionClient {
 	readonly #gate = new RpcUserInputGate();
 	readonly #onClose: () => void;
 	#follower: Follower | undefined;
+	readonly #stopCommands: () => void;
 	#formFormat: RpcFormFormat = "html";
 	#closed = false;
 
@@ -77,6 +83,13 @@ export class SessionClient {
 		this.#name = name;
 		this.#connection = connection;
 		this.#onClose = onClose;
+		// The agent's commands changed: the client hears the list anew, as omp's clients do.
+		this.#stopCommands = session.onCommandsChanged(() => {
+			void this.#commands().then(
+				commands => this.#output({ type: "available_commands_update", commands }),
+				error => logger.warn("The agent did not tell its commands", { error: String(error) }),
+			);
+		});
 		this.#writer = new RpcOutputWriter(connectionSink(connection), () => this.close());
 		this.#output({
 			type: "ready",
@@ -123,6 +136,7 @@ export class SessionClient {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#stopCommands();
 		this.#follower?.stop();
 		this.#dialogs.rejectAll("The client left");
 		this.#connection.destroy();
@@ -246,16 +260,8 @@ export class SessionClient {
 				await session.refreshModels();
 				return rpcSuccess(id, command.type, session.modelPicker(command.query ?? "", limit));
 			}
-			case "get_available_commands": {
-				const commands = await session.commands();
-				return rpcSuccess(id, command.type, {
-					commands: commands.map(entry => ({
-						name: entry.name,
-						...(entry.description !== undefined && { description: entry.description }),
-						source: "custom",
-					})),
-				});
-			}
+			case "get_available_commands":
+				return rpcSuccess(id, command.type, { commands: await this.#commands() });
 			case "compact":
 				return rpcSuccess(id, command.type, (await session.compact()) ?? null);
 			case "set_model": {
@@ -305,6 +311,16 @@ export class SessionClient {
 			)
 			.then(this.#output);
 		return true;
+	}
+
+	/** The agent's own commands, as omp's list names them: each is the agent's, as the session is. */
+	async #commands(): Promise<RpcAvailableSlashCommand[]> {
+		const commands = await this.#session.commands();
+		return commands.map(entry => ({
+			name: entry.name,
+			...(entry.description !== undefined && { description: entry.description }),
+			source: entry.kind === "skill" ? "skill" : "custom",
+		}));
 	}
 
 	/** Where the session is and what it does, as `get_status` answers for an omp session. */

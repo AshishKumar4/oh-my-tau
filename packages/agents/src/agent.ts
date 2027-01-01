@@ -44,6 +44,8 @@ export interface AgentCommand {
 	/** Without its slash: `review`. */
 	readonly name: string;
 	readonly description?: string;
+	/** A skill, or a prompt of the user's; a command of the program's own without it. */
+	readonly kind?: "skill" | "prompt";
 }
 
 /** A model as the agent offers it. */
@@ -97,9 +99,10 @@ export interface AgentCredentials {
 	 * The access token of the account of Omoi Agent's `provider` (`anthropic`, `openai-codex`) the session picked for
 	 * this turn and its model; asking again does not pick anew. Undefined when Omoi Agent keeps no account of it, and
 	 * the program runs on its own sign-in; it throws when Omoi Agent keeps some and serves none now (all held or set
-	 * aside): then the program sends nothing.
+	 * aside): then the program sends nothing. `refused`: the token the provider just refused; the answer is then a
+	 * renewed one or another account's, never it.
 	 */
-	oauthToken(provider: string): Promise<string | undefined>;
+	oauthToken(provider: string, refused?: string): Promise<string | undefined>;
 }
 
 /** One message of the user, or of whoever speaks in the user's place (a supervisor, `/reground`). */
@@ -276,6 +279,8 @@ export type AgentEvent =
 	 * in the conversation, and where the program keeps the id instead.
 	 */
 	| { readonly type: "input"; readonly id: string; readonly position?: number }
+	/** The agent's own commands changed: {@link Agent.commands} tells them anew. */
+	| { readonly type: "commands" }
 	/** The conversation's title as the agent names it; a name the user gave stays. */
 	| { readonly type: "title"; readonly title: string }
 	/** Input the session did not send: typed in the agent's own window. */

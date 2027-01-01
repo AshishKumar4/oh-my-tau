@@ -372,6 +372,25 @@ describe("an agent's session", () => {
 		expect(running.messages().filter(message => message.role === "user")).toHaveLength(1);
 	});
 
+	it("after a limit asks the user whether the next account's conversation holds the input, where it cannot tell", async () => {
+		const accounts = new FakeAccounts(2);
+		const running = await run({ accounts, standIn: { tellsNoInputs: true, capabilities: { movesAccounts: true } } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Big job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		const first = running.agent();
+		first.end("limit", "Limit reached");
+		const asked = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "select");
+		const [, arrived] = Array.isArray(asked.options) ? asked.options : [];
+		client.send({ type: "extension_ui_response", id: asked.id, value: arrived });
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("agent-account"));
+		const second = running.agent();
+		expect(second).not.toBe(first);
+		// It arrived: the turn goes on with the session's own word, not the input again.
+		expect(second.prompts.map(input => input.text)).not.toContain("Big job");
+		expect(second.prompts).toHaveLength(1);
+	});
+
 	it("waits for a store that does not answer, telling why, and asks it again by itself", async () => {
 		const accounts = new FakeAccounts(1);
 		accounts.failures = 1;
