@@ -287,6 +287,7 @@ pub struct SeenLine {
 	pub column: u32,
 	pub is_visible: bool,
 	pub columns: u32,
+	/// A cell the program conceals has U+FFFC here, never its text.
 	pub cells: Vec<String>,
 }
 
@@ -333,6 +334,11 @@ impl TypedAhead {
 	/// The computer told of the screen.
 	pub fn stepped(&self, seen: SeenLine, now_ms: u64) {
 		self.echo().stepped(seen.seen(), now_ms);
+	}
+
+	/// To be asked every now and then while [`TypedAhead::line`] is one: what the screen never told of ends.
+	pub fn expire(&self, now_ms: u64) {
+		self.echo().expire(now_ms);
 	}
 
 	pub fn ahead(&self, now_ms: u64) -> Option<AheadText> {

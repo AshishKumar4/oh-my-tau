@@ -22,7 +22,8 @@ pub struct Seen<'a> {
 	pub column: usize,
 	pub is_visible: bool,
 	pub columns: usize,
-	/// The text of each column of the line asked for; what is missing is blank.
+	/// The text of each column of the line asked for; what is missing is blank. What the program conceals is not told as
+	/// it is: whoever asks gives something no key types for it.
 	pub cells: &'a [String],
 }
 
@@ -195,14 +196,20 @@ impl Echo {
 			}
 			break;
 		}
-		let patience = if self.is_showing { PATIENCE_MS } else { self.round_trip.unwrap_or(0) * 2 + 1_000 };
-		if self.guesses.front().is_some_and(|guess| now > guess.at + patience) {
-			self.guesses.clear();
-			self.distrust();
-		}
+		self.expire(now);
 		// The cursor went where no letter took it: the program is at something else, such as the next question.
 		let is_here = seen.is_visible && seen.line == self.line && if self.guesses.is_empty() { seen.column == self.cursor } else { seen.column <= self.start + self.guesses.len() };
 		if !is_here {
+			self.guesses.clear();
+			self.distrust();
+		}
+	}
+
+	/// Lets go of guesses the screen neither showed nor contradicted in time: to be asked while there are any, since a
+	/// program that does nothing for a key tells nothing of it either.
+	pub fn expire(&mut self, now: u64) {
+		let patience = if self.is_showing { PATIENCE_MS } else { self.round_trip.unwrap_or(0) * 2 + 1_000 };
+		if self.guesses.front().is_some_and(|guess| now > guess.at + patience) {
 			self.guesses.clear();
 			self.distrust();
 		}
@@ -465,6 +472,24 @@ mod tests {
 		echo.typed("x", seen(2, &stars), 2_010);
 		echo.typed("x", Seen { is_visible: false, ..seen(5, &stars) }, 2_020);
 		assert_eq!(echo.line(), None);
+	}
+
+	#[test]
+	fn a_key_the_program_takes_without_a_word_shows_for_a_moment_only() {
+		let mut far = Far::new(500, "> ");
+		for key in "hey".chars() {
+			far.press(key);
+			far.wait(600);
+		}
+		far.shows = false;
+		far.press('q');
+		assert_eq!(far.shown(), "> heyq|");
+		far.now += 9_000;
+		far.echo.expire(far.now);
+		assert_eq!((far.shown().as_str(), far.echo.line()), ("> hey|", None));
+		// What it shows from then on, only the screen tells again.
+		far.press('q');
+		assert_eq!(far.shown(), "> hey|");
 	}
 
 	#[test]
