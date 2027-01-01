@@ -395,7 +395,10 @@ describe("conversations the programs keep", () => {
 					role: "toolResult",
 					toolCallId: "c1",
 					toolName: "edit",
-					content: [{ type: "text", text: "Edited" }],
+					content: [
+						{ type: "text", text: "Edited" },
+						{ type: "image", data: "aGk=", mimeType: "image/png" },
+					],
 					details: { patch: "--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-one\n+two\n" },
 					isError: false,
 				},
@@ -440,7 +443,15 @@ describe("conversations the programs keep", () => {
 			timestamp: Date.parse(at(1)),
 		});
 		const edit = messages.find(message => message.role === "toolResult");
-		expect(edit).toMatchObject({ toolName: "edit", details: { perFileResults: [{ path: "a.txt" }] } });
+		// Its picture too, as a block of the result after its words.
+		expect(edit).toMatchObject({
+			toolName: "edit",
+			content: [
+				{ type: "text", text: "Edited" },
+				{ type: "image", data: "aGk=", mimeType: "image/png" },
+			],
+			details: { perFileResults: [{ path: "a.txt" }] },
+		});
 		expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "Done." }] });
 	});
 });

@@ -214,6 +214,22 @@ async function play(thread: string, turn: string, text: string) {
 			say(thread, turn, "Looked it up.");
 			return end(thread, turn, "completed");
 		}
+		case "picture": {
+			// A picture it looked at, and one it made, told in base64 and saved.
+			const seen = path.join(process.cwd(), "seen.png");
+			fs.writeFileSync(seen, Buffer.from("aGk=", "base64"));
+			item(thread, turn, { type: "imageView", id: `view-${crypto.randomUUID().slice(0, 8)}`, path: seen });
+			item(thread, turn, {
+				type: "imageGeneration",
+				id: `image-${crypto.randomUUID().slice(0, 8)}`,
+				status: "completed",
+				revisedPrompt: "A red fox",
+				result: "Zm94",
+				savedPath: path.join(process.cwd(), "fox.png"),
+			});
+			say(thread, turn, "Two pictures.");
+			return end(thread, turn, "completed");
+		}
 		case "edit": {
 			// Codex names files by their full paths; a new file comes as its whole text.
 			const file = path.join(process.cwd(), rest[0] ?? "a.txt");

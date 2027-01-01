@@ -104,7 +104,10 @@ export const item = type({
 	"server?": "string",
 	"tool?": "string",
 	"arguments?": "unknown",
-	"result?": type({ content: "unknown[]" }).or("null"),
+	// An MCP call's result; a generated picture, in base64.
+	"result?": type({ content: "unknown[]" }).or("string").or("null"),
+	"revisedPrompt?": "string | null",
+	"savedPath?": "string | null",
 	"error?": type({ message: "string" }).or("null"),
 	"query?": "string",
 	"path?": "string",

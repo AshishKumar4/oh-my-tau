@@ -42,6 +42,7 @@ export interface CallEnd {
 	readonly exitCode?: number;
 	readonly changes?: readonly FileChange[];
 	readonly sources?: readonly { readonly title: string; readonly url: string }[];
+	readonly images?: readonly ImageContent[];
 }
 
 /** The api every step of another agent is written with: no omp provider reads these messages. */
@@ -150,7 +151,8 @@ export class Steps {
 			role: "toolResult",
 			toolCallId: call,
 			toolName: running.name,
-			content: [{ type: "text", text: end.output }],
+			// Its pictures as Omoi Agent's own calls carry theirs: blocks of the result after its words.
+			content: [{ type: "text", text: end.output }, ...(end.images ?? [])],
 			details: details(end),
 			isError: end.isError,
 			timestamp: this.#now(),

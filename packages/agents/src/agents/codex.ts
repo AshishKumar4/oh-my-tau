@@ -3,6 +3,7 @@
  * and cards, its approvals and questions the user's forms, its plan omp's todos; its own agents run as subagents.
  */
 import { type } from "@oh-my-pi/omptype";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type {
 	Agent,
@@ -24,6 +25,7 @@ import type {
 } from "../agent";
 import { codexLaunch } from "../accounts/codex";
 import { type Hunk, sessionPath, unifiedDiff } from "../diff";
+import { imageFile, imageParts } from "../images";
 import { mcpToolName } from "../mcp";
 import { CodexClient, CodexError } from "../wire/codex/client";
 import { frameProblem } from "../wire/process";
@@ -1050,6 +1052,8 @@ function callOf(item: CodexItem, cwd: string): { tool: string; args: Record<stri
 			return { tool: "web_search", args: { query: item.query ?? "" } };
 		case "imageView":
 			return { tool: "read", args: { path: item.path ?? "" } };
+		case "imageGeneration":
+			return { tool: "generate_image", args: { subject: item.revisedPrompt ?? "" } };
 		default:
 			return undefined;
 	}
@@ -1060,7 +1064,7 @@ function callEnd(
 	item: CodexItem,
 	streamed: string,
 	cwd: string,
-): { output: string; isError: boolean; exitCode?: number; changes?: FileChange[] } {
+): { output: string; isError: boolean; exitCode?: number; changes?: FileChange[]; images?: ImageContent[] } {
 	const failed = item.status === "failed" || item.status === "declined";
 	switch (item.type) {
 		case "commandExecution": {
@@ -1093,10 +1097,36 @@ function callEnd(
 			return { output, isError: failed, changes: failed ? undefined : changes };
 		}
 		case "mcpToolCall": {
-			const text = (item.result?.content ?? [])
+			const content = typeof item.result === "object" && item.result !== null ? item.result.content : [];
+			const text = content
 				.flatMap(part => (isRecord(part) && typeof part.text === "string" ? [part.text] : []))
 				.join("\n");
-			return { output: item.error?.message ?? (text || streamed), isError: failed || item.error != null };
+			const images = imageParts(content);
+			return {
+				output: item.error?.message ?? (text || streamed),
+				isError: failed || item.error != null,
+				...(images.length > 0 && { images }),
+			};
+		}
+		case "imageView": {
+			const image = item.path === undefined ? undefined : imageFile(item.path);
+			return image
+				? { output: "", isError: failed, images: [image] }
+				: { output: `The picture is no longer at ${item.path ?? "its path"}.`, isError: failed };
+		}
+		case "imageGeneration": {
+			// Codex tells the picture it made in base64, of the kind of the file it saved it to (PNG unless it says);
+			// a thread read back may keep only the file.
+			const made = typeof item.result === "string" && item.result ? item.result : undefined;
+			const mimeType = item.savedPath ? Bun.file(item.savedPath).type : "image/png";
+			const image = made
+				? { type: "image" as const, data: made, mimeType }
+				: item.savedPath
+					? imageFile(item.savedPath)
+					: undefined;
+			return image
+				? { output: item.savedPath ?? "", isError: failed, images: [image] }
+				: { output: "The picture was not made.", isError: failed };
 		}
 		case "webSearch":
 			return { output: item.query ?? "", isError: failed };

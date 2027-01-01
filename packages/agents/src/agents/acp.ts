@@ -3,6 +3,7 @@
  * conversations. What differs between ACP agents (their command, their tools' names, steering, how they say a turn
  * failed) comes in an {@link AcpAgentSpec}; everything else is here once.
  */
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type AvailableCommand,
@@ -74,6 +75,8 @@ interface Tracked {
 	call: ToolCall;
 	/** The output told so far. */
 	output: string;
+	/** The pictures it put out so far. */
+	images: ImageContent[];
 }
 
 interface Ask {
@@ -108,6 +111,14 @@ function textOfContent(content: readonly ToolCallContent[] | null | undefined): 
 	return (content ?? [])
 		.map(item => (item.type === "content" && item.content.type === "text" ? item.content.text : ""))
 		.join("");
+}
+
+function imagesOfContent(content: readonly ToolCallContent[]): ImageContent[] {
+	return content.flatMap(item =>
+		item.type === "content" && item.content.type === "image"
+			? [{ type: "image" as const, data: item.content.data, mimeType: item.content.mimeType }]
+			: [],
+	);
 }
 
 const ACTIONS: Partial<Record<ToolKind, "command" | "edit" | "fetch" | "plan">> = {
@@ -511,6 +522,18 @@ class AcpAgent implements Agent {
 				if (update.content.type === "text" && update.content.text) {
 					if (this.#turn) this.#turn.line = lastLine(this.#turn.line + update.content.text);
 					this.#emit({ type: "text", delta: update.content.text });
+				} else if (update.content.type === "image") {
+					// Our messages hold no pictures: one the agent says is a step of its own that put it out.
+					const call = `image-${crypto.randomUUID()}`;
+					const { data, mimeType } = update.content;
+					this.#emit({ type: "tool_start", call, tool: "image", args: {} });
+					this.#emit({
+						type: "tool_end",
+						call,
+						output: "",
+						isError: false,
+						images: [{ type: "image", data, mimeType }],
+					});
 				}
 				return;
 			case "agent_thought_chunk":
@@ -519,7 +542,7 @@ class AcpAgent implements Agent {
 				}
 				return;
 			case "tool_call":
-				this.#calls.set(update.toolCallId, { call: update, output: "" });
+				this.#calls.set(update.toolCallId, { call: update, output: "", images: [] });
 				this.#emit({ type: "tool_start", call: update.toolCallId, ...this.#spec.tool(update) });
 				await this.#progress(update.toolCallId, update);
 				return;
@@ -589,7 +612,10 @@ class AcpAgent implements Agent {
 		if (output.startsWith(tracked.output) && output.length > tracked.output.length) {
 			this.#emit({ type: "tool_output", call: id, delta: output.slice(tracked.output.length) });
 		}
-		if (update.content) tracked.output = output;
+		if (update.content) {
+			tracked.output = output;
+			tracked.images = imagesOfContent(update.content);
+		}
 		if (update.status !== "completed" && update.status !== "failed") return;
 		this.#calls.delete(id);
 		const changes: FileChange[] = [];
@@ -609,6 +635,7 @@ class AcpAgent implements Agent {
 			output: tracked.output || (typeof raw === "string" ? raw : raw == null ? "" : JSON.stringify(raw)),
 			isError: update.status === "failed",
 			...(changes.length > 0 && { changes }),
+			...(tracked.images.length > 0 && { images: tracked.images }),
 		});
 	}
 

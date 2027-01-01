@@ -446,6 +446,16 @@ describe("Claude Code as an agent", () => {
 		});
 	});
 
+	it("gives a picture a call read back with the call's end", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		await run.agent.open(undefined, ASK);
+		await run.agent.prompt({ id: "1", text: "picture" });
+		const end = (await run.turn()).find(event => event.type === "tool_end");
+		expect(end).toMatchObject({ output: "", images: [{ type: "image", data: "aGk=", mimeType: "image/png" }] });
+		await run.agent.close();
+	});
+
 	it("names an MCP server's tool as Omoi Agent's card reads it: the server whole, then the tool", () => {
 		expect(ompTool("mcp__github_tools__create_issue", { title: "x" })).toEqual({
 			tool: "mcp__github-tools_create_issue",

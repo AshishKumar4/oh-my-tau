@@ -310,6 +310,8 @@ export type AgentEvent =
 			readonly changes?: readonly FileChange[];
 			/** What a web search found. */
 			readonly sources?: readonly { readonly title: string; readonly url: string }[];
+			/** Pictures the call put out: one it looked at, or made. */
+			readonly images?: readonly ImageContent[];
 	  } & OfSubagent)
 	/** The agent's plan, whole, as it stands now. */
 	| { readonly type: "plan"; readonly todos: readonly TodoItem[] }

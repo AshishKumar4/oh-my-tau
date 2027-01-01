@@ -12,6 +12,8 @@ import { getAgentDir, getModelDbPath, isRecord } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
 import { branchOf, jsonRecords, type Link, type Step, standing, type TimedEvent, TurnEnds, WentBack } from "../history";
 import { findPi, piAgentDir } from "../wire/pi/program";
+import { imageParts } from "../images";
+import { textPart } from "../wire/pi/protocol";
 import { callEnd, callStart, decode, errorSentence, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
 
 const pathInput = type({ path: "string", "offset?": "number", "limit?": "number" });
@@ -204,8 +206,6 @@ export function piAgent(start: AgentStart, program: string, folders: PiFolders =
 	return rpcAgent(piSpec(folders), start, program);
 }
 
-const textPart = type({ type: "'text'", text: "string" });
-const imagePart = type({ type: "'image'", data: "string", mimeType: "string" });
 const thinkingPart = type({ type: "'thinking'", thinking: "string" });
 const callPart = type({ type: "'toolCall'", id: "string", name: "string", "arguments?": { "[string]": "unknown" } });
 
@@ -214,14 +214,11 @@ function userSaid(content: unknown): { text: string; images: ImageContent[] } {
 	if (typeof content === "string") return { text: content, images: [] };
 	const parts = Array.isArray(content) ? content : [];
 	let text = "";
-	const images: ImageContent[] = [];
 	for (const part of parts) {
 		const words = textPart(part);
 		if (!(words instanceof type.errors)) text += words.text;
-		const image = imagePart(part);
-		if (!(image instanceof type.errors)) images.push({ type: "image", data: image.data, mimeType: image.mimeType });
 	}
-	return { text, images };
+	return { text, images: imageParts(parts) };
 }
 
 /** An entry of a pi session file on its branches; its header is none. */

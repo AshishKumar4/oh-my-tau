@@ -149,7 +149,7 @@ async function toolCall(
 	index: number,
 	name: string,
 	input: Record<string, unknown>,
-	result: { content: string; isError?: boolean; structured?: unknown },
+	result: { content: string | unknown[]; isError?: boolean; structured?: unknown },
 	parent: string | null = null,
 ): Promise<string> {
 	const id = `toolu_${crypto.randomUUID().slice(0, 8)}`;
@@ -498,6 +498,14 @@ async function runTurn(text: string, uuid: string | undefined, content: unknown)
 			});
 			write({ type: "system", subtype: "status", status: null, compact_result: "success", ...common() });
 			result({ text: "" });
+			return;
+		}
+		case "picture": {
+			// A picture read: Claude gives it back as the result's image block.
+			const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } };
+			await toolCall(0, "Read", { file_path: `${process.cwd()}/picture.png` }, { content: [picture] });
+			block(1, { type: "text", text: "A picture." });
+			result({ text: "A picture." });
 			return;
 		}
 		case "subagent": {

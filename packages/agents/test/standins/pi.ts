@@ -241,6 +241,20 @@ async function runPrompt(text: string, images: number, request: string | undefin
 				},
 				isError: false,
 			});
+			// A picture read: its result carries it.
+			write({ type: "tool_execution_start", toolCallId: "t6", toolName: "read", args: { path: "picture.png" } });
+			write({
+				type: "tool_execution_end",
+				toolCallId: "t6",
+				toolName: "read",
+				result: {
+					content: [
+						{ type: "text", text: "Read picture.png" },
+						{ type: "image", data: "aGk=", mimeType: "image/png" },
+					],
+				},
+				isError: false,
+			});
 			if (omp) {
 				const subagent = { id: "s1", agent: "explore", agentSource: "bundled", index: 0 };
 				write({

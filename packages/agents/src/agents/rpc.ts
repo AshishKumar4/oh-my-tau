@@ -20,6 +20,7 @@ import type {
 	TurnEndReason,
 } from "../agent";
 import { sessionPath } from "../diff";
+import { imageParts } from "../images";
 import { TurnLife } from "../turn";
 import { frameProblem } from "../wire/process";
 import { type PiClientEvent, PiClient } from "../wire/pi/client";
@@ -165,6 +166,7 @@ export function callEnd(
 ): AgentEvent {
 	const patch = patched(result.details);
 	const found = searched(result.details);
+	const images = imageParts(result.content);
 	const file = path === undefined ? undefined : sessionPath(cwd, path);
 	return {
 		type: "tool_end",
@@ -177,6 +179,7 @@ export function callEnd(
 			found.response.sources.length > 0 && {
 				sources: found.response.sources.map(source => ({ title: source.title, url: source.url })),
 			}),
+		...(images.length > 0 && { images }),
 	};
 }
 

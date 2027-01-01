@@ -122,6 +122,11 @@ describe("pi as an agent over its RPC", () => {
 		expect(turn.find(event => event.type === "tool_end" && event.call === "t2")).toMatchObject({
 			changes: [{ path: "a.txt", kind: "update", diff: `--- ${file}\n+++ ${file}\n@@ -1 +1 @@\n-one\n+two\n` }],
 		});
+		// A picture a call read comes with its end.
+		expect(turn.find(event => event.type === "tool_end" && event.call === "t6")).toMatchObject({
+			output: "Read picture.png",
+			images: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
+		});
 		expect(turn.filter(event => event.type === "usage").at(-1)).toEqual({
 			type: "usage",
 			contextTokens: 4200,

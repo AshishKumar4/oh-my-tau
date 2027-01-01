@@ -225,6 +225,7 @@ describe("a Codex session", () => {
 			["run ls", "m2"],
 			["edit a.txt", "m3"],
 			["mcp the docs", "m4"],
+			["picture", "m5"],
 		]) {
 			const from = live.client.frames.length;
 			await live.client.call({ type: "prompt", message, submission });
@@ -242,6 +243,26 @@ describe("a Codex session", () => {
 					: [],
 			);
 		expect(calls).toContain(mcpToolName("team_docs", "lookup"));
+		// A picture Codex looked at and one it made: its calls' results carry them, as Omoi Agent's own carry theirs.
+		const pictures = live.session.sessionManager
+			.getBranch()
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "toolResult"
+					? [
+							[
+								entry.message.toolName,
+								entry.message.content.flatMap(part =>
+									part.type === "image" ? [part.mimeType, part.data] : [],
+								),
+							],
+						]
+					: [],
+			)
+			.filter(([, images]) => images.length > 0);
+		expect(pictures).toEqual([
+			["read", ["image/png", "aGk="]],
+			["generate_image", ["image/png", "Zm94"]],
+		]);
 		for (const stop of stops.splice(0)) await stop();
 
 		const binary = await standinProgram(home.path(), "codex");
@@ -252,6 +273,7 @@ describe("a Codex session", () => {
 		});
 		const told = await codex.history(thread);
 		await codex.close();
+		expect(told.flatMap(({ event }) => (event.type === "tool_end" ? (event.images ?? []) : []))).toHaveLength(2);
 		const written: { role: string; text: string }[] = [];
 		let now = 0;
 		const steps = new Steps(

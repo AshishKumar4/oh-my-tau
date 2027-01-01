@@ -228,6 +228,7 @@ export class ClaudeTranslator {
 						sources.push(...hits.content.map(hit => ({ title: hit.title, url: hit.url })));
 				}
 			}
+			const images = pictures(result.content);
 			this.#emit({
 				type: "tool_end",
 				call: result.tool_use_id,
@@ -235,6 +236,7 @@ export class ClaudeTranslator {
 				isError: result.is_error ?? false,
 				...(changes.length > 0 && { changes }),
 				...(sources.length > 0 && { sources }),
+				...(images.length > 0 && { images }),
 				...(subagent && { subagent }),
 			});
 		}
@@ -248,8 +250,8 @@ export class ClaudeTranslator {
 
 const imageBlock = type({ type: "'image'", source: { data: "string", media_type: "string" } });
 
-function pictures(record: Record<string, unknown>): ImageContent[] {
-	const content = isRecord(record.message) ? record.message.content : undefined;
+/** The pictures among Claude's content blocks: a message's, a tool result's. */
+function pictures(content: unknown): ImageContent[] {
 	if (!Array.isArray(content)) return [];
 	return content.flatMap(block => {
 		const image = imageBlock(block);
@@ -329,7 +331,7 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 		const { message } = record;
 		if (step === "typed") {
 			const typed = typedMessage(record);
-			const images = pictures(record);
+			const images = pictures(isRecord(message) ? message.content : undefined);
 			told.push({
 				at: time,
 				event: { type: "user_message", text: typed?.text ?? "", ...(images.length > 0 && { images }) },

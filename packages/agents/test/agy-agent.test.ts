@@ -182,6 +182,24 @@ describe("agy as an agent over ACP", () => {
 		await again.agent.close();
 	});
 
+	it("gives a call's picture with its end, and one it says as a step of its own", async () => {
+		await using dir = await TempDir.create("@agy-agent-");
+		const run = await start(dir);
+		await run.agent.open(undefined, ASK);
+		await run.agent.prompt({ id: "1", text: "picture" });
+		const turn = await run.turn();
+		const picture = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
+		const ends = turn.filter(event => event.type === "tool_end");
+		expect(ends).toEqual([
+			{ type: "tool_end", call: "call-3", output: "", isError: false, images: [picture] },
+			{ type: "tool_end", call: expect.stringMatching(/^image-/), output: "", isError: false, images: [picture] },
+		]);
+		expect(turn.find(event => event.type === "tool_start" && event.call === ends[1]?.call)).toMatchObject({
+			tool: "image",
+		});
+		await run.agent.close();
+	});
+
 	it("resumes a conversation in another process on the same home, with the words it holds, and copies it", async () => {
 		await using dir = await TempDir.create("@agy-agent-");
 		const first = await start(dir);

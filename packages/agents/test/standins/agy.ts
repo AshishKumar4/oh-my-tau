@@ -267,6 +267,22 @@ new AgentSideConnection(
 							});
 							return;
 						}
+						case "picture": {
+							// A picture a call read, and one it says in its message.
+							const picture = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
+							await tell(sessionId, {
+								sessionUpdate: "tool_call",
+								toolCallId: "call-3",
+								title: "picture.png",
+								kind: "read",
+								status: "completed",
+								content: [{ type: "content", content: picture }],
+							});
+							await tell(sessionId, { sessionUpdate: "agent_message_chunk", content: picture });
+							await say(sessionId, saved, "Two pictures.");
+							finish({ stopReason: "end_turn" });
+							return;
+						}
 						case "ask": {
 							asking++;
 							const answer = await connection.unstable_createElicitation({
