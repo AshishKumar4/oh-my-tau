@@ -13,6 +13,7 @@ import { leaveDaemonAsIs } from "../daemon/client";
 import { Gateway, type PairingOffer } from "./gateway";
 import { Hub } from "./hub";
 import { DeviceStore, loadIdentity, type RemoteDevice } from "./identity";
+import { recentWork } from "./pc";
 
 /** Fixed, so the private network can allow this port and no other. */
 export const REMOTE_PORT = 47_821;
@@ -98,6 +99,8 @@ export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 		throw error;
 	}
 	hub.start();
+	// Looks through the agents' folders once now: what it finds is remembered, and the first list waits for none of it.
+	recentWork().catch(error => logger.warn("omp remote: recent work", { error: String(error) }));
 	postmortem.exitCleanlyOnStopSignals();
 	postmortem.register("remote-serve", async () => {
 		await gateway.stop();
