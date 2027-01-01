@@ -114,7 +114,12 @@ export async function readConversation(configDir: string, cwd: string, id: strin
 		}
 		if (!isRecord(record) || typeof record.uuid !== "string" || record.isSidechain === true) continue;
 		const parent = typeof record.parentUuid === "string" ? record.parentUuid : undefined;
-		entries.set(record.uuid, { uuid: record.uuid, origin: originOf(record), parent, typed: typedMessage(record) });
+		entries.set(record.uuid, {
+			uuid: record.uuid,
+			origin: originOf(record, record.uuid),
+			parent,
+			typed: typedMessage(record),
+		});
 		last = record.uuid;
 	}
 	const chain: Entry[] = [];
@@ -140,9 +145,9 @@ export function typedInputs(chain: readonly Entry[]): ({ uuid: string; origin: s
  * The record a record of a Claude transcript stands for: itself, or, in a copy of a conversation, the record it was
  * copied from (`forkedFrom`), which a copy may give a fresh uuid. An input is known by it across copies.
  */
-export function originOf(record: Record<string, unknown>): string {
+export function originOf(record: Record<string, unknown>, uuid: string): string {
 	const from = isRecord(record.forkedFrom) ? record.forkedFrom.messageUuid : undefined;
-	return typeof from === "string" ? from : String(record.uuid);
+	return typeof from === "string" ? from : uuid;
 }
 
 /**

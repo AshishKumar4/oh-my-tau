@@ -19,7 +19,7 @@ import { piHistory, piLink, piSessionFile, piStep } from "./agents/pi";
 import { ends, jsonRecords, records, standing, type TimedEvent, WentBack } from "./history";
 import { Steps } from "./session/steps";
 import { findCodex } from "./wire/codex/program";
-import { LINE_ENTRY, lineData, readRecord } from "./session/line";
+import { readIn } from "./session/reading";
 import { AGENT_SESSION_ENTRY, type AgentSessionRecord } from "./session/session";
 import { transcriptFile, typedMessage } from "./agents/claude-transcript";
 import { piSessionsDir } from "./wire/pi/program";
@@ -627,40 +627,23 @@ export async function importConversation(
 		// On disk from the start, so that each entry is written as it is read: a conversation with no whole turn yet
 		// is a session too.
 		await manager.ensureOnDisk();
-		let time = saved.created;
-		let through: string | undefined;
-		const steps = new Steps(
-			{ append: message => manager.appendMessage(message), emit: () => {}, streaming: () => {} },
-			() => ({ provider: saved.agent, model: saved.agent }),
-			() => time,
+		// Through the session's one comparison: its whole turns, each input with its record in the program's
+		// conversation, and how far it read.
+		const events = await Array.fromAsync(source.history(saved.id, saved.cwd));
+		readIn(
+			{
+				manager,
+				writer: now =>
+					new Steps(
+						{ append: message => manager.appendMessage(message), emit: () => {}, streaming: () => {} },
+						() => ({ provider: saved.agent, model: saved.agent }),
+						now,
+					),
+			},
+			{ id: saved.id },
+			{ events, all: true },
+			[],
 		);
-		// Whole turns only: a turn still running at the end comes with the session's next reading.
-		let turn: TimedEvent[] = [];
-		for await (const told of source.history(saved.id, saved.cwd)) {
-			turn.push(told);
-			if (told.event.type !== "turn_end") continue;
-			for (const { at, event } of turn) {
-				time = at;
-				steps.write(event);
-				// Each input with its record in the program's conversation, as the session keeps one typed there: the
-				// same words typed again after going back there are another input.
-				if (event.type === "user_message" && event.entry !== undefined) {
-					manager.appendCustomEntry(
-						LINE_ENTRY,
-						lineData({
-							op: "took",
-							entry: event.entry,
-							...(event.position !== undefined && { position: event.position }),
-						}),
-					);
-				}
-			}
-			turn = [];
-			through = told.cursor ?? through;
-			// The program keeps the conversation itself: what is written stays on disk, not in memory.
-			manager.setReaderHeldThrough(manager.getLeafId() ?? undefined);
-		}
-		if (through !== undefined) manager.appendCustomEntry(LINE_ENTRY, readRecord(saved.id, through));
 		await manager.flush();
 		const file = manager.getSessionFile();
 		await manager.close();
