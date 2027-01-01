@@ -110,6 +110,12 @@ pub fn passage_source(kind: String, passage: String) -> String {
 	note::source(&kind, &passage)
 }
 
+/// The start of a quote, as much as about `lines` lines hold; none when that is all of it.
+#[uniffi::export]
+pub fn quote_start(quote: Vec<FeedbackQuote>, lines: u32) -> Option<Vec<FeedbackQuote>> {
+	note::quote_start(&quote, lines as usize)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

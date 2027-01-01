@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::text::first_line;
+use crate::text::{first_line, start_of, tight};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
@@ -193,6 +193,32 @@ pub fn read(message: &str) -> Option<Feedback> {
 	}
 }
 
+/// How many letters of a quote go in a line, about.
+const QUOTE_LINE: usize = 72;
+
+/// The start of a quote, as much as about `lines` lines hold; none when that is all of it.
+pub fn quote_start(quote: &[FeedbackQuote], lines: usize) -> Option<Vec<FeedbackQuote>> {
+	let (mut start, mut room) = (Vec::new(), lines);
+	for part in quote {
+		if room == 0 {
+			return Some(start);
+		}
+		let (shown, takes) = match part {
+			FeedbackQuote::Words(words) => {
+				let takes = words.split('\n').map(|line| 1 + line.chars().count() / QUOTE_LINE).sum();
+				(FeedbackQuote::Words(if takes > room { start_of(&tight(words), room * QUOTE_LINE, room) } else { words.clone() }), takes)
+			}
+			FeedbackQuote::Table(rows) => (FeedbackQuote::Table(rows.iter().take(room).cloned().collect()), rows.len()),
+		};
+		start.push(shown);
+		if takes > room {
+			return Some(start);
+		}
+		room -= takes;
+	}
+	None
+}
+
 /// The quote `text` begins with, in quotation marks or in a fence, and what is after it.
 fn quote_in(text: &str) -> Option<(&str, &str)> {
 	if let Some(line) = text.strip_prefix('"') {
@@ -312,6 +338,12 @@ mod tests {
 		let cells = |row: [&str; 3]| row.map(str::to_owned).to_vec();
 		assert_eq!(one.source.as_deref(), Some("your reply"));
 		assert_eq!(one.comments[0].quote, [FeedbackQuote::Words("How:".into()), FeedbackQuote::Table(vec![cells(["", "Chat", "Shared"]), cells(["agy", "Easiest", "Unclear"]), cells(["pi", "RPC", ""])])]);
+
+		let (words, table) = (&one.comments[0].quote[0], &one.comments[0].quote[1]);
+		assert_eq!(quote_start(&one.comments[0].quote, 4), None);
+		let FeedbackQuote::Table(rows) = table else { panic!("a table") };
+		assert_eq!(quote_start(&one.comments[0].quote, 3), Some(vec![words.clone(), FeedbackQuote::Table(rows[..2].to_vec())]));
+		assert!(matches!(quote_start(&[FeedbackQuote::Words("word ".repeat(200))], 2).as_deref(), Some([FeedbackQuote::Words(start)]) if start.len() < 200));
 
 		for other in ["", "# Feedback", "# Feedback on the site\n\nIt is good.", "Hello\n\n## 1. General feedback\n\nNo."] {
 			assert_eq!(read(other), None, "{other}");
