@@ -293,7 +293,7 @@ export class SessionClient {
 			case "set_session_name":
 			case "name_session": {
 				const name = command.name.trim();
-				if (!name || !(await session.sessionManager.setSessionName(name, "user")))
+				if (!name || !(await session.name(name, "user")))
 					return rpcError(id, command.type, "Session name cannot be empty");
 				return rpcSuccess(id, command.type);
 			}

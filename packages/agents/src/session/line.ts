@@ -37,10 +37,10 @@ export type LineRecord =
 	| { readonly op: "remove" | "send" | "back" | "doubt" | "again"; readonly id: string }
 	| { readonly op: "hold" }
 	/**
-	 * The transcript holds the program's saved conversation through `cursor`, as its history tells it: a later
-	 * reading goes on after it.
+	 * The transcript holds the program's saved conversation `conversation` through `cursor`, as its history tells it:
+	 * a later reading goes on after it. Without `cursor`, the conversation begins here: a reading takes all of it.
 	 */
-	| { readonly op: "read"; readonly cursor: string }
+	| { readonly op: "read"; readonly conversation: string; readonly cursor?: string }
 	/**
 	 * The program has an input in its conversation: one the session sent (`id`), or one typed in its own window; at
 	 * `position` where the program counts its inputs. `text` and `images`: its words and pictures, where the user told
@@ -58,19 +58,27 @@ export type LineRecord =
  * The data of the record that the transcript holds the program's saved conversation through `cursor`, for an entry
  * of {@link LINE_ENTRY}: what one that makes a transcript of a conversation writes at its end.
  */
-export function readRecord(cursor: string): LineRecord & { readonly v: number } {
-	return { op: "read", cursor, v: LINE_VERSION };
+export function readRecord(conversation: string, cursor: string): LineRecord & { readonly v: number } {
+	return { op: "read", conversation, cursor, v: LINE_VERSION };
 }
 
-/** Where the branch's record last read the program's saved conversation to; undefined when it never did. */
-export function lastRead(branch: readonly SessionEntry[]): string | undefined {
-	let cursor: string | undefined;
+/**
+ * Where the branch's record last read the program's saved conversation `conversation` to: `cursor` undefined for one
+ * that began in the transcript before any of it was read; undefined when the record never read it.
+ */
+export function lastRead(branch: readonly SessionEntry[], conversation: string): { cursor?: string } | undefined {
+	let read: { cursor?: string } | undefined;
 	for (const entry of branch) {
-		if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) continue;
-		const record = lineRecord(entry.data);
-		if (record?.op === "read") cursor = record.cursor;
+		const record = readOf(entry);
+		if (record?.conversation === conversation) read = record.cursor === undefined ? {} : { cursor: record.cursor };
 	}
-	return cursor;
+	return read;
+}
+
+function readOf(entry: SessionEntry): Extract<LineRecord, { op: "read" }> | undefined {
+	if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) return undefined;
+	const record = lineRecord(entry.data);
+	return record?.op === "read" ? record : undefined;
 }
 
 /** Where the record and the program's conversation are known to agree: the inputs it took, by id and by place. */
@@ -117,11 +125,19 @@ export function agreed(branch: readonly SessionEntry[]): Agreed {
 	return { ids, ...(position !== undefined && { position }), unplaced: [...unplaced.values()] };
 }
 
+/** An input of the program's conversation, with its place where the program counts its inputs. */
+export interface ReadInput {
+	readonly input: HeldInput;
+	readonly position?: number;
+}
+
 /**
- * An input the conversation holds that the record lacked, in the conversation's order, with its place: one that was
- * on its way, one the record took without knowing its place, or one nobody sent (typed in the program's own window).
+ * An input the conversation holds after what the record and the conversation agree on, in the conversation's order,
+ * as the comparison finds it: one the transcript holds already (`known`), one that was on its way (`arrived`), one the
+ * record took without knowing its place (`placed`), or one nobody sent: typed in the program's own window.
  */
 export type Settled = { readonly position?: number } & (
+	| { readonly known: true }
 	| { readonly arrived: string }
 	| { readonly placed: string }
 	| { readonly typed: HeldInput }
@@ -129,6 +145,7 @@ export type Settled = { readonly position?: number } & (
 
 /** How the reopened conversation stands to what the record knows was sent. */
 export interface Settlement {
+	/** One for each input compared, in its order. */
 	readonly inputs: readonly Settled[];
 	/** What was on its way and the conversation is told to lack. */
 	readonly lacking: readonly string[];
@@ -137,29 +154,43 @@ export interface Settlement {
 }
 
 /**
- * The one comparison of the record with a conversation as it opened again: the held inputs after the last one both
- * know, by id where the program keeps ids, else by the program's own place, are what the record lacks. Among them,
- * one that was on its way is known by its id; by its words only where it was the single one on its way and the
- * program keeps no ids, and after those the record took without knowing their place.
+ * The one comparison of the record with a conversation as it opened again. `read`: the conversation's inputs after
+ * what both know, undefined when nothing places them; `ours`: those of them the transcript holds already, in order
+ * (see {@link since}). Each is known by its id where the program keeps ids, else by its words: one of ours in order,
+ * one the record took without knowing its place, and one that was on its way only where it was the single one.
  */
-export function settle(opened: AgentConversation, record: Agreed, onWay: readonly Words[]): Settlement {
-	const held = opened.inputs;
-	const fresh = held && freshInputs(held, opened.inputsFrom, record);
-	if (!held || !fresh) return { inputs: [], lacking: [], unknown: onWay.map(item => item.id) };
-	const keepsNumbers = held.some(input => input.id !== undefined);
+export function settle(
+	read: readonly ReadInput[] | undefined,
+	record: Agreed,
+	onWay: readonly Words[],
+	options: { keepsNumbers: boolean; ours?: readonly HeldInput[] },
+): Settlement {
+	if (!read) return { inputs: [], lacking: [], unknown: onWay.map(item => item.id) };
+	const { keepsNumbers } = options;
+	const ours = options.ours ?? [];
+	const ourIds = new Set(ours.flatMap(item => (item.id === undefined ? [] : [item.id])));
+	let next = 0;
 	const waiting = new Map(onWay.map(item => [item.id, item]));
 	let byWords = !keepsNumbers && onWay.length === 1 ? onWay[0] : undefined;
 	const unplaced = [...record.unplaced];
 	const inputs: Settled[] = [];
-	for (const { input, position } of fresh) {
+	for (const { input, position } of read) {
 		const at = { ...(position !== undefined && { position }) };
+		const ourNext = ours[next];
+		if (input.id !== undefined ? ourIds.has(input.id) : ourNext !== undefined && sameWords(input, ourNext)) {
+			if (input.id === undefined) next++;
+			inputs.push({ known: true, ...at });
+			continue;
+		}
 		if (input.id !== undefined && waiting.has(input.id)) {
 			waiting.delete(input.id);
 			inputs.push({ arrived: input.id, ...at });
 			continue;
 		}
-		const known = input.id === undefined ? unplaced.findIndex(item => sameWords(input, item)) : -1;
-		const item = known >= 0 ? unplaced.splice(known, 1)[0] : undefined;
+		const found = unplaced.findIndex(item =>
+			input.id === undefined ? sameWords(input, item) : item.id === input.id,
+		);
+		const item = found >= 0 ? unplaced.splice(found, 1)[0] : undefined;
 		if (item) {
 			inputs.push({ placed: item.id, ...at });
 			continue;
@@ -178,20 +209,47 @@ export function settle(opened: AgentConversation, record: Agreed, onWay: readonl
 }
 
 /**
- * The held inputs the record lacks, each with its place where the program counts: those after the last one both know,
- * by id where the program keeps ids, else by the program's own place. Undefined when nothing places them.
+ * The held inputs of a conversation as it opened that the record lacks, each with its place where the program
+ * counts: those after the last one both know, by id where the program keeps ids, else by the program's own place.
+ * Undefined when the program tells none, or nothing places them.
  */
-function freshInputs(
-	held: readonly HeldInput[],
-	from: number | undefined,
-	record: Agreed,
-): { input: HeldInput; position?: number }[] | undefined {
+export function freshInputs(opened: AgentConversation, record: Agreed): ReadInput[] | undefined {
+	const held = opened.inputs;
+	if (!held) return undefined;
+	const from = opened.inputsFrom;
 	const placed = held.map((input, index) => ({ input, ...(from !== undefined && { position: from + index }) }));
 	const last = held.findLastIndex(input => input.id !== undefined && record.ids.has(input.id));
 	if (last >= 0) return placed.slice(last + 1);
 	if (from !== undefined)
 		return placed.filter(({ position }) => position !== undefined && position > (record.position ?? -1));
 	return record.ids.size === 0 && record.position === undefined ? placed : undefined;
+}
+
+/**
+ * The inputs the transcript holds since it last read the program's conversation, in their order: what a reading
+ * after that finds again, where a turn ended before its place was noted. `all`: since the conversation began, for a
+ * reading of all of it. One the record took without knowing its place is left: the reading places it.
+ */
+export function since(branch: readonly SessionEntry[], conversation: string, record: Agreed, all = false): HeldInput[] {
+	const unplaced = new Set(record.unplaced.map(item => item.id));
+	let held: HeldInput[] = [];
+	for (const entry of branch) {
+		const read = readOf(entry);
+		if (read?.conversation === conversation && (!all || read.cursor === undefined)) {
+			held = [];
+			continue;
+		}
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const { content, submission } = entry.message;
+		if (submission !== undefined && unplaced.has(submission)) continue;
+		const parts = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+		held.push({
+			...(submission !== undefined && { id: submission }),
+			text: parts.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n"),
+			images: parts.filter(part => part.type === "image").length,
+		});
+	}
+	return held;
 }
 
 /**
@@ -209,9 +267,9 @@ export function holdsInput(opened: AgentConversation, last: { id: string; positi
 	return undefined;
 }
 
-/** Whether a held input without an id has the words and pictures of `words`. */
-function sameWords(held: HeldInput, words: Words): boolean {
-	return held.text === words.text && (held.images ?? 0) === words.images;
+/** Whether two inputs have the same words and as many pictures. */
+function sameWords(held: HeldInput, words: HeldInput): boolean {
+	return held.text === words.text && (held.images ?? 0) === (words.images ?? 0);
 }
 
 /** Where a message stands that the record holds and the conversation does not. */
@@ -308,7 +366,14 @@ function lineRecord(data: unknown): LineRecord | undefined {
 		};
 	}
 	if (data.op === "hold") return { op: "hold" };
-	if (data.op === "read") return typeof data.cursor === "string" ? { op: "read", cursor: data.cursor } : undefined;
+	if (data.op === "read") {
+		if (typeof data.conversation !== "string") return undefined;
+		return {
+			op: "read",
+			conversation: data.conversation,
+			...(typeof data.cursor === "string" && { cursor: data.cursor }),
+		};
+	}
 	if (typeof data.id !== "string") return undefined;
 	if (data.op === "edit") {
 		if (typeof data.text !== "string") return undefined;

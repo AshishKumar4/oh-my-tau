@@ -615,7 +615,7 @@ export async function importConversation(
 			turn = [];
 			through = told.cursor ?? through;
 		}
-		if (through !== undefined) manager.appendCustomEntry(LINE_ENTRY, readRecord(through));
+		if (through !== undefined) manager.appendCustomEntry(LINE_ENTRY, readRecord(saved.id, through));
 		// A conversation with no whole turn yet is a session too.
 		await manager.ensureOnDisk();
 		await manager.flush();

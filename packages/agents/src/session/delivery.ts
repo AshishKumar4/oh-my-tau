@@ -10,13 +10,17 @@ import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TakenMessages } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
 import type { Agent, AgentConversation, AgentInput } from "../agent";
+import type { TimedEvent } from "../history";
 import {
 	agreed,
+	freshInputs,
 	LINE_ENTRY,
 	LINE_VERSION,
 	type LineMessage,
 	type LineRecord,
 	outstanding,
+	type ReadInput,
+	since,
 	settle,
 	type Words,
 } from "./line";
@@ -61,11 +65,22 @@ export interface Sent {
 	readonly call: Promise<boolean>;
 }
 
+/**
+ * The program's conversation read back (see `SavedSource.history`): after what the transcript last read of it, or
+ * `all` of it, where it went back before that; `unread` where it keeps one that could not be read now.
+ */
+export type Reading = { readonly events: readonly TimedEvent[]; readonly all: boolean } | { readonly unread: true };
+
 /** What the way of the messages needs of the session. */
 export interface DeliveryHost {
 	readonly sessionManager: SessionManager;
 	readonly taken: TakenMessages;
 	readonly steps: Steps;
+	/**
+	 * A writer of what is read back from the program's conversation, each step at the time `now` tells: it only
+	 * appends, and no client hears it as live.
+	 */
+	readBack(now: () => number): Steps;
 	/** Whether the message `label` names arrived, as the user tells (see `Dialogs.doubt`). */
 	doubt(label: string, signal: AbortSignal): Promise<"again" | "arrived" | undefined>;
 	/** The program that runs now. */
@@ -127,6 +142,11 @@ export class Delivery {
 	/** Whether the line may go to the agent now, as far as the messages go. */
 	get sends(): boolean {
 		return this.#recovered && !this.#held && this.#doubts.size === 0;
+	}
+
+	/** What was on its way, or in doubt, is to be settled by the conversation. */
+	get unsettled(): boolean {
+		return this.#inDoubt.length > 0 || this.#doubts.size > 0;
 	}
 
 	/** Whether the program is needed: something waits, or what was on its way is to be settled. */
@@ -348,11 +368,17 @@ export class Delivery {
 	}
 
 	/**
-	 * What a crash left between the agent taking a message and the transcript noting it, settled by the one comparison
-	 * with the conversation as it opened (see `settle`): what was on its way and what was in doubt from before alike.
-	 * What the conversation holds is written; what it lacks waits in line again; where nothing tells, the user is asked.
+	 * Brings the transcript up to the conversation as it opened, by the one comparison of the two (see `settle`):
+	 * `reading`, the conversation after what the transcript last read of it, as the program's history tells it; where
+	 * the program keeps none the session reads, the inputs the conversation holds tell what it holds. Each whole turn
+	 * the transcript lacks comes in whole, each step at its time: one typed in the program's own window, and the answer
+	 * to a message that was on its way. A turn still running there comes with the next reading, as what a crash left
+	 * that the user settled. What was on its way and the conversation lacks waits in line again; where nothing tells,
+	 * the user is asked. Steps come with the time they happened in their messages; their entries carry this one's.
 	 */
-	async reconcile(opened: AgentConversation): Promise<void> {
+	async reconcile(opened: AgentConversation, read: Reading | undefined): Promise<void> {
+		const reading = read && "events" in read ? read.events : undefined;
+		const unread = read !== undefined && "unread" in read;
 		const asked = [...this.#doubts.values()];
 		for (const doubt of asked) doubt.asking?.abort();
 		this.#doubts.clear();
@@ -360,27 +386,61 @@ export class Delivery {
 		this.#inDoubt = [];
 		const recorded = new Set(asked.map(doubt => doubt.waiting.input.id));
 		const byId = new Map(doubts.map(doubt => [doubt.waiting.input.id, doubt]));
-		const settled = settle(
-			opened,
-			agreed(this.#host.sessionManager.getBranch()),
-			doubts.map(({ waiting }) => wordsOf(waiting.input)),
-		);
-		for (const input of settled.inputs) {
-			const at = { ...(input.position !== undefined && { position: input.position }) };
+		const branch = this.#host.sessionManager.getBranch();
+		const record = agreed(branch);
+		// Where the conversation could not be read, nothing comes in, and the user is asked of what was on its way.
+		const inputs = reading ? readInputs(reading) : unread ? undefined : freshInputs(opened, record);
+		const told: readonly Pick<TimedEvent, "at" | "event">[] = reading ?? heldEvents(inputs);
+		const settled = settle(inputs, record, onWayOf(doubts), {
+			keepsNumbers: [...(opened.inputs ?? []), ...(inputs ?? []).map(({ input }) => input)].some(
+				input => input.id !== undefined,
+			),
+			ours: read && "events" in read ? since(branch, opened.id, record, read.all) : [],
+		});
+		// What a turn that runs still holds comes with the next reading; what was told whole, here.
+		const whole = reading ? reading.findLastIndex(({ event }) => event.type === "turn_end") + 1 : told.length;
+		let time = Date.now();
+		const writer = this.#host.readBack(() => time);
+		let writing = false;
+		let next = 0;
+		for (const [index, { at, event }] of told.entries()) {
+			const isWhole = index < whole;
+			if (event.type !== "user_message") {
+				if (!writing) continue;
+				time = at;
+				writer.write(event);
+				continue;
+			}
+			const input = settled.inputs[next++];
+			writing = isWhole && input !== undefined && !("known" in input);
+			if (!input || "known" in input) continue;
+			const place = { ...(input.position !== undefined && { position: input.position }) };
+			time = at;
 			if ("arrived" in input) {
 				const doubt = byId.get(input.arrived);
 				if (!doubt) continue;
-				this.#write(doubt.waiting);
-				this.#noteNow({ op: "took", id: input.arrived, ...at });
+				writer.user(doubt.waiting.message);
+				this.#host.written();
+				// Its answer comes where its turn is whole; else the next reading places it by its words.
+				this.#noteNow(
+					isWhole ? { op: "took", id: input.arrived, ...place } : { op: "took", ...wordsOf(doubt.waiting.input) },
+				);
 				doubt.release();
+			} else if (!isWhole) {
+				continue;
 			} else if ("placed" in input) {
-				this.#noteNow({ op: "took", id: input.placed, ...at });
+				this.#noteNow({ op: "took", id: input.placed, ...place });
 			} else {
 				// Typed in the agent's own window while the session did not hear it.
-				this.#host.steps.user({ role: "user", content: input.typed.text, timestamp: Date.now() });
-				this.#noteNow({ op: "took", ...(input.typed.id !== undefined && { id: input.typed.id }), ...at });
+				writer.write(event);
+				this.#host.written();
+				const { id } = input.typed;
+				if (id !== undefined || input.position !== undefined)
+					this.#noteNow({ op: "took", ...(id !== undefined && { id }), ...place });
 			}
 		}
+		const through = reading?.[whole - 1]?.cursor;
+		if (through !== undefined) this.#noteNow({ op: "read", conversation: opened.id, cursor: through });
 		for (const id of settled.lacking) {
 			const doubt = byId.get(id);
 			if (!doubt) continue;
@@ -394,8 +454,17 @@ export class Delivery {
 			if (!recorded.has(id)) await this.#note({ op: "doubt", id });
 			this.#doubts.set(id, doubt);
 		}
+		await this.durable();
 		if (doubts.length > 0) this.#host.changed();
 		if (this.#recovered) this.askDoubts();
+	}
+
+	/**
+	 * The transcript holds the program's conversation through `cursor`: the agent told so as a turn ended. Without it,
+	 * the conversation begins now.
+	 */
+	readTo(conversation: string, cursor?: string): void {
+		this.#noteNow({ op: "read", conversation, ...(cursor !== undefined && { cursor }) });
 	}
 
 	/**
@@ -504,6 +573,42 @@ export class Delivery {
 /** An input as the program may hold it without its id. */
 function wordsOf(input: AgentInput): Words {
 	return { id: input.id, text: input.text, images: input.images?.length ?? 0 };
+}
+
+function onWayOf(doubts: readonly Held[]): Words[] {
+	return doubts.map(({ waiting }) => wordsOf(waiting.input));
+}
+
+/** The inputs a reading tells, in its order. */
+function readInputs(reading: readonly TimedEvent[]): ReadInput[] {
+	return reading.flatMap(({ event }) =>
+		event.type === "user_message"
+			? [
+					{
+						input: {
+							...(event.id !== undefined && { id: event.id }),
+							text: event.text,
+							...(event.images?.length && { images: event.images.length }),
+						},
+						...(event.position !== undefined && { position: event.position }),
+					},
+				]
+			: [],
+	);
+}
+
+/** Held inputs as a reading without answers tells them, each now. */
+function heldEvents(held: readonly ReadInput[] | undefined): Pick<TimedEvent, "at" | "event">[] {
+	const now = Date.now();
+	return (held ?? []).map(({ input, position }) => ({
+		at: now,
+		event: {
+			type: "user_message",
+			text: input.text,
+			...(input.id !== undefined && { id: input.id }),
+			...(position !== undefined && { position }),
+		},
+	}));
 }
 
 function waitingOf(message: LineMessage): Waiting {

@@ -30,7 +30,10 @@ import type {
 	Question,
 	TurnEndReason,
 } from "../agent";
-import { Delivery, type Submission, type Turn } from "./delivery";
+import { type TimedEvent, WentBack } from "../history";
+import type { SavedSource } from "../saved";
+import { Delivery, type Reading, type Submission, type Turn } from "./delivery";
+import { lastRead } from "./line";
 import { cutMessage, cutText } from "./secrets";
 import { modelPicker, sessionStatus, todoPhases } from "./status";
 import { Subagents } from "./subagents";
@@ -88,6 +91,12 @@ export interface SessionOptions {
 	 * names and goes on in that; the line of the other session stays there.
 	 */
 	readonly forks?: boolean;
+	/**
+	 * Where the program keeps its conversations, to read back what happened in one outside the session: in the
+	 * program's own window, or while a crash left it. Undefined where the program keeps none the session reads: then
+	 * what the conversation holds is told by the inputs it opens with.
+	 */
+	readonly saved?: Pick<SavedSource, "history" | "cursor">;
 }
 
 export class Session implements FollowedSession {
@@ -120,6 +129,11 @@ export class Session implements FollowedSession {
 	/** The try the program is at after it failed to reach its model; undefined while it is not retrying. */
 	#retrying: number | undefined;
 	#pumping = false;
+	/**
+	 * No turn ran since the session sat idle: before the next one, the session looks whether the user went on with the
+	 * conversation in the program's own window.
+	 */
+	#idle = true;
 	#compacting = false;
 	#contextTokens: number | undefined;
 	#contextWindow: number | undefined;
@@ -160,6 +174,12 @@ export class Session implements FollowedSession {
 			sessionManager: this.sessionManager,
 			taken: this.taken,
 			steps: this.#steps,
+			readBack: now =>
+				new Steps(
+					{ append: message => this.#append(message), emit: () => {}, streaming: () => {} },
+					() => ({ provider: this.kind, model: this.#settings.model ?? this.kind }),
+					now,
+				),
 			doubt: (label, signal) => options.dialogs.doubt(label, signal),
 			program: () => this.#program,
 			turn: () => this.#turn,
@@ -506,10 +526,98 @@ export class Session implements FollowedSession {
 				return this.#models;
 			});
 		}
-		if (isNew) await this.#record();
-		await this.#delivery.serial(() => this.#delivery.reconcile(opened));
+		if (isNew) {
+			await this.#record();
+			this.#delivery.readTo(opened.id);
+		} else if (!lastRecord(this.sessionManager.getEntriesView())) {
+			// A conversation begun outside that the transcript does not name yet: it does from now on.
+			await this.#record();
+		}
+		// What was on its way is looked for in the conversation; else it is read only where it went on elsewhere.
+		const reading: Reading | undefined = !this.#options.saved
+			? undefined
+			: isNew || (!this.#delivery.unsettled && !(await this.#moved(opened.id).catch(() => true)))
+				? { events: [], all: false }
+				: await this.#readBack(program.name, opened.id);
+		await this.#delivery.serial(() => this.#delivery.reconcile(opened, reading));
 		this.#emit({ type: "model_changed" });
 		return program;
+	}
+
+	/**
+	 * The conversation after what the transcript last read of it, as the program's history tells it: `unread`, and the
+	 * user hears why, where it could not be read.
+	 */
+	async #readBack(name: string, conversation: string): Promise<Reading> {
+		const saved = this.#options.saved;
+		if (!saved) return { unread: true };
+		const cwd = this.sessionManager.getCwd();
+		const read = async (after: string | undefined) => {
+			const told: TimedEvent[] = [];
+			for await (const event of saved.history(conversation, cwd, after)) told.push(event);
+			return told;
+		};
+		try {
+			try {
+				return { events: await read(lastRead(this.sessionManager.getBranch(), conversation)?.cursor), all: false };
+			} catch (error) {
+				if (!(error instanceof WentBack)) throw error;
+				// The user went back in the program's own window: all of it is compared with what the transcript holds.
+				this.#emit({
+					type: "notice",
+					level: "warning",
+					message: `${name}'s conversation went back before what this session holds of it: what it holds now comes in after it.`,
+				});
+				return { events: await read(undefined), all: true };
+			}
+		} catch (error) {
+			this.#emit({
+				type: "notice",
+				level: "warning",
+				message: this.#redact(
+					`What happened in ${name}'s own window could not be read (${error instanceof Error ? error.message : String(error)}): it comes in once it can be read.`,
+				),
+			});
+			return { unread: true };
+		}
+	}
+
+	/** Whether the program's saved conversation stands elsewhere than the transcript last read it to. */
+	async #moved(conversation: string): Promise<boolean> {
+		const saved = this.#options.saved;
+		if (!saved) return false;
+		const now = await saved.cursor(conversation, this.sessionManager.getCwd());
+		return now !== lastRead(this.sessionManager.getBranch(), conversation)?.cursor;
+	}
+
+	/**
+	 * Before a turn that follows no other: where the user went on with the conversation in the program's own window
+	 * meanwhile, what happened there comes in first, and the program starts again on the conversation as it is now, so
+	 * that it goes on from there. Never in the middle of a turn.
+	 */
+	async #caughtUp(program: Agent): Promise<Agent> {
+		this.#idle = false;
+		const saved = this.#options.saved;
+		const conversation = this.#conversation;
+		const opened = this.#opened;
+		if (!saved || conversation === undefined || !opened) return program;
+		try {
+			if (!(await this.#moved(conversation))) return program;
+		} catch (error) {
+			this.#emit({
+				type: "notice",
+				level: "warning",
+				message: this.#redact(
+					`Whether the conversation went on in ${program.name}'s own window could not be read (${error instanceof Error ? error.message : String(error)}).`,
+				),
+			});
+			return program;
+		}
+		const reading = await this.#readBack(program.name, conversation);
+		if ("unread" in reading) return program;
+		await this.#delivery.serial(() => this.#delivery.reconcile(opened, reading));
+		// The program holds the conversation as it opened it: a turn that came in is news to it.
+		return reading.events.some(({ event }) => event.type === "turn_end") ? this.#restart(program) : program;
 	}
 
 	/** Whether the line may go to the agent now. */
@@ -531,6 +639,7 @@ export class Session implements FollowedSession {
 				let program = this.#program ?? (this.#delivery.needed ? await this.#agent() : undefined);
 				if (!program) return;
 				if (!this.#turn && this.#delivery.waiting) {
+					if (this.#idle) program = await this.#caughtUp(program);
 					// Each turn runs on the account the store serves for it now.
 					const serves = await this.#turns.admit(program);
 					if (serves === undefined) return;
@@ -558,9 +667,21 @@ export class Session implements FollowedSession {
 			if (entry.type !== "message" || entry.message.role !== "user") continue;
 			const words = userWords(entry.message);
 			if (!words.trim()) continue;
-			void this.sessionManager.setSessionName(messageLabel(words), "auto");
+			void this.name(messageLabel(words), "auto");
 			return;
 		}
+	}
+
+	/**
+	 * Names the session. The name's entry reaches the file on a path of its own, after whatever is written meanwhile:
+	 * where something was, the file is written anew in order, or a reload would leave that out of the conversation.
+	 */
+	async name(title: string, source: "auto" | "user"): Promise<boolean> {
+		const naming = this.sessionManager.setSessionName(title, source);
+		const entry = this.sessionManager.getLeafId();
+		const named = await naming;
+		if (named && this.sessionManager.getLeafId() !== entry) await this.sessionManager.rewriteEntries();
+		return named;
 	}
 
 	#onEvent(program: Agent, event: AgentEvent): void {
@@ -672,8 +793,7 @@ export class Session implements FollowedSession {
 				for (const listener of this.#commandListeners) listener();
 				return;
 			case "title":
-				if (event.title !== this.sessionManager.getSessionName())
-					void this.sessionManager.setSessionName(this.#redact(event.title), "auto");
+				if (event.title !== this.sessionManager.getSessionName()) void this.name(this.#redact(event.title), "auto");
 				return;
 			case "retry":
 				this.#retrying = event.attempt;
@@ -689,7 +809,7 @@ export class Session implements FollowedSession {
 				this.#emit({ type: "notice", level: event.level, message: event.message });
 				return;
 			case "turn_end":
-				return this.#turnEnded(event.reason, event.error);
+				return this.#turnEnded(event.reason, event.error, event.cursor);
 			case "exit":
 				return this.#exited(program, event.error);
 		}
@@ -721,8 +841,10 @@ export class Session implements FollowedSession {
 			});
 	}
 
-	#turnEnded(reason: TurnEndReason, error: string | undefined): void {
+	/** `cursor`: where the program's saved conversation stands now, which the transcript holds through. */
+	#turnEnded(reason: TurnEndReason, error: string | undefined, cursor?: string): void {
 		this.#steps.end(stepEnd(reason, error));
+		if (cursor !== undefined && this.#conversation !== undefined) this.#delivery.readTo(this.#conversation, cursor);
 		for (const asking of this.#asking.values()) asking.abort();
 		if (!this.#turns.goesOn(reason, error)) this.#turnOver();
 	}
@@ -730,6 +852,8 @@ export class Session implements FollowedSession {
 	/** The turn is over for good: the apps show the session idle, and what waits goes. */
 	#turnOver(): void {
 		this.#turn = undefined;
+		// What waits goes on at once; a message that comes later may find the conversation gone on outside.
+		this.#idle = !this.#delivery.waiting;
 		this.#emit({ type: "agent_end", messages: [] });
 		this.#statusChanged();
 		if (!this.#turns.renewIfDue()) void this.#pump();

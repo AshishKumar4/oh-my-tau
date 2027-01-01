@@ -274,7 +274,7 @@ describe("conversations the programs keep", () => {
 		const record = entries.find(entry => entry.type === "custom" && entry.customType === "agent-session");
 		expect(record?.type === "custom" && record.data).toEqual({ agent: "claude", conversation: row.id });
 		// The session reads on from where the import read to.
-		expect(lastRead(entries)).toBe(worked.cursor);
+		expect(lastRead(entries, row.id)?.cursor).toBe(worked.cursor);
 		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry] : []));
 		// The user's message, its entry too, at the time Claude kept it.
 		const kept = (await Bun.file(path.join(home, "projects", await projectOf(home), `${row.id}.jsonl`)).text())
@@ -422,7 +422,7 @@ describe("conversations the programs keep", () => {
 		const manager = await SessionManager.open(path.join(root, file), path.dirname(path.join(root, file)));
 		const entries = manager.getEntries();
 		await manager.close();
-		expect(lastRead(entries)).toBe("a2");
+		expect(lastRead(entries, row.id)?.cursor).toBe("a2");
 		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		expect(entries.find(entry => entry.type === "message")?.timestamp).toBe(at(1));
 		expect(messages[0]).toMatchObject({

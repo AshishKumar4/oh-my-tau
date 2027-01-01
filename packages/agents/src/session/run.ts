@@ -23,7 +23,7 @@ import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { handover } from "../accounts/handover";
 import { knownAgent } from "../known";
-import { importConversation, savedConversation } from "../saved";
+import { importConversation, savedConversation, savedSource } from "../saved";
 import { showPage } from "./page";
 import { type SessionPlace, SessionServer } from "./server";
 import { Session, type SessionOptions } from "./session";
@@ -90,6 +90,7 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 			start: async onEvent => start({ cwd: sessionManager.getCwd(), onEvent, ...(await accounts.start()) }),
 			accounts,
 			forks: args.fork !== undefined,
+			saved: savedSource(known.kind),
 		},
 	});
 	// Its window shows what it is and does, and where it is opened.

@@ -151,6 +151,10 @@ export async function run(
 		start?: (onEvent: (event: AgentEvent) => void, cwd: string) => Promise<Agent>;
 		/** The accounts the agent runs on. */
 		accounts?: AccountsInUse;
+		/** The session reads back the stand-in program's conversations, as it does a program's files. */
+		reads?: boolean;
+		/** The program's conversation the session goes on with, where the transcript names none. */
+		conversation?: string;
 	} = {},
 ): Promise<Running> {
 	const cwd = home.join("project");
@@ -182,6 +186,8 @@ export async function run(
 		settings: { mode: options.mode ?? ASK },
 		dialogs: server,
 		accounts: options.accounts,
+		...(options.reads && { saved: store.source(!options.standIn?.keepsNoIds) }),
+		...(options.conversation !== undefined && { conversation: options.conversation }),
 		start: async (onEvent: (event: AgentEvent) => void) => {
 			const failure = options.failures?.shift();
 			if (failure !== undefined) throw new Error(failure);

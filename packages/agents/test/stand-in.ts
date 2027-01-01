@@ -4,6 +4,8 @@
  */
 import * as fs from "node:fs";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { WentBack } from "../src/history";
+import type { SavedSource } from "../src/saved";
 import type {
 	Agent,
 	AgentCapabilities,
@@ -25,6 +27,8 @@ import type {
  */
 export class StandInStore {
 	readonly conversations = new Map<string, HeldInput[]>();
+	/** What each conversation keeps besides its inputs: its answers, when each input came, the inputs of a turn that runs. */
+	readonly #told = new Map<string, Told>();
 	/** Every input any start of the program took, in order. */
 	readonly taken: AgentInput[] = [];
 	readonly #file: string | undefined;
@@ -43,6 +47,10 @@ export class StandInStore {
 		this.conversations.clear();
 		for (const [id, inputs] of Object.entries(saved.conversations)) {
 			if (Array.isArray(inputs)) this.conversations.set(id, inputs.filter(isHeld));
+		}
+		this.#told.clear();
+		if (isRecord(saved.told)) {
+			for (const [id, told] of Object.entries(saved.told)) if (isTold(told)) this.#told.set(id, told);
 		}
 		this.taken.splice(
 			0,
@@ -65,12 +73,121 @@ export class StandInStore {
 		return id;
 	}
 
-	/** Takes `input` into `conversation`, at once on disk. */
+	/** Takes `input` into `conversation`, at once on disk: its turn runs until {@link ended}. */
 	hold(conversation: string, input: AgentInput): void {
 		this.#read();
-		this.conversations.get(conversation)?.push({ id: input.id, text: input.text });
+		this.#keep(conversation, { id: input.id, text: input.text }, Date.now());
 		this.taken.push(input);
 		this.#save();
+	}
+
+	/** The turn that runs in `conversation` ended. */
+	ended(conversation: string): void {
+		this.#read();
+		this.#toldOf(conversation).running = [];
+		this.#save();
+	}
+
+	/**
+	 * A turn in the program's own window, as a person types there: it runs until {@link answer}ed, or it is whole
+	 * with `answer`. `at`: when it was typed.
+	 */
+	outside(conversation: string, text: string, answer?: string, at = Date.now()): void {
+		this.#read();
+		const index = this.#keep(conversation, { text }, at);
+		if (answer !== undefined) this.#finish(conversation, index, answer);
+		this.#save();
+	}
+
+	/** The turn that runs in the program's own window ends with `text`. */
+	answer(conversation: string, text: string): void {
+		this.#read();
+		const last = this.#toldOf(conversation).running.at(-1);
+		if (last === undefined) throw new Error(`No turn runs in ${conversation}`);
+		this.#finish(conversation, last, text);
+		this.#save();
+	}
+
+	/** Where the conversation stands: its last whole turn. */
+	standsAt(conversation: string): string | undefined {
+		const held = this.held(conversation) ?? [];
+		const told = this.#toldOf(conversation);
+		const whole = told.running.length > 0 ? Math.min(...told.running) : held.length;
+		return whole > 0 ? told.turns[whole - 1] : undefined;
+	}
+
+	/** The user goes back in the program's own window to after its first `kept` inputs: the rest is gone. */
+	rewind(conversation: string, kept: number): void {
+		this.#read();
+		this.conversations.get(conversation)?.splice(kept);
+		const told = this.#toldOf(conversation);
+		told.turns.splice(kept);
+		told.running = told.running.filter(index => index < kept);
+		this.#save();
+	}
+
+	/** The program's conversations as its history tells them, each input a turn of its own; ids where it keeps them. */
+	source(keepsIds = true): Pick<SavedSource, "history" | "cursor"> {
+		const store = this;
+		return {
+			async *history(conversation, _cwd, after) {
+				const held = store.held(conversation);
+				if (!held) throw new Error(`The stand-in keeps no conversation ${conversation}`);
+				const told = store.#toldOf(conversation);
+				const from = after === undefined ? 0 : told.turns.indexOf(after) + 1;
+				if (from === 0 && after !== undefined) throw new WentBack("The stand-in");
+				for (const [index, input] of held.entries()) {
+					if (index < from) continue;
+					const at = told.times[index] ?? 0;
+					const cursor = told.turns[index];
+					yield { at, event: { type: "turn_start", turn: `held-${index}` } };
+					yield {
+						at,
+						event: {
+							type: "user_message",
+							text: input.text,
+							position: index,
+							...(keepsIds && input.id !== undefined && { id: input.id }),
+						},
+					};
+					const answer = told.answers[index];
+					if (answer !== undefined) yield { at: at + 1, event: { type: "text", delta: answer } };
+					// A turn that runs is told as far as it went, and nothing after it.
+					if (told.running.includes(index)) return;
+					yield { at: at + 2, cursor, event: { type: "turn_end", turn: `held-${index}`, reason: "done" } };
+				}
+			},
+			async cursor(conversation) {
+				return store.standsAt(conversation);
+			},
+		};
+	}
+
+	#keep(conversation: string, input: HeldInput, at: number): number {
+		const held = this.conversations.get(conversation);
+		if (!held) throw new Error(`No conversation ${conversation}`);
+		held.push(input);
+		const index = held.length - 1;
+		const told = this.#toldOf(conversation);
+		told.times[index] = at;
+		told.turns[index] = crypto.randomUUID();
+		told.running.push(index);
+		return index;
+	}
+
+	#finish(conversation: string, index: number, answer: string): void {
+		const told = this.#toldOf(conversation);
+		told.answers[index] = answer;
+		told.running = told.running.filter(running => running !== index);
+	}
+
+	#toldOf(conversation: string): Told {
+		let told = this.#told.get(conversation);
+		if (!told) {
+			told = { answers: {}, times: {}, turns: [], running: [] };
+			this.#told.set(conversation, told);
+		}
+		return told;
 	}
 
 	/** A new conversation holding what `conversation` holds. */
@@ -79,6 +196,13 @@ export class StandInStore {
 		if (!held) throw new Error(`No conversation ${conversation}`);
 		const copy = this.create();
 		this.conversations.set(copy, [...held]);
+		const told = this.#toldOf(conversation);
+		this.#told.set(copy, {
+			answers: { ...told.answers },
+			times: { ...told.times },
+			turns: [...told.turns],
+			running: [...told.running],
+		});
 		this.#save();
 		return copy;
 	}
@@ -86,9 +210,30 @@ export class StandInStore {
 	#save(): void {
 		if (!this.#file) return;
 		const conversations = Object.fromEntries(this.conversations);
+		const told = Object.fromEntries(this.#told);
 		const taken = this.taken.map(({ id, text }) => ({ id, text }));
-		fs.writeFileSync(this.#file, JSON.stringify({ conversations, taken }));
+		fs.writeFileSync(this.#file, JSON.stringify({ conversations, told, taken }));
 	}
+}
+
+interface Told {
+	answers: Record<number, string>;
+	times: Record<number, number>;
+	/** Each turn's id: where the history stands once it ended. */
+	turns: string[];
+	running: number[];
+}
+
+function isTold(value: unknown): value is Told {
+	return (
+		isRecord(value) &&
+		isRecord(value.answers) &&
+		isRecord(value.times) &&
+		Array.isArray(value.turns) &&
+		value.turns.every(turn => typeof turn === "string") &&
+		Array.isArray(value.running) &&
+		value.running.every(index => typeof index === "number")
+	);
 }
 
 function isHeld(value: unknown): value is HeldInput & { id?: string } {
@@ -268,7 +413,11 @@ export class StandIn implements Agent {
 		const turn = this.#running;
 		if (!turn) throw new Error("No turn runs");
 		this.#running = undefined;
-		this.#onEvent({ type: "turn_end", turn, reason, error });
+		const conversation = this.conversation;
+		if (conversation !== undefined) this.#store.ended(conversation);
+		// Where its history stands now.
+		const cursor = conversation === undefined ? undefined : this.#store.standsAt(conversation);
+		this.#onEvent({ type: "turn_end", turn, reason, error, ...(cursor !== undefined && { cursor }) });
 	}
 
 	async stop(): Promise<void> {
