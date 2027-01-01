@@ -52,6 +52,7 @@ import {
 	requestResolved,
 	summaryPartAdded,
 	threadEvent,
+	threadListResult,
 	threadResult,
 	tokenUsageUpdated,
 	turnCompleted,
@@ -64,6 +65,8 @@ import {
 
 /** Turns read back for the inputs a conversation holds: the last one, and the one before for a turn just begun. */
 const HELD_TURNS = 2;
+/** Every kind of program a Codex thread may come of. */
+const THREAD_SOURCES = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"];
 /** Turns read at a time while looking for one to rewind to. */
 const TURNS_PAGE = 50;
 
@@ -174,9 +177,9 @@ export class CodexAgent implements Agent {
 		if (conversation !== undefined) {
 			const resumed = await this.#client
 				.request("thread/resume", { threadId: conversation, excludeTurns: true, ...common }, threadResult)
-				.catch(error => {
-					// A thread Codex no longer has starts over; any other failure is the session's to tell.
-					if (error instanceof CodexError) return undefined;
+				.catch(async error => {
+					// Only a thread Codex says it does not have starts over; any other failure is the session's to tell.
+					if (error instanceof CodexError && !(await this.#has(conversation))) return undefined;
 					throw error;
 				});
 			if (resumed) {
@@ -186,30 +189,51 @@ export class CodexAgent implements Agent {
 					id: resumed.thread.id,
 					model: resumed.model,
 					effort: resumed.reasoningEffort ?? undefined,
-					inputs: await this.#heldInputs(resumed.thread.id),
+					...(await this.#heldInputs(resumed.thread.id)),
 				};
 			}
 		}
 		const started = await this.#client.request("thread/start", common, threadResult);
 		this.#thread = started.thread.id;
 		this.#policy = policy;
-		return { id: started.thread.id, model: started.model, effort: started.reasoningEffort ?? undefined, inputs: [] };
+		return {
+			id: started.thread.id,
+			model: started.model,
+			effort: started.reasoningEffort ?? undefined,
+			inputs: [],
+			inputsFrom: 0,
+		};
 	}
 
-	/** The inputs of the thread's last turns, oldest first, with the ids they were sent with. */
-	async #heldInputs(thread: string): Promise<HeldInput[]> {
+	/** Whether Codex has `thread`, archived or not, whichever program made it. */
+	async #has(thread: string): Promise<boolean> {
+		for (const archived of [false, true]) {
+			const listed = await this.#client.request(
+				"thread/list",
+				{ includedThreadIds: [thread], archived, sourceKinds: THREAD_SOURCES, modelProviders: [] },
+				threadListResult,
+			);
+			if (listed.data.some(item => item.id === thread)) return true;
+		}
+		return false;
+	}
+
+	/** The inputs of the thread's last turns, oldest first, with the ids they were sent with; all of them for a short thread. */
+	async #heldInputs(thread: string): Promise<Pick<AgentConversation, "inputs" | "inputsFrom">> {
 		const turns = await this.#client.request(
 			"thread/turns/list",
 			{ threadId: thread, limit: HELD_TURNS, sortDirection: "desc", itemsView: "full" },
 			turnsListResult,
 		);
-		return [...turns.data].reverse().flatMap(turn =>
-			(turn.items ?? []).flatMap(item =>
-				item.type === "userMessage"
-					? [{ ...(item.clientId ? { id: item.clientId } : {}), text: inputText(item.content ?? []) }]
-					: [],
-			),
+		const inputs = [...turns.data].reverse().flatMap((turn): HeldInput[] =>
+			(turn.items ?? []).flatMap(item => {
+				if (item.type !== "userMessage") return [];
+				const content = item.content ?? [];
+				const images = content.filter(part => part.type === "image" || part.type === "localImage").length;
+				return [{ ...(item.clientId ? { id: item.clientId } : {}), text: inputText(content), ...(images > 0 && { images }) }];
+			}),
 		);
+		return { inputs, ...(!turns.nextCursor && { inputsFrom: 0 }) };
 	}
 
 	async prompt(input: AgentInput): Promise<void> {

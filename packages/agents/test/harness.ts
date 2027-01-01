@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import * as os from "node:os";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
-import type { AgentSessionState } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
+import type { ToldAgentSession } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentMode } from "../src/agent";
@@ -96,9 +96,9 @@ export interface Running {
 	client: Client;
 	agents: StandIn[];
 	store: StandInStore;
-	states: AgentSessionState[];
+	states: ToldAgentSession[];
 	/** The first state written that `matches`, once it is. */
-	state(matches: (state: AgentSessionState) => boolean): Promise<AgentSessionState>;
+	state(matches: (state: ToldAgentSession) => boolean): Promise<ToldAgentSession>;
 	/** The stand-in the session runs on now. */
 	agent(): StandIn;
 	/** The transcript's messages, as written. */
@@ -142,7 +142,7 @@ export async function run(
 		: SessionManager.create(cwd, sessionDir);
 	const store = options.store ?? new StandInStore();
 	const agents: StandIn[] = [];
-	const states: AgentSessionState[] = [];
+	const states: ToldAgentSession[] = [];
 	const stateWaiters = new Set<() => void>();
 	const endpoint = ipcEndpoint(home.path(), `agent-${crypto.randomUUID().slice(0, 8)}`);
 	const server = new SessionServer(

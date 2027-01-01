@@ -7,6 +7,7 @@
  * `ask` (a question for the user), `wait` (holds until a steer or an interrupt), `limit` (the account's limit),
  * `helper` (one of Codex's own agents), `flaky` (two retries before it answers), `fast` (the turn ends before its start is answered), anything else (one line of
  * text). Otherwise a start is answered before the turn's first notification. `codex --version` tells its version.
+ * While `$CODEX_HOME/standin-resume-fails` is there, it cannot read a thread it has.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -250,14 +251,23 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 		case "thread/resume": {
 			const threadId = String(params.threadId);
 			const thread = threads.get(threadId);
+			if (thread && fs.existsSync(path.join(home, "standin-resume-fails"))) {
+				// Its store is busy: it has the thread, and cannot read it now.
+				throw Object.assign(new Error(`failed to read thread: busy`), { code: -32603 });
+			}
 			if (!thread) throw Object.assign(new Error(`no rollout found for thread id ${threadId}`), { code: -32600 });
 			thread.approvalPolicy = String(params.approvalPolicy ?? thread.approvalPolicy);
 			save();
 			return { thread: { id: threadId }, model: params.model ?? "gpt-5.5", reasoningEffort: "medium" };
 		}
 		case "thread/turns/list": {
-			const turns = [...(threads.get(String(params.threadId))?.turns ?? [])].reverse().slice(0, Number(params.limit ?? 50));
-			return { data: turns, nextCursor: null, backwardsCursor: null };
+			const all = [...(threads.get(String(params.threadId))?.turns ?? [])].reverse();
+			const turns = all.slice(0, Number(params.limit ?? 50));
+			return { data: turns, nextCursor: turns.length < all.length ? "more" : null, backwardsCursor: null };
+		}
+		case "thread/list": {
+			const wanted = Array.isArray(params.includedThreadIds) ? params.includedThreadIds.map(String) : [...threads.keys()];
+			return { data: params.archived === true ? [] : wanted.filter(id => threads.has(id)).map(id => ({ id })), nextCursor: null };
 		}
 		case "thread/fork": {
 			const source = threads.get(String(params.threadId));
