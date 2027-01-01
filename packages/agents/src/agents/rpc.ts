@@ -309,9 +309,13 @@ class RpcAgent implements Agent {
 		this.#typed = branch.inputs.length;
 		this.#steered.clear();
 		const now = decode(piState, await client.request({ type: "get_state" }), "state");
+		// A model it has no sign-in or key for is none: pi names such a one "unknown".
+		const { models } = decode(piModels, await client.request({ type: "get_available_models" }), "models");
+		const model = now.model;
+		const usable = model && models.some(offered => offered.provider === model.provider && offered.id === model.id);
 		return {
 			id: now.sessionId,
-			...(now.model && { model: `${now.model.provider}/${now.model.id}` }),
+			...(model && usable && { model: `${model.provider}/${model.id}` }),
 			...(now.thinkingLevel && { effort: now.thinkingLevel }),
 			inputs: branch.inputs.map(input => ({ text: input.text, ...(input.images > 0 && { images: input.images }) })),
 			...(branch.whole && { inputsFrom: 0 }),

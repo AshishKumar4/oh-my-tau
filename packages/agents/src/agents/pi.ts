@@ -86,8 +86,9 @@ function isRunning(pid: number): boolean {
 
 /**
  * pi on access tokens of Omoi Agent: a folder of pi's own (`PI_CODING_AGENT_DIR`) that holds everything of the user's
- * through links, but its sign-ins, which are the tokens as keys. pi sends a Claude OAuth token and a Codex access token
- * given as a key as it sends its own, and never renews a key: Omoi Agent does, between turns.
+ * through links, but its sign-ins, which are the tokens as pi keeps a sign-in: the access token, no refresh token, and
+ * an expiry pi never reaches, so it never renews one itself: Omoi Agent does, between turns. (As a key, pi takes no
+ * Codex model at all: its Codex models need a sign-in.)
  */
 async function piOnTokens({ own, homes }: PiFolders, tokens: ReadonlyMap<string, string>): Promise<RpcAccountRun> {
 	await fs.mkdir(path.join(own, "sessions"), { recursive: true });
@@ -104,7 +105,12 @@ async function piOnTokens({ own, homes }: PiFolders, tokens: ReadonlyMap<string,
 	for (const entry of entries) {
 		if (!entry.startsWith("auth.json")) await fs.symlink(path.join(own, entry), path.join(home, entry));
 	}
-	const auth = Object.fromEntries([...tokens].map(([provider, key]) => [provider, { type: "api_key", key }]));
+	const auth = Object.fromEntries(
+		[...tokens].map(([provider, access]) => [
+			provider,
+			{ type: "oauth", access, refresh: "", expires: Number.MAX_SAFE_INTEGER },
+		]),
+	);
 	await fs.writeFile(path.join(home, "auth.json"), JSON.stringify(auth), { mode: 0o600 });
 	return { env: { PI_CODING_AGENT_DIR: home }, close: () => fs.rm(home, { recursive: true, force: true }) };
 }

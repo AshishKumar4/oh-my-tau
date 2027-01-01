@@ -281,6 +281,48 @@ describe("pi as an agent over its RPC", () => {
 		expect(await fs.readdir(folders.homes)).toEqual([]);
 	});
 
+	it("runs with no model chosen on Omoi Agent's account of pi's default model's provider, pi's own sign-in to it run out", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const folders = FOLDERS(dir);
+		await fs.mkdir(path.join(folders.own, "sessions"), { recursive: true });
+		await Bun.write(
+			path.join(folders.own, "settings.json"),
+			JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt-5.5" }),
+		);
+		await Bun.write(
+			path.join(folders.own, "auth.json"),
+			JSON.stringify({
+				"openai-codex": { type: "oauth", access: "own-access", refresh: "own-refresh", expires: 1 },
+			}),
+		);
+		const previous = Bun.env.PI_CODING_AGENT_DIR;
+		Bun.env.PI_CODING_AGENT_DIR = folders.own;
+		try {
+			// No account of Omoi Agent: pi's own sign-in, run out. One failure, one error, the model pi runs named.
+			const own = await start(dir, { folders });
+			expect((await own.agent.open(undefined, SETTINGS)).model).toBe("openai-codex/gpt-5.5");
+			await own.agent.prompt({ id: "1", text: "key" });
+			const out = await own.turn();
+			expect(out.filter(event => event.type === "signed_out")).toHaveLength(1);
+			expect(out.some(event => event.type === "notice")).toBe(false);
+			expect(out.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
+			await own.agent.close();
+
+			// An account of that provider: its token from the first turn, on pi's default model.
+			const credentials: AgentCredentials = {
+				oauthToken: async provider => (provider === "openai-codex" ? "token-1" : undefined),
+			};
+			const run = await start(dir, { credentials, folders });
+			expect((await run.agent.open(undefined, SETTINGS)).model).toBe("openai-codex/gpt-5.5");
+			await run.agent.prompt({ id: "1", text: "key" });
+			expect(text(await run.turn())).toBe("Key: token-1, links sessions settings.json");
+			await run.agent.close();
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_CODING_AGENT_DIR;
+			else Bun.env.PI_CODING_AGENT_DIR = previous;
+		}
+	});
+
 	it("holds the pictures of its messages, and messages of pictures alone", async () => {
 		await using dir = await TempDir.create("@pi-agent-");
 		const run = await start(dir);
