@@ -95,8 +95,8 @@ export const TOO_MUCH = `More was typed than waits at once: ${WAITING_INPUT} byt
 /** How a view reaches its client. */
 export interface ViewLink {
 	send(frame: object): void;
-	/** Whether the client's transport takes more now; once it does again, {@link PaneView.drained} is called. */
-	readonly flowing: boolean;
+	/** Whether a step of `view` may go now; if not, {@link PaneView.drained} is called once it may. */
+	takes(view: PaneView): boolean;
 	/** A command of the client runs, a step at most: what it did shows only after the client heard how it went. */
 	readonly holding: boolean;
 	/** What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. */
@@ -425,7 +425,7 @@ export class PaneView {
 	#next(): void {
 		if (!this.#changed || this.#timer || this.#ended || this.#isOver || this.#link.holding) return;
 		const now = performance.now();
-		if (!this.#link.flowing || !this.#window.mayGo(now)) return;
+		if (!this.#window.mayGo(now) || !this.#link.takes(this)) return;
 		const wait = this.#sentAt + STEP_MS - now;
 		if (wait > 0) {
 			this.#timer = setTimeout(() => {

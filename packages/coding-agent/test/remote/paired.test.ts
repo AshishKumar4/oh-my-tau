@@ -430,6 +430,34 @@ describe.skipIf(!Bun.which("tmux"))("a paired phone's views", () => {
 		60_000,
 	);
 
+	windowsTest(
+		"shows what is typed at once while megabytes of other answers cross a slow line",
+		async () => {
+			await using home = new Home();
+			const { pane, service, phone, device } = await setUp(home);
+			await using _service = service;
+			const network = new Network(service.port, { delay: 150, perMs: 300 });
+			try {
+				const link = await service.connect(phone, device, network.port);
+				const view = await sizing(link, "a", pane);
+				let arrived = 0;
+				// A request it does not know comes back in its answer: what comes back here compresses little.
+				const answers = Array.from({ length: 100 }, () =>
+					link.ask(crypto.getRandomValues(Buffer.alloc(20_000)).toString("base64")).then(() => arrived++),
+				);
+				await until(() => arrived > 0, "the first answers", 30_000);
+				view.send([{ t: "echo typed-meanwhile" }, { k: "Enter" }]);
+				await view.until(() => view.text().some(row => row === "typed-meanwhile"));
+				// What was typed shows while most of the rest still waits for the line.
+				expect(arrived).toBeLessThan(50);
+				await Promise.all(answers);
+			} finally {
+				network.stop();
+			}
+		},
+		60_000,
+	);
+
 	it("ends the connection of a phone that took nothing for long rather than drop what it was told", async () => {
 		await using home = new Home();
 		const { service, phone, device } = await setUp(home);

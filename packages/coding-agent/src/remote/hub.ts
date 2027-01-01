@@ -203,6 +203,8 @@ export type Send = (text: string, stream: string, how?: How) => boolean;
 /** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
 export interface Ahead {
 	later(stream: string, later: boolean): void;
+	waits(stream: string): boolean;
+	whenSent(stream: string, then: () => void): void;
 }
 
 const mergeSessions = mergeChanges("pid");
@@ -213,7 +215,7 @@ function streamOf(frame: Record<string, unknown>): { stream: string; how?: How }
 	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
 	// A session's end goes before anything after it: the list that follows may tell where it went on.
 	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
-	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
+	if (frame.v !== undefined) return { stream: `v:${frame.v}`, how: { urgent: true } };
 	// The whole list is the base the changes after it build on: it is never merged.
 	if (frame.t === "sessions") return { stream: "list", how: frame.sessions ? undefined : { merge: mergeSessions } };
 	// With the answers: the answer to `terminals` is the base its changes build on.
@@ -261,6 +263,8 @@ export class HubClient {
 	#closed: Promise<void> | undefined;
 	#flowing = true;
 	readonly #ahead: Ahead | undefined;
+	/** Views with more to show than went out: each goes on once its last step did. */
+	readonly #heldUp = new Set<PaneView>();
 
 	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
@@ -319,9 +323,21 @@ export class HubClient {
 		this.#sendText(JSON.stringify(frame), stream, how);
 	}
 
-	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
-	get flowing(): boolean {
-		return this.#flowing;
+	/** Whether nothing of `view` waits to go out. What other streams have waiting goes after it and never holds it up. */
+	takes(view: PaneView): boolean {
+		const ahead = this.#ahead;
+		// A transport without an outbox says with its last frame, or as it drains, whether it takes more.
+		if (!ahead) return this.#flowing;
+		const { stream } = streamOf({ v: view.v });
+		if (!ahead.waits(stream)) return true;
+		if (!this.#heldUp.has(view)) {
+			this.#heldUp.add(view);
+			ahead.whenSent(stream, () => {
+				this.#heldUp.delete(view);
+				view.drained();
+			});
+		}
+		return false;
 	}
 
 	/**
