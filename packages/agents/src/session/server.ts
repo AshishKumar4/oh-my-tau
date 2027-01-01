@@ -5,18 +5,11 @@
 import { IpcServer } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import type { MeshState } from "@oh-my-pi/pi-coding-agent/irc/mesh-protocol";
+import type { AgentSessionState } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import type { Question } from "../agent";
 import { SessionClient } from "./client";
 import { permissionAnswer, permissionChoice, questionAnswers, questionForm } from "./dialogs";
 import type { Dialogs, PermissionAsk, Session } from "./session";
-
-/** What the state file tells of a running agent session. */
-export interface AgentSessionState extends MeshState {
-	pid: number;
-	agent: string;
-	startedAt: number;
-}
 
 /** Where the session is found: its socket, and its state file, written whole at each change and gone when it ends. */
 export interface SessionPlace {
@@ -155,6 +148,7 @@ export class SessionServer implements Dialogs {
 			lastActivity: this.#lastActivity,
 			agents: [],
 			title: status.title,
+			...(status.problem !== undefined && { problem: status.problem }),
 		};
 		// One write at a time, in order: the last state is the one on disk.
 		this.#told = this.#told

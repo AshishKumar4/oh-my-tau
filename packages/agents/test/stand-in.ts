@@ -5,6 +5,7 @@
 import type {
 	Agent,
 	AgentCapabilities,
+	AgentCommand,
 	AgentConversation,
 	AgentEvent,
 	AgentInput,
@@ -77,6 +78,9 @@ export class StandIn implements Agent {
 			models: true,
 			efforts: true,
 			movesAccounts: false,
+			compact: false,
+			plan: false,
+			approvals: true,
 			...options.capabilities,
 		};
 	}
@@ -180,6 +184,14 @@ export class StandIn implements Agent {
 
 	async models(): Promise<readonly AgentModel[]> {
 		return MODELS;
+	}
+
+	async commands(): Promise<readonly AgentCommand[]> {
+		return [{ name: "review", description: "Review the changes" }];
+	}
+
+	compact(): Promise<void> {
+		return Promise.reject(new Error("The stand-in does not compact"));
 	}
 
 	fork(): Promise<string> {

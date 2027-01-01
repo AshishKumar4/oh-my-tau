@@ -31,6 +31,19 @@ export interface AgentCapabilities {
 	 * account that reached its limit ends the session's turn instead of moving it.
 	 */
 	readonly movesAccounts: boolean;
+	/** It compacts its conversation when asked: {@link Agent.compact}. */
+	readonly compact: boolean;
+	/** It has a plan mode: {@link AgentMode.plan} takes effect. */
+	readonly plan: boolean;
+	/** It asks permission for what it does: {@link AgentMode.approval} takes effect. */
+	readonly approvals: boolean;
+}
+
+/** A slash command of the agent's own, as it offers it. */
+export interface AgentCommand {
+	/** Without its slash: `review`. */
+	readonly name: string;
+	readonly description?: string;
 }
 
 /** A model as the agent offers it. */
@@ -119,6 +132,10 @@ export interface Agent {
 	configure(settings: AgentSettings): Promise<void>;
 	/** The models the account offers now. Only with {@link AgentCapabilities.models}. */
 	models(): Promise<readonly AgentModel[]>;
+	/** Its own slash commands, prompts and skills the user can send as `/name`; empty where it tells none. */
+	commands(): Promise<readonly AgentCommand[]>;
+	/** Compacts the conversation now; `compaction` events follow. Only with {@link AgentCapabilities.compact}. */
+	compact(): Promise<void>;
 	/**
 	 * A new conversation that holds this one up to `turn`, all of it without one; this agent stays on its own. Only
 	 * with {@link AgentCapabilities.fork}.

@@ -5,7 +5,9 @@
  */
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { RpcModelPickerResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type { RpcFollowAgent, RpcFollowStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { AgentSessionControl, AgentSessionStatus } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import type { FollowedSession } from "@oh-my-pi/pi-coding-agent/remote/follower";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
@@ -17,9 +19,12 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/re
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	Agent,
+	AgentCapabilities,
+	AgentCommand,
 	AgentEvent,
 	AgentInput,
 	AgentKind,
+	AgentMode,
 	AgentModel,
 	AgentSettings,
 	HeldInput,
@@ -96,6 +101,10 @@ export class Session implements FollowedSession {
 	#conversation: string | undefined;
 	#settings: AgentSettings;
 	#models: readonly AgentModel[] = [];
+	/** What the program can do, as it said when it last started. */
+	#capabilities: AgentCapabilities | undefined;
+	/** Why the program does not run now; undefined while it does, or before it was needed. */
+	#problem: string | undefined;
 	/** The line: what waits for the agent, in the order it goes. */
 	#line: Waiting[] = [];
 	/** What was sent and not yet taken, by input id; each keeps its place in `taken` until it is written or back in line. */
@@ -154,10 +163,16 @@ export class Session implements FollowedSession {
 	/**
 	 * Starts the program and opens the conversation: a new one, or the one the transcript names. Messages a crash left
 	 * on their way are settled by what the conversation holds: one it holds is written, one it lacks waits in line
-	 * again, and where the program tells nothing the user decides.
+	 * again, and where the program tells nothing the user decides. A program that does not start leaves the session as
+	 * it is, readable, with the reason as its {@link problem}; the next message starts it again.
 	 */
 	async start(): Promise<void> {
-		await this.#agent();
+		await this.#agent().catch(() => undefined);
+	}
+
+	/** Why the program does not run now. */
+	get problem(): string | undefined {
+		return this.#problem;
 	}
 
 	get conversation(): string | undefined {
@@ -199,8 +214,8 @@ export class Session implements FollowedSession {
 		return { cost: this.#cost };
 	}
 
-	/** What a client shows of the session around its transcript. */
-	status(): RpcFollowStatus {
+	/** What a client shows of the session around its transcript, with what an agent's session tells beside. */
+	status(): RpcFollowStatus & AgentSessionStatus {
 		const model = this.#models.find(candidate => candidate.id === this.#settings.model);
 		const steering = this.#line.filter(item => item.kind === "steering").map(item => queueChipText(item.message));
 		const followUp = this.#line.filter(item => item.kind === "followUp").map(item => queueChipText(item.message));
@@ -224,7 +239,45 @@ export class Session implements FollowedSession {
 			steering: steering.length > 0 ? steering : undefined,
 			followUp: followUp.length > 0 ? followUp : undefined,
 			todos: this.#todos.length > 0 ? this.#todos : undefined,
+			can: this.#controls(),
+			mode: { ...this.#settings.mode },
+			problem: this.#problem,
 		};
+	}
+
+	/** The controls this session answers, from what the program can do. */
+	#controls(): AgentSessionControl[] {
+		const can = this.#capabilities;
+		if (!can) return [];
+		const controls: [AgentSessionControl, boolean][] = [
+			["compact", can.compact],
+			["fork", can.fork],
+			["plan", can.plan],
+			["approval", can.approvals],
+		];
+		return controls.flatMap(([control, offered]) => (offered ? [control] : []));
+	}
+
+	/** The agent's models as the apps' picker lists them: its default first, the one in use marked. */
+	modelPicker(query: string, limit: number): RpcModelPickerResult {
+		const words = query.trim().toLowerCase();
+		const matching = this.#models.filter(
+			model => !words || model.name.toLowerCase().includes(words) || model.id.toLowerCase().includes(words),
+		);
+		const ordered = [...matching.filter(model => model.isDefault), ...matching.filter(model => !model.isDefault)];
+		const rows = ordered.slice(0, limit).map(model => {
+			const thinking = model.efforts.flatMap(effort => thinkingLevel(effort) ?? []);
+			const current = model.id === this.#settings.model;
+			const effort = thinkingLevel(current ? this.#settings.effort : model.defaultEffort);
+			return {
+				provider: this.kind,
+				id: model.id,
+				name: model.name,
+				...(thinking.length > 0 && { thinking, ...(effort && { thinkingLevel: effort }) }),
+				...(current && { current: true }),
+			};
+		});
+		return { rows, recent: 0, total: ordered.length };
 	}
 
 	/** Every running subagent and the ones that ended; undefined for none. */
@@ -307,6 +360,22 @@ export class Session implements FollowedSession {
 		await this.#configure({ ...this.#settings, effort });
 	}
 
+	async setMode(mode: Partial<AgentMode>): Promise<void> {
+		await this.#configure({ ...this.#settings, mode: { ...this.#settings.mode, ...mode } });
+	}
+
+	/** The agent's own commands, as `/name`. */
+	async commands(): Promise<readonly AgentCommand[]> {
+		return (await this.#agent()).commands();
+	}
+
+	/** Asks the agent to compact its conversation now. */
+	async compact(): Promise<void> {
+		const program = await this.#agent();
+		if (!program.capabilities.compact) throw new Error(`${program.name} does not compact on request`);
+		await program.compact();
+	}
+
 	/** The models the account offers now, asked of the agent again. */
 	async refreshModels(): Promise<readonly AgentModel[]> {
 		const program = await this.#agent();
@@ -332,10 +401,22 @@ export class Session implements FollowedSession {
 	/** The program, started and on the conversation; started again after it ended. */
 	#agent(): Promise<Agent> {
 		if (this.#program) return Promise.resolve(this.#program);
-		this.#starting ??= this.#open().finally(() => {
-			this.#starting = undefined;
-		});
+		this.#starting ??= this.#open()
+			.catch(error => {
+				this.#fault(`${error instanceof Error ? error.message : String(error)}`);
+				throw error;
+			})
+			.finally(() => {
+				this.#starting = undefined;
+			});
 		return this.#starting;
+	}
+
+	/** The program does not run: the session tells why, in its status and in the chat, until it runs again. */
+	#fault(problem: string): void {
+		this.#problem = problem;
+		this.#emit({ type: "notice", level: "error", message: problem });
+		this.#statusChanged();
 	}
 
 	async #open(): Promise<Agent> {
@@ -346,6 +427,8 @@ export class Session implements FollowedSession {
 			throw new Error("The session ended");
 		}
 		this.#program = program;
+		this.#capabilities = program.capabilities;
+		this.#problem = undefined;
 		const isNew = opened.id !== this.#conversation;
 		if (isNew && this.#conversation !== undefined) {
 			this.#emit({
@@ -419,8 +502,8 @@ export class Session implements FollowedSession {
 				if (!waiting) return;
 				await this.#send(program, waiting, steers);
 			}
-		} catch (error) {
-			this.#emit({ type: "notice", level: "error", message: `The agent did not start: ${String(error)}` });
+		} catch {
+			// The program did not start: #agent told why. The line waits for the next message.
 		} finally {
 			this.#pumping = false;
 		}
@@ -479,6 +562,10 @@ export class Session implements FollowedSession {
 			case "turn_start":
 				if (!this.#turn) this.#turn = { id: event.turn };
 				else this.#turn.id = event.turn;
+				if (this.#problem !== undefined) {
+					this.#problem = undefined;
+					this.#statusChanged();
+				}
 				this.#emit({ type: "agent_start" });
 				return;
 			case "input": {
@@ -583,8 +670,7 @@ export class Session implements FollowedSession {
 				this.#emit({ type: "notice", level: "warning", message: event.message });
 				return;
 			case "signed_out":
-				this.#emit({ type: "notice", level: "error", message: event.message });
-				return;
+				return this.#fault(event.message);
 			case "notice":
 				this.#emit({ type: "notice", level: event.level, message: event.message });
 				return;
@@ -633,8 +719,9 @@ export class Session implements FollowedSession {
 	#exited(program: Agent, error: string | undefined): void {
 		if (this.#program !== program) return;
 		this.#program = undefined;
-		if (this.#turn) this.#turnEnded("failed", error ?? "The agent's program ended");
-		this.#emit({ type: "notice", level: "error", message: error ?? "The agent's program ended" });
+		const problem = error ?? `${program.name} ended`;
+		if (this.#turn) this.#turnEnded("failed", problem);
+		this.#fault(`${problem}. It starts again with the next message.`);
 	}
 
 	#record(): void {

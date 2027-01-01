@@ -16,7 +16,14 @@ export interface KnownAgent {
 }
 
 /** In the order the apps offer them. */
-export const KNOWN_AGENTS: readonly KnownAgent[] = [];
+export const KNOWN_AGENTS: readonly KnownAgent[] = [
+	{
+		kind: "codex",
+		name: "Codex",
+		find: () => import("./wire/codex/program").then(({ findCodex }) => findCodex()),
+		load: () => import("./agents/codex").then(({ startCodex }) => startCodex),
+	},
+];
 
 /** An agent as the apps offer it. */
 export interface AgentOffer {

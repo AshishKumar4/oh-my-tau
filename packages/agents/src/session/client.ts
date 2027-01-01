@@ -3,12 +3,14 @@
  * the hub and every app that opens the session come through here, and see it as they see an omp session.
  */
 import { Writable } from "node:stream";
+import { type } from "@oh-my-pi/omptype";
 import type { IpcConnection } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { pageRpcHistory } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
+import { DEFAULT_MODEL_PICKER_LIMIT } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import {
 	INVALID_FORM_FORMAT_ERROR,
 	isRpcFormFormat,
@@ -32,6 +34,14 @@ import { EMPTY_MESSAGE_REFUSAL } from "@oh-my-pi/pi-coding-agent/session/queued-
 import type { Session } from "./session";
 
 const NO_SUBMISSION = "submission must be the number the message was sent with";
+
+/** `set_agent_mode`: how the agent works from its next turn on; a field left out stays as it is. */
+const setAgentMode = type({
+	"id?": "string",
+	type: "'set_agent_mode'",
+	"approval?": "'yolo' | 'ask'",
+	"plan?": "boolean",
+});
 
 /** One the client numbered names it by a number; an unnumbered one has none. */
 function isSubmission(value: unknown): value is string {
@@ -100,7 +110,9 @@ export class SessionClient {
 		});
 		void readRpcInputFrames(
 			input,
-			frame => dispatcher.dispatch(frame),
+			frame => {
+				if (!this.#agentCommand(frame)) dispatcher.dispatch(frame);
+			},
 			message => this.#output(rpcError(undefined, "parse", message)),
 		)
 			.catch(error => logger.warn("An agent session client's input failed", { error: String(error) }))
@@ -209,18 +221,25 @@ export class SessionClient {
 				if (!entry) return rpcError(id, command.type, `Entry ${command.entryId} not found`, "entry_not_found");
 				return rpcSuccess(id, command.type, { entry: session.taken.published(entry) });
 			}
-			case "get_available_models": {
-				const models = await session.refreshModels();
+			case "get_model_picker": {
+				const limit = command.limit ?? DEFAULT_MODEL_PICKER_LIMIT;
+				if (!Number.isInteger(limit) || limit < 1) return rpcError(id, command.type, "`limit` must be a positive integer.");
+				await session.refreshModels();
+				return rpcSuccess(id, command.type, session.modelPicker(command.query ?? "", limit));
+			}
+			case "get_available_commands": {
+				const commands = await session.commands();
 				return rpcSuccess(id, command.type, {
-					models: models.map(model => ({
-						provider: session.kind,
-						id: model.id,
-						name: model.name,
-						reasoning: model.efforts.length > 0,
-						input: model.images ? ["text", "image"] : ["text"],
+					commands: commands.map(entry => ({
+						name: entry.name,
+						...(entry.description !== undefined && { description: entry.description }),
+						source: "custom",
 					})),
 				});
 			}
+			case "compact":
+				await session.compact();
+				return rpcSuccess(id, command.type, null);
 			case "set_model": {
 				const model = session.models.find(candidate => candidate.id === command.modelId);
 				if (command.provider !== session.kind || !model)
@@ -250,6 +269,24 @@ export class SessionClient {
 			default:
 				return rpcError(id, command.type, `${command.type} is not available in a ${this.#name} session`);
 		}
+	}
+
+	/**
+	 * A command of agent sessions alone, which omp's own command list does not name: `set_agent_mode`. True when
+	 * `frame` is one, and it is answered.
+	 */
+	#agentCommand(frame: unknown): boolean {
+		const mode = setAgentMode(frame);
+		if (mode instanceof type.errors) return false;
+		const { id, approval, plan } = mode;
+		void this.#session
+			.setMode({ ...(approval !== undefined && { approval }), ...(plan !== undefined && { plan }) })
+			.then(
+				() => ({ id, type: "response", command: mode.type, success: true, data: this.#session.status().mode }),
+				error => rpcError(id, mode.type, error instanceof Error ? error.message : String(error)),
+			)
+			.then(this.#output);
+		return true;
 	}
 
 	/** Where the session is and what it does, as `get_status` answers for an omp session. */

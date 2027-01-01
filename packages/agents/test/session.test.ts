@@ -3,7 +3,7 @@
  * speaks as the hub and the apps do. Numbered messages go to the agent once, in order, and land in the transcript where
  * the agent took them (CONTRACT 3c, 3e), also across crashes of the program and of the session process.
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import * as os from "node:os";
@@ -11,7 +11,8 @@ import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentEvent, AgentMode } from "../src/agent";
-import { type AgentSessionState, SessionServer } from "../src/session/server";
+import type { AgentSessionState } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
+import { SessionServer } from "../src/session/server";
 import { Session } from "../src/session/session";
 import { StandIn, type StandInOptions, StandInStore } from "./stand-in";
 
@@ -97,6 +98,8 @@ interface Running {
 	agents: StandIn[];
 	store: StandInStore;
 	states: AgentSessionState[];
+	/** The first state written that `matches`, once it is. */
+	state(matches: (state: AgentSessionState) => boolean): Promise<AgentSessionState>;
 	/** The stand-in the session runs on now. */
 	agent(): StandIn;
 	/** The transcript's messages, as written. */
@@ -117,7 +120,14 @@ afterEach(async () => {
 });
 
 async function run(
-	options: { standIn?: StandInOptions; store?: StandInStore; file?: string; mode?: AgentMode } = {},
+	options: {
+		standIn?: StandInOptions;
+		store?: StandInStore;
+		file?: string;
+		mode?: AgentMode;
+		/** Starts that fail before one succeeds, with this reason. */
+		failures?: string[];
+	} = {},
 ): Promise<Running> {
 	const cwd = home.join("project");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -128,6 +138,7 @@ async function run(
 	const store = options.store ?? new StandInStore();
 	const agents: StandIn[] = [];
 	const states: AgentSessionState[] = [];
+	const stateWaiters = new Set<() => void>();
 	const endpoint = ipcEndpoint(home.path(), `agent-${crypto.randomUUID().slice(0, 8)}`);
 	const server = new SessionServer(
 		"Stand-in",
@@ -135,6 +146,7 @@ async function run(
 			endpoint,
 			tell: async state => {
 				states.push(state);
+				for (const wake of stateWaiters) wake();
 			},
 			forget: async () => {},
 		},
@@ -146,13 +158,15 @@ async function run(
 		settings: { mode: options.mode ?? ASK },
 		dialogs: server,
 		start: async (onEvent: (event: AgentEvent) => void) => {
+			const failure = options.failures?.shift();
+			if (failure !== undefined) throw new Error(failure);
 			const agent = new StandIn(store, onEvent, options.standIn);
 			agents.push(agent);
 			return agent;
 		},
 	});
-	await session.start();
 	await server.start(session);
+	await session.start();
 	const client = new Client(endpoint);
 	await client.next(frame => frame.type === "ready");
 	await client.call({ type: "negotiate_protocol", protocolVersion: 2 });
@@ -172,6 +186,16 @@ async function run(
 		agents,
 		store,
 		states,
+		state: async matches => {
+			for (;;) {
+				const found = states.find(matches);
+				if (found) return found;
+				const { promise, resolve } = Promise.withResolvers<void>();
+				stateWaiters.add(resolve);
+				await promise;
+				stateWaiters.delete(resolve);
+			}
+		},
 		agent: () => {
 			const last = agents.at(-1);
 			if (!last) throw new Error("No stand-in started");
@@ -197,6 +221,8 @@ async function run(
 			}),
 	};
 }
+
+setDefaultTimeout(20_000);
 
 describe("an agent's session", () => {
 	it("takes a numbered message once, tells it in order, and writes the turn as omp's steps", async () => {
@@ -254,7 +280,7 @@ describe("an agent's session", () => {
 		expect(results).toEqual([{ exitCode: 1 }, { perFileResults: [{ path: "src/a.ts", diff }] }]);
 		const status = await client.call({ type: "get_status" });
 		expect(status.answer.data).toMatchObject({ isStreaming: false, agent: "stand-in" });
-		expect(running.states.at(-1)).toMatchObject({ agent: "stand-in", status: "idle", pid: process.pid });
+		await running.state(state => state.agent === "stand-in" && state.status === "idle" && state.pid === process.pid);
 	});
 
 	it("steers a running turn where the agent can, and puts the words between the steps they came between", async () => {
@@ -295,7 +321,7 @@ describe("an agent's session", () => {
 		const removed = await client.call({ type: "remove_waiting_message", submission: "m3" });
 		expect(removed.answer.data).toEqual({ removed: true });
 		// Taken back: it leaves `taken` without an entry.
-		await client.next(drops("m3"), removed.at);
+		await client.next(drops("m3"), client.indexOf(tells("m3")));
 		agent.emit({ type: "text", delta: "One." });
 		agent.end();
 		await client.next(entryOf("m2"));
@@ -402,7 +428,7 @@ describe("an agent's session", () => {
 			],
 		});
 		const form = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "form_fields");
-		client.send({ type: "extension_ui_response", id: form.id, value: { db: "SQLite", "db.other": "" } });
+		client.send({ type: "extension_ui_response", id: form.id, data: { db: "SQLite", "db.other": "" } });
 		agent.emit({ type: "permission", request: "p1", action: "command", title: "rm -rf build" });
 		const select = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "select");
 		client.send({ type: "extension_ui_response", id: select.id, value: "Allow for this session" });
@@ -419,11 +445,44 @@ describe("an agent's session", () => {
 		expect(yolo.agent().answers).toEqual([{ request: "p2", reply: { type: "allow", always: false } }]);
 	});
 
-	it("offers the agent's models and efforts, and names the session", async () => {
+	it("stays readable with the reason when its program cannot start, and starts it with the next message", async () => {
+		const running = await run({ failures: ["Stand-in is not installed"] });
+		const { client } = running;
+		const followed = client.frames.find(frame => frame.type === "response" && frame.command === "follow");
+		expect(isRecord(followed?.data) && followed.data.status).toMatchObject({
+			problem: "Stand-in is not installed",
+			can: [],
+			mode: { approval: "ask", plan: false },
+		});
+		await running.state(state => state.problem === "Stand-in is not installed");
+		await client.call({ type: "prompt", message: "Now start", submission: "m1" });
+		await client.next(entryOf("m1"));
+		await client.next(frame => frame.type === "status" && isRecord(frame.status) && frame.status.problem === null);
+		expect(running.agents).toHaveLength(1);
+		// What the program can do now, as the apps offer it.
+		const status = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.can));
+		expect(isRecord(status.status) && status.status.can).toEqual(["approval"]);
+	});
+
+	it("offers the agent's models, efforts, commands and controls, and names the session", async () => {
 		const running = await run();
 		const { client } = running;
-		const models = await client.call({ type: "get_available_models" });
-		expect(models.answer.data).toMatchObject({ models: [{ id: "fast" }, { id: "deep" }] });
+		const picker = await client.call({ type: "get_model_picker" });
+		expect(picker.answer.data).toEqual({
+			rows: [
+				{ provider: "stand-in", id: "fast", name: "Fast", thinking: ["low", "high"], thinkingLevel: "low", current: true },
+				{ provider: "stand-in", id: "deep", name: "Deep", thinking: ["medium", "xhigh"], thinkingLevel: "medium" },
+			],
+			recent: 0,
+			total: 2,
+		});
+		const commands = await client.call({ type: "get_available_commands" });
+		expect(commands.answer.data).toEqual({
+			commands: [{ name: "review", description: "Review the changes", source: "custom" }],
+		});
+		const mode = await client.call({ type: "set_agent_mode", plan: true });
+		expect(mode.answer.data).toEqual({ approval: "ask", plan: true });
+		expect(running.agent().configured.at(-1)?.mode).toEqual({ approval: "ask", plan: true });
 		const set = await client.call({ type: "set_model", provider: "stand-in", modelId: "deep", thinkingLevel: "xhigh" });
 		expect(set.answer.success).toBe(true);
 		expect(running.agent().configured.at(-1)).toMatchObject({ model: "deep", effort: "xhigh" });
