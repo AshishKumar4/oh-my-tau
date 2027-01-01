@@ -138,12 +138,8 @@ new AgentSideConnection(
 							content: { type: "image", data: "aGk=", mimeType: "image/png" },
 							...id,
 						});
-						// `--between`: something of its own between a message's chunks, as an agent may tell.
-						if (args.includes("--between"))
-							await tell(sessionId, {
-								sessionUpdate: "session_info_update",
-								title: "A stand-in's conversation",
-							});
+						// `--between`: something of the turn's own between a message's chunks, as an agent may tell.
+						if (args.includes("--between")) await tell(sessionId, { sessionUpdate: "plan", entries: [] });
 					}
 					await tell(sessionId, { sessionUpdate, content: { type: "text", text: said.text }, ...id });
 				}
