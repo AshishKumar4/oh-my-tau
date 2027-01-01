@@ -57,8 +57,11 @@ export interface LinkListener {
 	down(wasLive: boolean): void;
 }
 
-/** Blocks of a reply a phone that comes to it gets: the newest, as the session tells them. */
-const REPLY_BLOCKS = 40;
+/**
+ * The newest blocks of a running reply are told whole. Of those before, what the agent said is, and a thought or a call
+ * only as one: agy writes hours of work as one reply, hundreds of calls with words to the user between them.
+ */
+const WHOLE_BLOCKS = 40;
 
 interface Block {
 	kind: "thinking" | "text" | "call";
@@ -84,9 +87,8 @@ export class RunningReply {
 	add(frame: LiveFrame): void {
 		if (frame.phase === "end") return this.reset(undefined);
 		if (frame.phase === "start" || !this.#blocks) this.#blocks = [];
-		const blocks = this.#blocks;
 		if (frame.phase === "thinking" || frame.phase === "text") this.#current(frame.phase);
-		else if (frame.phase === "tool") blocks.push({ kind: "call", text: "", tool: frame.tool });
+		else if (frame.phase === "tool") this.#begin("call").tool = frame.tool;
 		if (frame.thinking) this.#current("thinking").text += frame.thinking;
 		if (frame.text) this.#current("text").text += frame.text;
 		if (frame.code !== undefined) {
@@ -97,7 +99,6 @@ export class RunningReply {
 				frame.tool && { tool: frame.tool },
 			);
 		}
-		if (blocks.length > REPLY_BLOCKS) blocks.splice(0, blocks.length - REPLY_BLOCKS);
 	}
 
 	/** The frames a client builds this reply from. */
@@ -107,17 +108,25 @@ export class RunningReply {
 				const code = text || intent !== undefined ? { intent, code: text, lines } : {};
 				return { type: "live", phase: "tool", tool, ...code };
 			}
-			return { type: "live", phase: kind, [kind]: text };
+			return { type: "live", phase: kind, [kind]: text || undefined };
 		});
 	}
 
 	/** The block a frame of `kind` goes on: the last one, or a new one when that is of another kind. */
 	#current(kind: Block["kind"]): Block {
+		const last = this.#blocks!.at(-1);
+		return last?.kind === kind ? last : this.#begin(kind);
+	}
+
+	#begin(kind: Block["kind"]): Block {
 		const blocks = this.#blocks!;
-		const last = blocks.at(-1);
-		if (last?.kind === kind) return last;
 		const block: Block = { kind, text: "" };
 		blocks.push(block);
+		const older = blocks.length - 1 - WHOLE_BLOCKS;
+		if (older >= 0 && blocks[older]!.kind !== "text") {
+			const { kind, tool } = blocks[older]!;
+			blocks[older] = { kind, text: "", tool };
+		}
 		return block;
 	}
 }
