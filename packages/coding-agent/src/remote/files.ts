@@ -55,11 +55,10 @@ const SETTLE_MS = 150;
 
 /** The transport the files go out on, as a client of the hub has it. */
 export interface FilesLink {
-	send(frame: Json): void;
+	/** `sent` is called once the frame is on its way, unless the connection ends before. */
+	send(frame: Json, sent?: () => void): void;
 	/** Whether the transport takes more now. */
 	flowing(): boolean;
-	/** Calls `then` once nothing of `stream` waits in the transport's own order; at once where it keeps none. */
-	whenSent(stream: string, then: () => void): void;
 }
 
 function factsOf(stat: Stats): Facts {
@@ -256,11 +255,10 @@ export class Files {
 	 * Sends a piece of the stream of `id`, and settles once the next may go: this one left the transport's order, and
 	 * the transport takes more. So a stream has one piece waiting at most, and all else goes before the rest of it.
 	 */
-	async #piece(frame: Json, id: unknown, signal: AbortSignal): Promise<void> {
+	async #piece(frame: Json, signal: AbortSignal): Promise<void> {
 		if (signal.aborted || this.#closed) throw new Error("Given up");
-		this.#link.send(frame);
 		const sent = Promise.withResolvers<void>();
-		this.#link.whenSent(`f:${String(id)}`, sent.resolve);
+		this.#link.send(frame, sent.resolve);
 		await untilAborted(signal, sent.promise);
 		while (!this.#link.flowing()) await untilAborted(signal, this.#drained.promise);
 	}
@@ -274,7 +272,6 @@ export class Files {
 		const flush = async (more: boolean) => {
 			await this.#piece(
 				{ t: "list", id, ...(first ? { path: where } : {}), entries, ...(more ? { more } : {}) },
-				id,
 				signal,
 			);
 			first = false;
@@ -299,7 +296,7 @@ export class Files {
 		// Looked at before it is opened: opening a pipe would wait for whoever writes to it.
 		const facts = factsOf(await fs.promises.stat(where));
 		if (facts.kind === "folder")
-			return this.#piece({ t: "read", id, path: where, kind: "folder", end: true }, id, signal);
+			return this.#piece({ t: "read", id, path: where, kind: "folder", end: true }, signal);
 		if (facts.kind !== "file") throw new Error("It is not a file");
 		const handle = await fs.promises.open(where, "r");
 		try {
@@ -307,8 +304,8 @@ export class Files {
 			const have = isRecord(request.have) ? request.have : undefined;
 			const same = have?.size === size && have?.mtime === mtime;
 			const head = { t: "read", id, path: where, kind: "file", size, mtime };
-			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, id, signal);
-			await this.#piece(head, id, signal);
+			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, signal);
+			await this.#piece(head, signal);
 			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
 			const sent = new Bun.CryptoHasher("sha256");
 			// Up to the size the head told: what is added meanwhile, as to a log, a watch tells of. What was there may not
@@ -324,7 +321,7 @@ export class Files {
 					if ((await beginning(handle, size, signal)) !== sent.digest("hex")) throw new Changed();
 				}
 				const data = buffer.toString("base64", 0, bytesRead);
-				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, id, signal);
+				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, signal);
 				if (end) break;
 				at += bytesRead;
 			}

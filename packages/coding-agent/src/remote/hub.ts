@@ -226,7 +226,6 @@ export type Send = (text: string, stream: string, how?: How) => boolean;
  */
 export interface Ahead {
 	later(stream: string, later: boolean): void;
-	whenSent(stream: string, then: () => void): void;
 	pong(mark: number): void;
 }
 
@@ -240,7 +239,7 @@ function streamOf(frame: Record<string, unknown>): { stream: string; how?: How }
 	if (frame.t === "list" || frame.t === "read") return { stream: `f:${String(frame.id)}` };
 	// A session's end goes before anything after it: the list that follows may tell where it went on.
 	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
-	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
+	if (frame.v !== undefined) return { stream: `v:${frame.v}`, how: { urgent: true } };
 	// The whole list is the base the changes after it build on: it is never merged.
 	if (frame.t === "sessions") return { stream: "list", how: frame.sessions ? undefined : { merge: mergeSessions } };
 	// With the answers: the answer to `terminals` is the base its changes build on.
@@ -295,9 +294,8 @@ export class HubClient {
 		this.#send = send;
 		this.#ahead = ahead;
 		this.#files = new Files({
-			send: frame => this.send(frame),
+			send: (frame, sent) => (sent ? this.step(frame, sent) : this.send(frame)),
 			flowing: () => this.#flowing,
-			whenSent: (stream, then) => (ahead ? ahead.whenSent(stream, then) : queueMicrotask(then)),
 		});
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),
@@ -306,7 +304,7 @@ export class HubClient {
 	}
 
 	get holding(): boolean {
-		return this.#holds > 0;
+		return this.#holds > 0 || (!this.#ahead && !this.#flowing);
 	}
 
 	/** Bytes that wait to reach the panes, or to run on them. */
@@ -329,7 +327,7 @@ export class HubClient {
 				release = undefined;
 				clearTimeout(timer);
 				this.#holds--;
-				for (const each of this.#views.values()) each.drained();
+				for (const each of this.#views.values()) each.released();
 			};
 			return this.#hub.workspace.port(pane).run(command, pane, signal);
 		};
@@ -352,9 +350,12 @@ export class HubClient {
 		this.#sendText(JSON.stringify(frame), stream, how);
 	}
 
-	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
-	get flowing(): boolean {
-		return this.#flowing;
+	/** A frame of a stream that sends one after the other, as a view's steps; `sent` is called once it is on its way. */
+	step(frame: Record<string, unknown>, sent: () => void): void {
+		const { stream, how } = streamOf(frame);
+		this.#sendText(JSON.stringify(frame), stream, { ...how, sent });
+		// A transport without an outbox has each frame at once, and says with it whether it takes more.
+		if (!this.#ahead) queueMicrotask(sent);
 	}
 
 	/**
@@ -422,7 +423,7 @@ export class HubClient {
 	drained(): void {
 		this.#flowing = true;
 		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
-		for (const view of this.#views.values()) view.drained();
+		for (const view of this.#views.values()) view.released();
 		// Last: the pieces of files take what the screens and lines left.
 		this.#files.drained();
 	}
@@ -494,7 +495,12 @@ export class HubClient {
 		if (!Number.isInteger(from) || !Number.isInteger(to))
 			return this.send({ t: "result", id, error: "Name the lines" });
 		// Read when the answer goes: what the client numbers so is what the view's steps told it.
-		const answer = () => this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
+		// In the view's stream: its steps use the styles the lines bring.
+		const answer = () => {
+			const frame = { t: "result", id, data: view.lines(Number(from), Number(to)) };
+			const { stream, how } = streamOf({ v: view.v });
+			this.#sendText(JSON.stringify(frame), stream, how);
+		};
 		if (this.#flowing && this.#lines.length === 0) answer();
 		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
 		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });

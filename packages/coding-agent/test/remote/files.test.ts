@@ -211,11 +211,11 @@ describe("the files of a computer", () => {
 		const sent: Frame[] = [];
 		let next: (() => void) | undefined;
 		const files = new Files({
-			send: frame => sent.push(frame),
-			flowing: () => true,
-			whenSent: (_stream, then) => {
-				next = then;
+			send: (frame, went) => {
+				sent.push(frame);
+				if (went) next = went;
 			},
+			flowing: () => true,
 		});
 		const readWhile = async (id: string, change: () => void): Promise<Frame[]> => {
 			const own = () => sent.filter(frame => frame.id === id);
@@ -269,7 +269,13 @@ describe("the files of a computer", () => {
 		const real = fs.realpathSync(file);
 		const sent: Frame[] = [];
 		const client = () =>
-			new Files({ send: frame => sent.push(frame), flowing: () => true, whenSent: (_stream, then) => then() });
+			new Files({
+				send: (frame, went) => {
+					sent.push(frame);
+					went?.();
+				},
+				flowing: () => true,
+			});
 		const [away, left, stays] = [client(), client(), client()];
 		away.receive({ id: "w1", op: "watch", path: file });
 		away.receive({ id: "u1", op: "unwatch", path: file });

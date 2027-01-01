@@ -57,13 +57,15 @@ export class PinBoard {
 	/** Pins what `next` makes of what is pinned, one change at a time: the session, and each app's service, are processes. */
 	change(next: (pins: readonly Pin[]) => readonly Pin[]): void {
 		fs.mkdirSync(path.dirname(this.#file), { recursive: true });
-		withFileLockSync(this.#file, () => {
+		const write = () => {
 			const before = this.pins;
 			const after = next(before);
 			if (after === before) return;
 			const written = `${this.#file}.next`;
 			fs.writeFileSync(written, JSON.stringify(after));
 			fs.renameSync(written, this.#file);
-		});
+		};
+		// A change takes a moment: who waits for one looks again soon.
+		withFileLockSync(this.#file, write, { retries: 400, retryDelayMs: 5 });
 	}
 }
