@@ -141,51 +141,77 @@ describe("agents that speak ACP", () => {
 		await once.agent.close();
 	});
 
-	it("counts a message it tells again without ids as the one it was, and none where it cannot tell", async () => {
+	it("counts the messages of a conversation told again only where it can tell them apart", async () => {
 		await using dir = await TempDir.create("@acp-programs-");
 		const bin = dir.join("bin");
 		await fs.mkdir(bin);
 		const acpFile = dir.join("agents", "acp.json");
 		const home = dir.join("home");
-		const command = [await acpStandin(bin, "plain"), "--gemini-dir", home, "--no-message-ids"];
-		await Bun.write(acpFile, JSON.stringify({ plain: { name: "Plain", command } }));
+		const standin = await acpStandin(bin, "agent");
+		await Bun.write(
+			acpFile,
+			JSON.stringify({
+				named: { name: "Named", command: [standin, "--gemini-dir", dir.join("named")] },
+				plain: { name: "Plain", command: [standin, "--gemini-dir", home, "--no-message-ids"] },
+				between: { name: "Between", command: [standin, "--gemini-dir", home, "--no-message-ids", "--between"] },
+			}),
+		);
 		const places = { acpFile, env: { PATH: bin } };
 		const positions = (events: AgentEvent[]) =>
 			events.flatMap(event => (event.type === "input" ? [event.position] : []));
+		const picture = [{ type: "image" as const, data: "aGk=", mimeType: "image/png" }];
+		const reopened = async (kind: string, id: string) => {
+			const run = await started(kind, dir.path(), places);
+			const opened = await run.agent.open(id, ASK);
+			return { run, opened };
+		};
 
-		// A picture with its caption is one message, live and told again alike.
-		const first = await started("plain", dir.path(), places);
-		const { id } = await first.agent.open(undefined, ASK);
-		await first.agent.prompt({
-			id: "1",
-			text: "look",
-			images: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
-		});
-		await first.turnEnd();
-		await first.agent.prompt({ id: "2", text: "two" });
-		await first.turnEnd();
-		expect(positions(first.events)).toEqual([0, 1]);
+		// Each chunk names its message: a picture with its caption is one, and two said with nothing of the agent
+		// between (a turn it ended saying nothing) are two.
+		const first = await started("named", dir.path(), places);
+		const { id: named } = await first.agent.open(undefined, ASK);
+		for (const [id, text, images] of [
+			["1", "look", picture],
+			["2", "hush", []],
+			["3", "four", []],
+		] as const) {
+			await first.agent.prompt({ id, text, images: [...images] });
+			await first.turnEnd();
+		}
+		expect(positions(first.events)).toEqual([0, 1, 2]);
 		await first.agent.close();
-		const second = await started("plain", dir.path(), places);
-		const reopened = await second.agent.open(id, ASK);
-		expect(reopened).toMatchObject({ inputs: [{ text: "look", images: 1 }, { text: "two" }], inputsFrom: 0 });
-		// A turn it ends saying nothing: the next message follows the last with nothing between.
-		await second.agent.prompt({ id: "3", text: "hush" });
-		await second.turnEnd();
-		await second.agent.prompt({ id: "4", text: "four" });
-		await second.turnEnd();
-		expect(positions(second.events)).toEqual([2, 3]);
-		await second.agent.close();
+		const again = await reopened("named", named);
+		expect(again.opened).toMatchObject({
+			inputs: [{ text: "look", images: 1 }, { text: "hush" }, { text: "four" }],
+			inputsFrom: 0,
+		});
+		await again.run.agent.prompt({ id: "4", text: "five" });
+		await again.run.turnEnd();
+		expect(positions(again.run.events)).toEqual([3]);
+		await again.run.agent.close();
 
-		// Told again, the two might be one message or two: its inputs are not known, nor the places of new ones.
-		const third = await started("plain", dir.path(), places);
-		const unsure = await third.agent.open(id, ASK);
-		expect(unsure.inputs).toBeUndefined();
-		expect(unsure.inputsFrom).toBeUndefined();
-		await third.agent.prompt({ id: "5", text: "five" });
-		await third.turnEnd();
-		expect(third.events.filter(event => event.type === "input")).toEqual([{ type: "input", id: "5" }]);
-		await third.agent.close();
+		// Without ids one chunk is one message; more could be one message or several, whatever stands between them.
+		const plain = await started("plain", dir.path(), places);
+		const { id } = await plain.agent.open(undefined, ASK);
+		await plain.agent.prompt({ id: "1", text: "one" });
+		await plain.turnEnd();
+		await plain.agent.close();
+		const one = await reopened("plain", id);
+		expect(one.opened).toMatchObject({ inputs: [{ text: "one" }], inputsFrom: 0 });
+		await one.run.agent.prompt({ id: "2", text: "look", images: picture });
+		await one.run.turnEnd();
+		expect(positions(one.run.events)).toEqual([1]);
+		await one.run.agent.close();
+		for (const kind of ["plain", "between"]) {
+			const unsure = await reopened(kind, id);
+			expect(unsure.opened.inputs).toBeUndefined();
+			expect(unsure.opened.inputsFrom).toBeUndefined();
+			// Nor are the places of new ones known.
+			await unsure.run.agent.prompt({ id: "3", text: "three" });
+			await unsure.run.turnEnd();
+			expect(unsure.run.events.filter(event => event.type === "input")).toEqual([{ type: "input", id: "3" }]);
+			await unsure.run.agent.close();
+		}
 	});
 
 	it("keeps a message's chunks together, told again with its id, whatever the agent tells between them", async () => {

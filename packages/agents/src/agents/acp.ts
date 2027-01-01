@@ -94,6 +94,48 @@ const TURN_UPDATES: Record<string, true> = {
 	plan: true,
 };
 
+/**
+ * The user's messages of a conversation an ACP agent tells again as it loads it, a chunk (a picture, words, a file)
+ * after another, in the order they were said. The chunks of one message share its id where the agent tells one; then
+ * each id is one message, whatever came between its chunks. Without ids nothing groups chunks surely: chunks side by
+ * side are one message, or two where the agent ended a turn saying nothing; chunks with something of the agent
+ * between are two messages, or one where the agent told something between them. So the messages are counted only
+ * where every chunk names its own, or where there is at most one chunk.
+ */
+class Replay {
+	readonly #inputs: HeldInput[] = [];
+	readonly #byId = new Map<string, number>();
+	#chunks = 0;
+	#unnamed = false;
+
+	take(update: SessionUpdate): void {
+		if (update.sessionUpdate !== "user_message_chunk") return;
+		this.#chunks++;
+		const id = update.messageId ?? undefined;
+		if (id === undefined) this.#unnamed = true;
+		const at = id === undefined ? undefined : this.#byId.get(id);
+		const held = at === undefined ? undefined : this.#inputs[at];
+		const { content } = update;
+		const next: HeldInput =
+			content.type === "text"
+				? { ...held, text: (held?.text ?? "") + content.text }
+				: content.type === "image"
+					? { ...held, text: held?.text ?? "", images: (held?.images ?? 0) + 1 }
+					: { ...held, text: held?.text ?? "" };
+		if (at !== undefined) {
+			this.#inputs[at] = next;
+			return;
+		}
+		if (id !== undefined) this.#byId.set(id, this.#inputs.length);
+		this.#inputs.push(next);
+	}
+
+	/** The messages, oldest first; undefined where they cannot be counted surely. */
+	inputs(): HeldInput[] | undefined {
+		return this.#unnamed && this.#chunks > 1 ? undefined : this.#inputs;
+	}
+}
+
 interface Turn {
 	/**
 	 * Begins once the agent took the first prompt: at the first update of the turn, a request of it, or the prompt's
@@ -185,8 +227,8 @@ class AcpAgent implements Agent {
 	 * loading could not count them surely. */
 	#held: number | undefined = 0;
 	#prompts = 0;
-	/** The user's words the conversation held when it was loaded. */
-	#loading: HeldInput[] | undefined;
+	/** The user's messages of the conversation loading now, as the agent tells them again. */
+	#replay: Replay | undefined;
 	readonly #calls = new Map<string, Tracked>();
 	readonly #asks = new Map<string, Ask>();
 	/** Resolves when no question or permission waits for the user. */
@@ -197,11 +239,6 @@ class AcpAgent implements Agent {
 	#work: Promise<void> = Promise.resolve();
 	/** Prompts a steer replaced: the agent took the steer when the replaced one answers. */
 	readonly #replacements = new Map<number, { taken(): void; failed(): void }>();
-	/** The last chunk of the user's words told while a conversation loads, with its message's id where it has one;
-	 * undefined after anything else of a turn. */
-	#loadingLast: { id: string | undefined; text: boolean; parted?: true } | undefined;
-	/** The loading conversation told the user's words that might be one message or two. */
-	#loadingUnsure = false;
 	#capabilities: AgentCapabilities | undefined;
 	#commands: AvailableCommand[] = [];
 
@@ -272,7 +309,7 @@ class AcpAgent implements Agent {
 			throw new Error(`${this.#spec.name} cannot go on with a conversation it had before: it loads none again.`);
 		}
 		if (conversation) {
-			this.#loading = [];
+			this.#replay = new Replay();
 			const loaded = await this.#call(() => connection.loadSession({ ...setup, sessionId: conversation }));
 			// Updates told while loading are queued before the answer.
 			await this.#work;
@@ -286,10 +323,8 @@ class AcpAgent implements Agent {
 			this.#modes = created.modes ?? undefined;
 		}
 		// A conversation whose inputs cannot be counted surely has none known: a message in doubt is the user's to tell.
-		const inputs = this.#loadingUnsure ? undefined : this.#loading;
-		this.#loading = undefined;
-		this.#loadingLast = undefined;
-		this.#loadingUnsure = false;
+		const inputs = this.#replay?.inputs();
+		this.#replay = undefined;
 		this.#held = conversation ? inputs?.length : 0;
 		await this.#configure(settings);
 		const model = this.#option("model");
@@ -562,8 +597,8 @@ class AcpAgent implements Agent {
 		// A conversation loading replays its turns; what it tells of the session itself (its commands, settings, title)
 		// stands as told.
 		const turns = Object.hasOwn(TURN_UPDATES, update.sessionUpdate);
-		if (this.#loading && turns) {
-			this.#load(update);
+		if (this.#replay && turns) {
+			this.#replay.take(update);
 			return;
 		}
 		if (turns) this.#begin();
@@ -641,38 +676,6 @@ class AcpAgent implements Agent {
 		if (held === undefined) return {};
 		this.#held = held + 1;
 		return { position: held };
-	}
-
-	/**
-	 * While a conversation loads, the agent tells it again: the user's words and pictures are kept, for `inputs`, a
-	 * message as the agent sends it, its pictures then its words. Chunks that follow each other with nothing of the
-	 * agent between are one message, unless their ids tell two apart; a chunk with the id of the message before is
-	 * more of it, whatever came between. More after a message's words, without ids to tell, is more of it or another
-	 * one: then nothing counts the inputs surely.
-	 */
-	#load(update: SessionUpdate): void {
-		const inputs = this.#loading;
-		if (!inputs) return;
-		if (update.sessionUpdate !== "user_message_chunk") {
-			// Something else between: chunks without ids part here; one that tells its message's id joins it still.
-			if (this.#loadingLast) this.#loadingLast = { ...this.#loadingLast, parted: true };
-			return;
-		}
-		const { content } = update;
-		if (content.type !== "text" && content.type !== "image") return;
-		const id = update.messageId ?? undefined;
-		const last = this.#loadingLast;
-		const told = last?.id !== undefined && id !== undefined;
-		if (last?.text && !told && !last.parted) this.#loadingUnsure = true;
-		const same = told ? last?.id === id : last !== undefined && !last.parted;
-		const held = same ? inputs.at(-1) : undefined;
-		const next: HeldInput =
-			content.type === "text"
-				? { ...held, text: (held?.text ?? "") + content.text }
-				: { ...held, text: held?.text ?? "", images: (held?.images ?? 0) + 1 };
-		if (held) inputs[inputs.length - 1] = next;
-		else inputs.push(next);
-		this.#loadingLast = { id, text: content.type === "text" };
 	}
 
 	async #progress(id: string, update: ToolCallUpdate): Promise<void> {
