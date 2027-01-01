@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
 import { agyAgent, findAgy } from "../src/agents/agy";
@@ -101,10 +100,9 @@ describe("agy as an agent over ACP", () => {
 		expect(
 			turn.filter(event => event.type === "tool_output").map(event => event.type === "tool_output" && event.delta),
 		).toEqual(["a.txt\n", "b.txt\n"]);
-		const file = path.join(dir.path(), "a.txt");
 		expect(turn.find(event => event.type === "tool_end" && event.call === "call-2")).toMatchObject({
 			isError: false,
-			changes: [{ path: file, kind: "update", diff: `--- a/${file}\n+++ b/${file}\n@@ -1,1 +1,1 @@\n-one\n+two` }],
+			changes: [{ path: "a.txt", kind: "update", diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+two" }],
 		});
 		expect(turn.find(event => event.type === "plan")).toEqual({
 			type: "plan",

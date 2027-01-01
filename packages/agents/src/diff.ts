@@ -1,5 +1,12 @@
 /** Unified diffs of the file changes agents report, whole texts or hunks. */
+import * as path from "node:path";
 import { DiffSide, DiffStream } from "@oh-my-pi/pi-natives";
+
+/** A changed file as the session shows it: relative to its folder where it lies in it, else as the agent named it. */
+export function sessionPath(cwd: string, file: string): string {
+	const relative = path.relative(cwd, path.resolve(cwd, file));
+	return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file;
+}
 
 export interface Hunk {
 	oldStart: number;

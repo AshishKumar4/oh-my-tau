@@ -1,7 +1,8 @@
 /**
  * pi's RPC mode (`pi --mode rpc`, its docs/rpc.md): commands on stdin, each answered by a `response` with its id;
- * agent and session events on stdout. These schemas name only what is read. An omp that is not Omoi speaks the same
- * events (its own client reads them), so the agent that maps them serves both.
+ * agent and session events on stdout. An omp that is not Omoi speaks it too, with more of its own (this repository's
+ * docs/rpc.md): a prompt's `prompt_result`, its compactions' names, its subagents. These schemas name only what is
+ * read, so both read with one client.
  */
 import { type } from "@oh-my-pi/omptype";
 
@@ -41,7 +42,7 @@ const toolResult = type({ "content?": "unknown[]", "details?": record });
 export type PiToolResult = typeof toolResult.infer;
 
 const agentStart = type({ type: "'agent_start'" });
-const agentEnd = type({ type: "'agent_end'", "willRetry?": "boolean" });
+const agentEnd = type({ type: "'agent_end'", "willRetry?": "boolean", "yielded?": "boolean" });
 const agentSettled = type({ type: "'agent_settled'" });
 const messageStart = type({ type: "'message_start'", message: piMessage });
 const messageUpdate = type({
@@ -63,8 +64,45 @@ const toolEnd = type({
 	"result?": toolResult,
 	"isError?": "boolean",
 });
-const compactionStart = type({ type: "'compaction_start'" });
-const compactionEnd = type({ type: "'compaction_end'", "aborted?": "boolean", "errorMessage?": "string" });
+// pi names a compaction `compaction_*`; omp `auto_compaction_*` and `manual_compaction_*`.
+const compactionStart = type({ type: "'compaction_start' | 'auto_compaction_start' | 'manual_compaction_start'" });
+const compactionEnd = type({
+	type: "'compaction_end' | 'auto_compaction_end' | 'manual_compaction_end'",
+	"aborted?": "boolean",
+	"errorMessage?": "string",
+});
+/** omp: how the prompt of this command id ended. */
+const promptResult = type({
+	type: "'prompt_result'",
+	"id?": "string",
+	status: "'completed' | 'aborted' | 'error'",
+	"error?": { message: "string", "httpStatus?": "number" },
+});
+/** omp's subagents, with `set_subagent_subscription` at `progress`. */
+const subagentLifecycle = type({
+	type: "'subagent_lifecycle'",
+	payload: {
+		id: "string",
+		agent: "string",
+		status: "string",
+		index: "number",
+		"description?": "string",
+		"parentToolCallId?": "string",
+	},
+});
+const subagentProgress = type({
+	type: "'subagent_progress'",
+	payload: {
+		index: "number",
+		progress: {
+			"id?": "string",
+			"lastIntent?": "string",
+			"currentTool?": "string",
+			"toolCount?": "number",
+			"tokens?": "number",
+		},
+	},
+});
 const retryStart = type({
 	type: "'auto_retry_start'",
 	attempt: "number",
@@ -85,7 +123,10 @@ export const piEvent = agentStart
 	.or(toolEnd)
 	.or(compactionStart)
 	.or(compactionEnd)
-	.or(retryStart);
+	.or(retryStart)
+	.or(promptResult)
+	.or(subagentLifecycle)
+	.or(subagentProgress);
 export type PiEvent = typeof piEvent.infer;
 
 const EVENT_TYPES: Record<PiEvent["type"], true> = {
@@ -100,7 +141,14 @@ const EVENT_TYPES: Record<PiEvent["type"], true> = {
 	tool_execution_end: true,
 	compaction_start: true,
 	compaction_end: true,
+	auto_compaction_start: true,
+	auto_compaction_end: true,
+	manual_compaction_start: true,
+	manual_compaction_end: true,
 	auto_retry_start: true,
+	prompt_result: true,
+	subagent_lifecycle: true,
+	subagent_progress: true,
 };
 
 /** Whether {@link piEvent} reads this frame; another kind of event is left out. */
@@ -145,7 +193,10 @@ export const piModels = type({
 
 export const piLevels = type({ levels: "string[]" });
 export const piCommands = type({ commands: type({ name: "string", "description?": "string" }).array() });
+/** The user's messages on the conversation's branch, each with its entry (pi's get_fork_messages, omp's get_branch_messages). */
 export const piForkMessages = type({ messages: type({ entryId: "string", text: "string" }).array() });
+/** The conversation's entries (get_entries), each naming its parent. */
+export const piEntries = type({ entries: type({ id: "string", "parentId?": "string | null" }).array() });
 export const piMessages = type({ messages: "unknown[]" });
 export const piStats = type({ "contextUsage?": { "tokens?": "number | null", contextWindow: "number" } });
 

@@ -1,15 +1,18 @@
 /**
- * A stand-in for `pi --mode rpc`, for tests. Conversations are kept in `.pi-sessions` of the working folder, so
- * another process there resumes them with `--session <id>`. Each prompt's first word picks what the run does:
- * `work` (thinking, text, a command whose output grows, an edit with its patch, usage), `ask` (an extension's
- * dialog), `wait` (holds until a steer or an abort), `fail` (a provider error), anything else (one line of text).
+ * A stand-in for `pi --mode rpc`, for tests, and in omp's dialect (`STANDIN_DIALECT=omp`) for an omp's. Conversations
+ * are kept in `.pi-sessions` of the working folder, so another process there resumes them: pi's `--session-id <id>`
+ * makes one it does not have, omp's `--resume <id>` does not. Each prompt's first word picks what the run does:
+ * `work` (thinking, text, a command whose output grows, an edit with its patch, a subagent in omp, usage), `ask` (an
+ * extension's dialog), `wait` (holds until a steer or an abort), `fail` (a provider's limit), `signout` (pi's own
+ * sign-in ran out), `key` (tells the key it runs on, and the links of its folder), anything else (one line of text).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+const omp = process.env.STANDIN_DIALECT === "omp";
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
-	process.stdout.write("0.85.1\n");
+	process.stdout.write(omp ? "omp/19.4.5\n" : "0.85.1\n");
 	process.exit(0);
 }
 const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
@@ -28,17 +31,45 @@ const save = (saved: Saved) => {
 };
 const load = (id: string): Saved => JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), "utf8"));
 
-const resumed = flag("--session");
-if (resumed && !fs.existsSync(path.join(dir, `${resumed}.json`))) {
+const resumed = flag(omp ? "--resume" : "--session-id");
+const held = resumed !== undefined && fs.existsSync(path.join(dir, `${resumed}.json`));
+if (omp && resumed && !held) {
 	process.stderr.write(`No session found matching '${resumed}'\n`);
 	process.exit(1);
 }
-let session: Saved = resumed
-	? load(resumed)
-	: { id: crypto.randomUUID(), users: [], model: { provider: "standin", id: "model-a" }, thinking: "medium" };
+let session: Saved =
+	resumed && held
+		? load(resumed)
+		: {
+				id: resumed ?? crypto.randomUUID(),
+				users: [],
+				model: { provider: "standin", id: "model-a" },
+				thinking: "medium",
+			};
 save(session);
 
 const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+if (omp) write({ type: "ready" });
+
+/** omp's entries: each message of the user, then its reply. */
+const entries = () =>
+	session.users.flatMap((user, index) => [
+		{ id: user.entryId, parentId: index === 0 ? null : `${session.users[index - 1]?.entryId}-r` },
+		{ id: `${user.entryId}-r`, parentId: user.entryId },
+	]);
+
+/** The key the run goes out with: from the folder of `PI_CODING_AGENT_DIR`, else pi's own sign-in. */
+function key(): string {
+	const home = process.env.PI_CODING_AGENT_DIR;
+	if (!home) return "own";
+	const auth = JSON.parse(fs.readFileSync(path.join(home, "auth.json"), "utf8"));
+	const links = fs
+		.readdirSync(home)
+		.filter(entry => fs.lstatSync(path.join(home, entry)).isSymbolicLink())
+		.sort();
+	const seen = [...args, ...Object.values(process.env)].some(value => value?.includes("token"));
+	return `${auth[session.model.provider]?.key ?? "none"}, links ${links.join(" ")}${seen ? ", in argv or env" : ""}`;
+}
 const respond = (id: string | undefined, command: string, data?: unknown) =>
 	write({ id, type: "response", command, success: true, ...(data !== undefined && { data }) });
 
@@ -82,8 +113,9 @@ async function next(): Promise<string | undefined> {
 	return current.aborted ? undefined : current.steers.shift();
 }
 
-async function runPrompt(text: string) {
+async function runPrompt(text: string, request: string | undefined) {
 	run = { steers: [], aborted: false };
+	let result: { status: string; error?: { message: string; httpStatus?: number } } = { status: "completed" };
 	write({ type: "agent_start" });
 	addUser(text);
 	const word = text.trim().split(/\s+/)[0];
@@ -125,6 +157,23 @@ async function runPrompt(text: string) {
 				},
 				isError: false,
 			});
+			if (omp) {
+				const subagent = { id: "s1", agent: "explore", agentSource: "bundled", index: 0 };
+				write({
+					type: "subagent_lifecycle",
+					payload: { ...subagent, status: "started", description: "Look around", parentToolCallId: "t3" },
+				});
+				write({
+					type: "subagent_progress",
+					payload: {
+						index: 0,
+						agent: "explore",
+						agentSource: "bundled",
+						progress: { lastIntent: "Reading", currentTool: "read", toolCount: 2, tokens: 900 },
+					},
+				});
+				write({ type: "subagent_lifecycle", payload: { ...subagent, status: "completed" } });
+			}
 			say("Done.");
 			break;
 		}
@@ -142,6 +191,7 @@ async function runPrompt(text: string) {
 			const steer = await next();
 			if (steer === undefined) {
 				say("", "aborted");
+				result = { status: "aborted" };
 				break;
 			}
 			addUser(steer);
@@ -150,13 +200,25 @@ async function runPrompt(text: string) {
 		}
 		case "fail":
 			say("", "error", "429 Too Many Requests");
+			result = { status: "error", error: { message: "Too Many Requests", httpStatus: 429 } };
+			break;
+		case "signout":
+			say(
+				"",
+				"error",
+				'OAuth refresh failed for openai-codex: 401 {"error":{"message":"Your refresh token has expired."}}',
+			);
+			break;
+		case "key":
+			say(`Key: ${key()}`);
 			break;
 		default:
 			say(`Echo: ${text}`);
 	}
-	write({ type: "agent_end", messages: [] });
+	write({ type: "agent_end", messages: [], ...(omp && { yielded: true }) });
 	run = undefined;
-	write({ type: "agent_settled" });
+	if (omp) write({ type: "prompt_result", id: request, agentInvoked: true, ...result });
+	else write({ type: "agent_settled" });
 }
 
 let buffered = "";
@@ -215,7 +277,7 @@ process.stdin.on("data", chunk => {
 				break;
 			case "prompt":
 				respond(id, command.type);
-				void runPrompt(command.message);
+				void runPrompt(command.message, id);
 				break;
 			case "steer":
 				respond(id, command.type);
@@ -225,6 +287,38 @@ process.stdin.on("data", chunk => {
 			case "clear_queue": {
 				const steering = run?.steers.splice(0) ?? [];
 				respond(id, command.type, { steering, followUp: [] });
+				break;
+			}
+			case "abort_and_restore_queue": {
+				const steering = (run?.steers.splice(0) ?? []).map(text => ({ text }));
+				if (run) {
+					run.aborted = true;
+					run.wake?.();
+				}
+				respond(id, command.type, { steering, followUp: [] });
+				break;
+			}
+			case "negotiate_protocol":
+				respond(id, command.type, { protocolVersion: 2 });
+				break;
+			case "set_subagent_subscription":
+				respond(id, command.type);
+				break;
+			case "get_branch_messages":
+				respond(id, command.type, { messages: session.users });
+				break;
+			case "get_available_commands":
+				respond(id, command.type, { commands: [{ name: "review", description: "Review", source: "builtin" }] });
+				break;
+			case "get_entries":
+				respond(id, command.type, { entries: entries() });
+				break;
+			case "navigate_tree": {
+				// Going to a message of the user leaves the conversation before it.
+				const at = session.users.findIndex(user => user.entryId === command.entryId);
+				session.users = session.users.slice(0, at);
+				save(session);
+				respond(id, command.type, { cancelled: false });
 				break;
 			}
 			case "abort":
@@ -241,12 +335,14 @@ process.stdin.on("data", chunk => {
 				break;
 			case "fork":
 			case "clone": {
-				const at = command.type === "fork" ? session.users.findIndex(user => user.entryId === command.entryId) : -1;
-				session = {
-					...session,
-					id: crypto.randomUUID(),
-					users: at >= 0 ? session.users.slice(0, at) : session.users,
-				};
+				// pi's fork copies what comes before the user's message it names; omp's, up to the entry it names.
+				const at =
+					command.type !== "fork"
+						? session.users.length
+						: omp
+							? session.users.findIndex(user => `${user.entryId}-r` === command.entryId) + 1
+							: session.users.findIndex(user => user.entryId === command.entryId);
+				session = { ...session, id: crypto.randomUUID(), users: session.users.slice(0, at) };
 				save(session);
 				respond(id, command.type, { cancelled: false });
 				break;

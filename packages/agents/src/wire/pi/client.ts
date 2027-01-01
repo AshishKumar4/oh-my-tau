@@ -1,6 +1,10 @@
-/** A client of `pi --mode rpc`: one process per conversation, its commands answered by id, its events in order. */
+/**
+ * A client of pi's RPC mode (`pi --mode rpc`, or an omp's): one process per conversation, its commands answered by
+ * id, its events in order.
+ */
 import { type } from "@oh-my-pi/omptype";
-import { logger } from "@oh-my-pi/pi-utils";
+import { RpcFrameDecoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { AgentProgram } from "../process";
 import {
 	isKnownEvent,
@@ -29,11 +33,15 @@ export interface PiExit {
 export type PiClientEvent = PiEvent | PiFault | PiExit;
 
 export interface PiStartOptions {
-	/** The `pi` program (see {@link findPi}). */
+	/** The program: pi, or an omp that is not Omoi. */
 	binary: string;
+	/** Its name, for what is told of it. */
+	name: string;
 	cwd: string;
 	/** Arguments after `--mode rpc`: the session, the model. */
 	args?: readonly string[];
+	/** Asks for the lossless framing of omp's protocol 2, whose large frames come in chunks. */
+	framing?: "v2";
 	env?: Record<string, string | undefined>;
 	onEvent(event: PiClientEvent): void;
 	/** An extension's dialog; answer it with {@link PiClient.answer}. Notices come here too, to be told. */
@@ -50,6 +58,8 @@ export class PiClient {
 	readonly #options: PiStartOptions;
 	readonly #pending = new Map<string, Pending>();
 	#ended = false;
+	/** Joins a large frame's chunks; every other frame passes as it is. */
+	readonly #frames = new RpcFrameDecoder();
 	readonly closed: Promise<void>;
 
 	constructor(options: PiStartOptions) {
@@ -60,16 +70,20 @@ export class PiClient {
 			env: options.env ?? Bun.env,
 		});
 		this.closed = this.#read();
+		if (options.framing === "v2") {
+			void this.request({ type: "negotiate_protocol", protocolVersion: 2 }).catch(error =>
+				logger.debug("The agent keeps protocol 1", { error: String(error) }),
+			);
+		}
 	}
 
 	get pid(): number {
 		return this.#program.pid;
 	}
 
-	/** Sends a command and resolves with its answer's data; rejects with its error. */
-	request(command: { type: string } & Record<string, unknown>): Promise<unknown> {
+	/** Sends a command under `id` and resolves with its answer's data; rejects with its error. */
+	request(command: { type: string } & Record<string, unknown>, id: string = crypto.randomUUID()): Promise<unknown> {
 		if (this.#ended) return Promise.reject(this.#exitError());
-		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.#pending.set(id, { resolve, reject });
 		this.#program.writeLine({ ...command, id }).catch(async () => {
@@ -92,9 +106,12 @@ export class PiClient {
 
 	async #read(): Promise<void> {
 		try {
-			for await (const frame of this.#program.lines()) this.#receive(frame);
+			for await (const line of this.#program.lines()) {
+				const frame = this.#frames.push(line);
+				if (isRecord(frame)) this.#receive(frame);
+			}
 		} catch (error) {
-			logger.warn("Reading pi's output failed", { pid: this.pid, error: String(error) });
+			logger.warn("Reading an RPC agent's output failed", { name: this.#options.name, error: String(error) });
 		} finally {
 			const code = await this.#program.exited;
 			this.#ended = true;
@@ -112,7 +129,7 @@ export class PiClient {
 			if (!pending || response.id === undefined) return;
 			this.#pending.delete(response.id);
 			if (response.success) pending.resolve(response.data);
-			else pending.reject(new Error(response.error ?? `pi refused ${response.command}`));
+			else pending.reject(new Error(response.error ?? `${this.#options.name} refused ${response.command}`));
 			return;
 		}
 		if (frame.type === "extension_ui_request") {
@@ -133,6 +150,7 @@ export class PiClient {
 
 	#exitError(): Error {
 		const stderr = this.#program.stderr;
-		return new Error(stderr ? `pi ended: ${stderr.split("\n").at(-1)}` : "pi ended");
+		const name = this.#options.name;
+		return new Error(stderr ? `${name} ended: ${stderr.split("\n").at(-1)}` : `${name} ended`);
 	}
 }

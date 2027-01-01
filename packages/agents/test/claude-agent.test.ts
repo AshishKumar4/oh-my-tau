@@ -32,7 +32,11 @@ async function start(
 		{
 			cwd: dir.path(),
 			home,
-			...(options.token && { credentials: { oauthToken: options.token } }),
+			...(options.token && {
+				credentials: {
+					oauthToken: async (provider: string) => (provider === "anthropic" ? options.token?.() : undefined),
+				},
+			}),
 			onEvent: event => {
 				events.push(event);
 				wake?.();
@@ -105,11 +109,8 @@ describe("Claude Code as an agent", () => {
 		const ends = turn.flatMap(event => (event.type === "tool_end" ? [event] : []));
 		expect(ends[0]).toMatchObject({ output: "a.txt\nb.txt", isError: false });
 		expect(ends[1]?.changes).toEqual([
-			{
-				path: path.join(dir.path(), "a.txt"),
-				kind: "update",
-				diff: `--- a/${path.join(dir.path(), "a.txt")}\n+++ b/${path.join(dir.path(), "a.txt")}\n@@ -1,1 +1,1 @@\n-one\n+two`,
-			},
+			// A file in the session's folder is named relative to it.
+			{ path: "a.txt", kind: "update", diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+two" },
 		]);
 		expect(turn.find(event => event.type === "plan")).toEqual({
 			type: "plan",
