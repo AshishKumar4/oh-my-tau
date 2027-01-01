@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
+import { inputUuid } from "../src/agents/claude-transcript";
 import { ompTool } from "../src/agents/claude-translate";
 import { findClaude } from "../src/wire/claude/program";
 import { standinProgram } from "./standins/launch";
@@ -100,7 +101,8 @@ describe("Claude Code as an agent", () => {
 
 		expect(kinds(turn).slice(0, 2)).toEqual(["turn_start", "input"]);
 		// The input's place among the conversation's inputs, as Claude counts them.
-		expect(turn[1]).toEqual({ type: "input", id: "1", position: 0 });
+		// Its record in Claude's transcript is the uuid it went with.
+		expect(turn[1]).toEqual({ type: "input", id: "1", position: 0, entry: inputUuid("1") });
 		expect(turn.flatMap(event => (event.type === "thinking" ? [event.delta] : [])).join("")).toBe(
 			"Let me look at the files.",
 		);
@@ -161,8 +163,8 @@ describe("Claude Code as an agent", () => {
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
 		const steered = await run.turn();
 		expect(steered.filter(event => event.type === "input")).toEqual([
-			{ type: "input", id: "1", position: 0 },
-			{ type: "input", id: "2", position: 1 },
+			{ type: "input", id: "1", position: 0, entry: inputUuid("1") },
+			{ type: "input", id: "2", position: 1, entry: inputUuid("2") },
 		]);
 		expect(text(steered)).toBe("Waiting.Heard: also this");
 
@@ -327,9 +329,9 @@ describe("Claude Code as an agent", () => {
 		const again = await start(dir, { account: "ada@example.com" });
 		const resumed = await again.agent.open(id, ASK);
 		expect(resumed.inputs).toEqual([
-			{ id: one, text: "one" },
-			{ id: "2", text: "two" },
-			{ id: three, text: "", images: 1 },
+			{ id: one, entry: one, text: "one" },
+			{ id: "2", entry: inputUuid("2"), text: "two" },
+			{ id: three, entry: three, text: "", images: 1 },
 		]);
 		expect(resumed.inputsFrom).toBe(0);
 
@@ -344,8 +346,8 @@ describe("Claude Code as an agent", () => {
 
 		const reopened = await start(dir, { account: "ada@example.com" });
 		expect((await reopened.agent.open(id, ASK)).inputs).toEqual([
-			{ id: one, text: "one" },
-			{ id: "4", text: "four" },
+			{ id: one, entry: one, text: "one" },
+			{ id: "4", entry: inputUuid("4"), text: "four" },
 		]);
 		await reopened.agent.close();
 		const forked = await start(dir, { account: "ada@example.com" });
@@ -353,6 +355,35 @@ describe("Claude Code as an agent", () => {
 		expect(opened.id).toBe(copy);
 		expect(opened.inputs?.map(input => input.text)).toEqual(["one"]);
 		await forked.agent.close();
+	});
+
+	it("copies a conversation on the account the session picked before anything else, and none when none serves", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const first = await start(dir, { account: "ada@example.com" });
+		const { id } = await first.agent.open(undefined, ASK);
+		await first.agent.prompt({ id: "1", text: "one" });
+		await first.turn();
+		await first.agent.close();
+
+		let asked = 0;
+		const picked = await start(dir, {
+			token: async () => {
+				asked++;
+				return "token-1";
+			},
+		});
+		const copy = await picked.agent.fork(id);
+		expect(asked).toBe(1);
+		expect((await picked.agent.open(copy, ASK)).inputs?.map(input => input.text)).toEqual(["one"]);
+		await picked.agent.close();
+
+		const held = await start(dir, {
+			token: async () => {
+				throw new Error("Every account is held");
+			},
+		});
+		await expect(held.agent.fork(id)).rejects.toThrow("Every account is held");
+		await held.agent.close();
 	});
 
 	it("copies a conversation up to a turn with the steer that went into it", async () => {

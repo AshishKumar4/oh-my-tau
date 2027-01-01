@@ -8,14 +8,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { agentTranscripts } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
-import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { ConcatSink, isEnoent, isEnotdir, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AgentEvent, AgentKind } from "./agent";
 import { claudeHistory, claudeLink, claudeStep } from "./agents/claude-translate";
 import { CodexAgent } from "./agents/codex";
-import { piHistory, piLink, piStep } from "./agents/pi";
+import { piHistory, piLink, piSessionFile, piStep } from "./agents/pi";
 import { ends, jsonRecords, records, standing, type TimedEvent, WentBack } from "./history";
 import { Steps } from "./session/steps";
 import { findCodex } from "./wire/codex/program";
@@ -71,13 +71,25 @@ function firstLine(text: string | undefined): string | undefined {
 	return line || undefined;
 }
 
+/** The names in the folder `dir`: none when it is not there, or a file stands in its place. */
 async function entries(dir: string): Promise<string[]> {
 	try {
 		return await fs.readdir(dir);
 	} catch (error) {
-		if (isEnoent(error)) return [];
+		if (isEnoent(error) || isEnotdir(error)) return [];
 		throw error;
 	}
+}
+
+/** How many files a listing reads at once. */
+const AT_ONCE = 16;
+
+/** `work` of each of `items`, `AT_ONCE` at a time, in their order. */
+async function each<T, R>(items: readonly T[], work: (item: T) => Promise<R>): Promise<R[]> {
+	const done: R[] = [];
+	for (let at = 0; at < items.length; at += AT_ONCE)
+		done.push(...(await Promise.all(items.slice(at, at + AT_ONCE).map(work))));
+	return done;
 }
 
 async function modifiedAt(file: string): Promise<number | undefined> {
@@ -97,14 +109,14 @@ async function newest(
 	idOf: (file: string) => string = file => file,
 ): Promise<{ file: string; modified: number }[]> {
 	const kept = files.filter(file => !except.has(idOf(file)));
-	const timed = await Promise.all(kept.map(async file => ({ file, modified: await modifiedAt(file) })));
+	const timed = await each(kept, async file => ({ file, modified: await modifiedAt(file) }));
 	return timed
 		.flatMap(({ file, modified }) => (modified === undefined ? [] : [{ file, modified }]))
 		.sort((left, right) => right.modified - left.modified || left.file.localeCompare(right.file));
 }
 
 /**
- * The first `limit` rows of `files`, newest first: each file read as it comes, `limit` at a time, until as many were
+ * The first `limit` rows of `files`, newest first: each file read as it comes, `AT_ONCE` at a time, until as many were
  * rows (a file of a conversation no person began is none).
  */
 async function rows(
@@ -113,14 +125,13 @@ async function rows(
 	row: (file: string, modified: number) => Promise<SavedConversation | undefined>,
 ): Promise<SavedConversation[]> {
 	const found: SavedConversation[] = [];
-	for (let at = 0; at < files.length && found.length < limit; at += limit) {
-		const read = await Promise.all(files.slice(at, at + limit).map(({ file, modified }) => row(file, modified)));
+	for (let at = 0; at < files.length && found.length < limit; at += AT_ONCE) {
+		const read = await Promise.all(files.slice(at, at + AT_ONCE).map(({ file, modified }) => row(file, modified)));
 		for (const one of read) if (one && found.length < limit) found.push(one);
 	}
 	return found;
 }
 
-/** The records of a JSONL file's start and of its end, whole lines only; the same record is not read twice. */
 /** The turn a Codex rollout's record tells ended (it finished, or was stopped). */
 function codexTurnEnded(record: Record<string, unknown>): string | undefined {
 	const said = record.type === "event_msg" && isRecord(record.payload) ? record.payload : undefined;
@@ -450,11 +461,11 @@ export function piSaved(sessions = piSessionsDir()): SavedSource {
 		},
 		async *history(id, cwd, after) {
 			// pi writes its file once the first answer came.
-			const [file] = await files(name => piId(name) === id);
+			const file = await piSessionFile(sessions, id);
 			if (file) yield* piHistory(file, cwd, after);
 		},
 		async cursor(id) {
-			const [file] = await files(name => piId(name) === id);
+			const file = await piSessionFile(sessions, id);
 			return file && standing(file, piLink, piStep);
 		},
 	};
@@ -483,28 +494,26 @@ export async function conversationsOfOurs(agent: AgentKind, root = agentTranscri
 		}
 	}
 	const found = new Set<string>();
-	await Promise.all(
-		files.map(async file => {
-			const modified = await modifiedAt(file);
-			if (modified === undefined) return;
-			let known = oursByFile.get(file);
-			if (known?.modified !== modified) {
-				const { head, tail } = await ends(file);
-				const conversations: string[] = [];
-				for (const record of [...head, ...tail]) {
-					if (record.type === "session" && typeof record.id === "string") conversations.push(record.id);
-					const data =
-						record.type === "custom" && record.customType === AGENT_SESSION_ENTRY ? record.data : undefined;
-					if (isRecord(data) && data.agent === agent && typeof data.conversation === "string") {
-						conversations.push(data.conversation);
-					}
+	await each(files, async file => {
+		const modified = await modifiedAt(file);
+		if (modified === undefined) return;
+		let known = oursByFile.get(file);
+		if (known?.modified !== modified) {
+			const { head, tail } = await ends(file);
+			const conversations: string[] = [];
+			for (const record of [...head, ...tail]) {
+				if (record.type === "session" && typeof record.id === "string") conversations.push(record.id);
+				const data =
+					record.type === "custom" && record.customType === AGENT_SESSION_ENTRY ? record.data : undefined;
+				if (isRecord(data) && data.agent === agent && typeof data.conversation === "string") {
+					conversations.push(data.conversation);
 				}
-				known = { modified, conversations };
-				oursByFile.set(file, known);
 			}
-			for (const conversation of known.conversations) found.add(conversation);
-		}),
-	);
+			known = { modified, conversations };
+			oursByFile.set(file, known);
+		}
+		for (const conversation of known.conversations) found.add(conversation);
+	});
 	return found;
 }
 
@@ -518,10 +527,19 @@ export async function savedConversations(options: {
 	const ours = options.ours ?? (agent => conversationsOfOurs(agent));
 	const lists = await Promise.all(
 		(options.sources ?? SOURCES()).map(async source => {
-			const taken = await ours(source.agent);
-			const listed = await source.list(options.limit, taken);
-			// A file named otherwise than by its conversation's id is left out by the id it holds.
-			return listed.filter(saved => !taken.has(saved.id));
+			try {
+				const taken = await ours(source.agent);
+				const listed = await source.list(options.limit, taken);
+				// A file named otherwise than by its conversation's id is left out by the id it holds.
+				return listed.filter(saved => !taken.has(saved.id));
+			} catch (error) {
+				// One program's folder that cannot be read leaves the others' list whole.
+				logger.warn("A program's saved conversations were not listed", {
+					agent: source.agent,
+					error: String(error),
+				});
+				return [];
+			}
 		}),
 	);
 	return lists
@@ -557,20 +575,25 @@ async function transcriptOf(root: string, sessionId: string): Promise<string | u
 }
 
 /**
- * The entries of `ids` in the transcript `file` at their message's time: the session stamps an entry with the time it
- * writes it, and an imported one was said long before.
+ * The transcript `file` written to `into` line by line, each message's entry at its message's time: the session
+ * stamps an entry with the time it writes it, and an imported one was said long before. Only one line is in memory.
  */
-async function stampAsSaid(file: string, ids: ReadonlySet<string>): Promise<void> {
-	const stamped: string[] = [];
-	for await (const entry of jsonRecords(file)) {
-		const { message } = entry;
-		const said = isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : undefined;
-		const ours = typeof entry.id === "string" && ids.has(entry.id);
-		stamped.push(
-			JSON.stringify(ours && said !== undefined ? { ...entry, timestamp: new Date(said).toISOString() } : entry),
-		);
+async function stampAsSaid(file: string, into: string): Promise<void> {
+	const writer = Bun.file(into).writer();
+	const decoder = new TextDecoder();
+	const lines = new ConcatSink();
+	for await (const chunk of Bun.file(file).stream()) {
+		for (const bytes of lines.appendAndFlushLines(chunk)) {
+			const line = decoder.decode(bytes);
+			const entry: unknown = JSON.parse(line);
+			const message = isRecord(entry) && entry.type === "message" ? entry.message : undefined;
+			const said = isRecord(message) && typeof message.timestamp === "number" ? message.timestamp : undefined;
+			writer.write(
+				`${isRecord(entry) && said !== undefined ? JSON.stringify({ ...entry, timestamp: new Date(said).toISOString() }) : line}\n`,
+			);
+		}
 	}
-	await Bun.write(file, `${stamped.join("\n")}\n`);
+	await writer.end();
 }
 
 /**
@@ -597,11 +620,13 @@ export async function importConversation(
 		const record: AgentSessionRecord = { agent: saved.agent, conversation: saved.id };
 		manager.appendCustomEntry(AGENT_SESSION_ENTRY, record);
 		if (saved.title) await manager.setSessionName(saved.title);
+		// On disk from the start, so that each entry is written as it is read: a conversation with no whole turn yet
+		// is a session too.
+		await manager.ensureOnDisk();
 		let time = saved.created;
 		let through: string | undefined;
-		const imported = new Set<string>();
 		const steps = new Steps(
-			{ append: message => imported.add(manager.appendMessage(message)), emit: () => {}, streaming: () => {} },
+			{ append: message => manager.appendMessage(message), emit: () => {}, streaming: () => {} },
 			() => ({ provider: saved.agent, model: saved.agent }),
 			() => time,
 		);
@@ -616,16 +641,17 @@ export async function importConversation(
 			}
 			turn = [];
 			through = told.cursor ?? through;
+			// The program keeps the conversation itself: what is written stays on disk, not in memory.
+			manager.setReaderHeldThrough(manager.getLeafId() ?? undefined);
 		}
 		if (through !== undefined) manager.appendCustomEntry(LINE_ENTRY, readRecord(saved.id, through));
-		// A conversation with no whole turn yet is a session too.
-		await manager.ensureOnDisk();
 		await manager.flush();
 		const file = manager.getSessionFile();
 		await manager.close();
 		if (!file) throw new Error("The imported conversation was not written");
-		await stampAsSaid(file, imported);
-		await fs.rename(file, path.join(dir, path.basename(file)));
+		const stamped = path.join(stage, `stamped-${path.basename(file)}`);
+		await stampAsSaid(file, stamped);
+		await fs.rename(stamped, path.join(dir, path.basename(file)));
 		return saved.sessionId;
 	} finally {
 		await fs.rm(stage, { recursive: true, force: true });

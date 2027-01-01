@@ -34,7 +34,7 @@ import {
 	type ClaudeStreamMessage,
 	type ClaudeUsage,
 } from "../wire/claude/protocol";
-import { endOfTurn, readConversation, readTitle, typedInputs } from "./claude-transcript";
+import { endOfTurn, inputId, inputUuid, readConversation, readTitle, typedInputs } from "./claude-transcript";
 import { ClaudeTranslator, ompTool, textOf } from "./claude-translate";
 
 const CAPABILITIES: AgentCapabilities = {
@@ -108,47 +108,6 @@ function contextTokens(usage: ClaudeUsage | undefined): number | undefined {
 	const filled =
 		(usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
 	return filled > 0 ? filled : undefined;
-}
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/**
- * A v8 UUID that carries an id which is not a UUID: these four digits, the id's length in bytes, then its bytes.
- * Digit 12 is the version (8) and digit 16 the variant (8); every other digit is the id's.
- */
-const PACKED_MARK = "0e1d";
-const PACKED_DIGITS = [...Array(32).keys()].filter(
-	digit => digit >= PACKED_MARK.length && digit !== 12 && digit !== 16,
-);
-/** The bytes an id that is not a UUID can have: the digits left after its length. */
-const PACKED_BYTES = Math.floor((PACKED_DIGITS.length - 1) / 2);
-
-/**
- * The UUID a message of the session goes to Claude with, so that its id reads back as it went from the saved
- * conversation ({@link inputId}): a UUID id is that UUID; a short one is carried in one.
- */
-export function inputUuid(id: string): string {
-	if (UUID.test(id)) return id;
-	const bytes = Buffer.from(id);
-	if (bytes.length > PACKED_BYTES) {
-		throw new Error(`Claude Code keeps a message's id as a UUID: "${id}" is not one, nor short enough to go in one`);
-	}
-	const digits = [...PACKED_MARK, "8".repeat(32 - PACKED_MARK.length)].join("").split("");
-	const carried = `${bytes.length.toString(16)}${bytes.toString("hex")}`.padEnd(PACKED_DIGITS.length, "0");
-	PACKED_DIGITS.forEach((digit, index) => {
-		digits[digit] = carried[index] ?? "0";
-	});
-	const hex = digits.join("");
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-/** The id a message went with, from the UUID Claude keeps it under ({@link inputUuid}). */
-export function inputId(uuid: string): string {
-	const hex = uuid.replaceAll("-", "").toLowerCase();
-	if (!hex.startsWith(PACKED_MARK) || hex[12] !== "8" || hex[16] !== "8") return uuid;
-	const carried = PACKED_DIGITS.map(digit => hex[digit]).join("");
-	const length = Number.parseInt(carried.slice(0, 1), 16);
-	if (length > PACKED_BYTES) return uuid;
-	return Buffer.from(carried.slice(1, 1 + 2 * length), "hex").toString();
 }
 
 interface Pending {
@@ -271,6 +230,7 @@ class ClaudeAgent implements Agent {
 			// The whole branch, from the conversation's first message.
 			inputs: inputs.map(input => ({
 				id: inputId(input.uuid),
+				entry: input.uuid,
 				text: input.text,
 				...(input.images > 0 && { images: input.images }),
 			})),
@@ -395,6 +355,8 @@ class ClaudeAgent implements Agent {
 		const at = turn
 			? endOfTurn(await readConversation(this.#configDir, this.#start.cwd, from), turn, steered)
 			: undefined;
+		// The Claude that makes the copy runs on the account the session picked, as any other: none served, none runs.
+		this.#oauthToken = await this.#start.credentials?.oauthToken(ANTHROPIC);
 		await this.#keep({ resume: from, fork: true, sessionId: id, ...(at && { resumeAt: at }) });
 		if ((await readConversation(this.#configDir, this.#start.cwd, id)).length === 0) {
 			throw new Error("Claude Code did not save the copy of the conversation");
@@ -554,7 +516,8 @@ class ClaudeAgent implements Agent {
 		this.#pending.delete(uuid);
 		// A steer taken into the running turn belongs to it; one that began a turn names that turn.
 		if (taken && pending.steer && this.#turn?.id !== uuid) this.#steered.add(uuid);
-		if (taken) this.#emit({ type: "input", id: pending.id, position: this.#held++ });
+		// Its record in Claude's transcript is the uuid it went with.
+		if (taken) this.#emit({ type: "input", id: pending.id, position: this.#held++, entry: uuid });
 		pending.resolve(taken);
 	}
 

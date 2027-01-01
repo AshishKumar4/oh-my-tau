@@ -70,8 +70,16 @@ export interface RpcAgentSpec {
 	readonly subagents: boolean;
 	/** How it runs on Omoi Agent's accounts; on its own sign-in only without. */
 	readonly accounts?: RpcAccounts;
-	/** Where its saved conversation, the file `sessionFile`, stands once a turn ended; none where Omoi reads none of it. */
-	cursor?(sessionFile: string): Promise<string | undefined>;
+	/** Its saved conversation, the file `sessionFile`, once a turn ended; none where Omoi reads none of it. */
+	readonly saved?: RpcSaved;
+}
+
+/** What the program's saved conversation tells once a turn ended: it holds the whole turn then. */
+export interface RpcSaved {
+	/** Where it stands: the cursor its history's `after` takes. */
+	cursor(sessionFile: string): Promise<string | undefined>;
+	/** The entries of its last `count` inputs, oldest first. */
+	inputs(sessionFile: string, count: number): Promise<string[]>;
 }
 
 /** How a program runs on the access tokens of Omoi Agent's accounts in place of its own sign-in. */
@@ -85,6 +93,11 @@ export interface RpcAccounts {
 	 * A model the program took by itself that they do not serve gives way to the first of them it offers.
 	 */
 	served(provider: string): readonly string[] | undefined;
+	/**
+	 * The provider of the model the saved conversation `conversation` runs on, as the program keeps it; undefined
+	 * before it keeps any. A process that only copies it runs on that provider's account.
+	 */
+	providerOf(conversation: string): Promise<string | undefined>;
 }
 
 export interface RpcAccountRun {
@@ -264,6 +277,10 @@ const contentBlock = type({ type: "string", "text?": "string" });
 interface Turn {
 	/** Begins when the agent tells the prompt's message, or at once for a run it began by itself; ends once. */
 	life: TurnLife;
+	/** The prompt's input; none for a run it began by itself. */
+	input?: string;
+	/** The inputs it took, in order: its prompt's, then steers'. */
+	taken: string[];
 	/** The prompt command's id, which omp's `prompt_result` names. */
 	request?: string;
 	stopping: boolean;
@@ -332,13 +349,14 @@ class RpcAgent implements Agent {
 	}
 
 	/** A process on `args`; a live one tells its events while it is the agent's process. */
-	#run(args: readonly string[], live: boolean): PiClient {
+	/** Runs the program with `args`, on the accounts of `account`; on its own sign-in without. */
+	#run(args: readonly string[], live: boolean, account: Record<string, string> | undefined): PiClient {
 		const client: PiClient = new PiClient({
 			binary: this.#binary,
 			name: this.#spec.name,
 			cwd: this.#start.cwd,
 			args,
-			...(this.#account && { account: this.#account.env }),
+			...(account && { account }),
 			...(this.#spec.framing && { framing: this.#spec.framing }),
 			onEvent: event => {
 				if (live) this.#queue(() => (client === this.#client ? this.#receive(event) : undefined));
@@ -360,7 +378,7 @@ class RpcAgent implements Agent {
 	async #launch(conversation: string | undefined, tokens: ReadonlyMap<string, string> | undefined): Promise<PiClient> {
 		const accounts = this.#spec.accounts;
 		if (accounts && tokens?.size) this.#account = { tokens, ...(await accounts.prepare(tokens)) };
-		const client = this.#run(conversation ? this.#spec.resume(conversation) : [], true);
+		const client = this.#run(conversation ? this.#spec.resume(conversation) : [], true, this.#account?.env);
 		this.#client = client;
 		this.#conversation = decode(piState, await client.request({ type: "get_state" }), "state").sessionId;
 		if (this.#spec.subagents) await client.request({ type: "set_subagent_subscription", level: "progress" });
@@ -430,7 +448,11 @@ class RpcAgent implements Agent {
 			id: now.sessionId,
 			...(model && usable && { model: `${model.provider}/${model.id}` }),
 			...(now.thinkingLevel && { effort: now.thinkingLevel }),
-			inputs: branch.inputs.map(input => ({ text: input.text, ...(input.images > 0 && { images: input.images }) })),
+			inputs: branch.inputs.map(input => ({
+				entry: input.entry,
+				text: input.text,
+				...(input.images > 0 && { images: input.images }),
+			})),
 			...(branch.whole && { inputsFrom: 0 }),
 		};
 	}
@@ -455,6 +477,8 @@ class RpcAgent implements Agent {
 		if (preparing.stopped) throw new Error(`Stopped before it went to ${this.#spec.name}`);
 		const turn: Turn = {
 			life: new TurnLife(String(this.#typed + 1), input.id, event => this.#emit(event)),
+			input: input.id,
+			taken: [],
 			request: crypto.randomUUID(),
 			stopping: false,
 		};
@@ -583,8 +607,13 @@ class RpcAgent implements Agent {
 	}
 
 	async fork(conversation: string, turn?: string): Promise<string> {
-		// A fork moves the process it runs in onto the copy: a second one does it, and this one stays as it was.
-		const copy = this.#run(this.#spec.resume(conversation), false);
+		// A fork moves the process it runs in onto the copy: a second one does it, and this one stays as it was. It
+		// runs on the account the session picked for the conversation's model, before anything else: none served,
+		// none runs.
+		const accounts = this.#spec.accounts;
+		const tokens = accounts && (await this.#tokens(await accounts.providerOf(conversation)));
+		const account = accounts && tokens?.size ? await accounts.prepare(tokens) : undefined;
+		const copy = this.#run(this.#spec.resume(conversation), false, account?.env);
 		// The steers this agent saw taken are known of the conversation it has open.
 		const steered = conversation === this.#conversation ? this.#steered : new Set<number>();
 		try {
@@ -596,6 +625,7 @@ class RpcAgent implements Agent {
 			return decode(piState, await copy.request({ type: "get_state" }), "state").sessionId;
 		} finally {
 			await copy.close();
+			await account?.close();
 		}
 	}
 
@@ -762,6 +792,7 @@ class RpcAgent implements Agent {
 				if (!turn) {
 					this.#turn = {
 						life: new TurnLife(String(this.#typed + 1), undefined, told => this.#emit(told)),
+						taken: [],
 						stopping: false,
 					};
 					this.#turn.life.begin();
@@ -772,12 +803,14 @@ class RpcAgent implements Agent {
 				if (message.role === "user") {
 					// The agent took the prompt: the turn begins here, the user's message first.
 					if (turn?.life.begin(this.#typed)) {
+						if (turn.input !== undefined) turn.taken.push(turn.input);
 						this.#typed++;
 						return;
 					}
 					const steer = this.#steers.shift();
 					if (!steer) return;
 					this.#emit({ type: "input", id: steer.id, position: this.#typed });
+					if (turn) turn.taken.push(steer.id);
 					this.#typed++;
 					this.#steered.add(this.#typed);
 					steer.resolve(true);
@@ -965,8 +998,18 @@ class RpcAgent implements Agent {
 			}
 			const state = decode(piState, await client.request({ type: "get_state" }), "state");
 			this.#tellTitle(state.sessionName);
-			// It wrote the turn's entries as they came: its file holds the whole turn now.
-			if (state.sessionFile && this.#spec.cursor) cursor = await this.#spec.cursor(state.sessionFile);
+			// It wrote the turn's entries as they came: its file holds the whole turn now, the inputs it took last.
+			const { saved } = this.#spec;
+			if (state.sessionFile && saved) {
+				cursor = await saved.cursor(state.sessionFile);
+				const entries = turn.taken.length > 0 ? await saved.inputs(state.sessionFile, turn.taken.length) : [];
+				if (entries.length === turn.taken.length) {
+					turn.taken.forEach((id, at) => {
+						const entry = entries[at];
+						if (entry) this.#emit({ type: "input_entry", id, entry });
+					});
+				}
+			}
 		} finally {
 			// The turn ends whatever the stats did. Steers it did not take answer no, once the agent holds none of them.
 			const left = this.#steers.splice(0);

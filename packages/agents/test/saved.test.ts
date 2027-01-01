@@ -5,6 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentEvent } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { inputId } from "../src/agents/claude-transcript";
 import { WentBack } from "../src/history";
 import { lastRead } from "../src/session/line";
 import {
@@ -220,6 +221,21 @@ describe("conversations the programs keep", () => {
 		await claudeFile({ entrypoint: "cli", userType: "external", nestedSession: true }, 5003);
 		expect((await claudeSaved(claudeRoot).list(1)).map(saved => saved.id)).toEqual([typed]);
 
+		// A file where a folder goes is passed over; a program whose list fails leaves the others' whole.
+		await Bun.write(path.join(claudeRoot, "projects", ".DS_Store"), "x");
+		await Bun.write(path.join(sessions, ".DS_Store"), "x");
+		expect((await claudeSaved(claudeRoot).list(1)).map(saved => saved.id)).toEqual([typed]);
+		expect((await piSaved(sessions).list(10)).length).toBe(2);
+		const failing: SavedSource = {
+			...piSaved(sessions),
+			list: async () => {
+				throw new Error("unreadable");
+			},
+		};
+		const rest = await savedConversations({ limit: 10, sources: [failing, codexSaved(codex)], ours: none });
+		expect(rest.length).toBeGreaterThan(0);
+		expect(rest.every(saved => saved.agent === "codex")).toBe(true);
+
 		// A session of ours that went on with p2, and one that imported p1: neither is offered again.
 		const transcripts = dir.join("ours");
 		await fs.mkdir(path.join(transcripts, "--work-app--"), { recursive: true });
@@ -301,6 +317,20 @@ describe("conversations the programs keep", () => {
 		expect(await Bun.file(file).text()).toBe(before);
 		const since = await Array.fromAsync(source.history(row.id, row.cwd, worked.cursor));
 		expect(since.flatMap(({ event }) => (event.type === "user_message" ? [event.text] : []))).toEqual(["go on"]);
+		// An input read back names its record, the id it went with, and its place from the conversation's start.
+		const typedRecords = (
+			await Bun.file(path.join(home, "projects", await projectOf(home), `${row.id}.jsonl`)).text()
+		)
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line))
+			.filter(record => record.type === "user" && typeof record.message?.content === "string");
+		const goOn = typedRecords.find(record => record.message.content === "go on");
+		expect(since.find(({ event }) => event.type === "user_message")?.event).toMatchObject({
+			entry: goOn?.uuid,
+			id: inputId(goOn?.uuid),
+			position: 1,
+		});
 		expect(since.at(-1)).toMatchObject({ event: { type: "turn_end" }, cursor: went.cursor });
 		expect(await Array.fromAsync(source.history(row.id, row.cwd, went.cursor))).toEqual([]);
 		await expect(Array.fromAsync(source.history(row.id, row.cwd, "gone"))).rejects.toBeInstanceOf(WentBack);
@@ -432,6 +462,11 @@ describe("conversations the programs keep", () => {
 		const entries = manager.getEntries();
 		await manager.close();
 		expect(lastRead(entries, row.id)?.cursor).toBe("a2");
+		expect(
+			(await Array.fromAsync(piSaved(sessions).history(id, "/work/app"))).find(
+				({ event }) => event.type === "user_message",
+			)?.event,
+		).toMatchObject({ entry: "u1", position: 0 });
 		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 		expect(entries.find(entry => entry.type === "message")?.timestamp).toBe(at(1));
 		expect(messages[0]).toMatchObject({

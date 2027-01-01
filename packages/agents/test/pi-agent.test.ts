@@ -7,7 +7,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import type { Agent, AgentCredentials, AgentEvent, AgentSettings, AgentStart } from "../src/agent";
 import { findOmp, ompAgent } from "../src/agents/omp";
-import { type PiFolders, piAgent } from "../src/agents/pi";
+import { type PiFolders, piAgent, piSessionFile } from "../src/agents/pi";
 import { findPi } from "../src/wire/pi/program";
 import { standinProgram } from "./standins/launch";
 
@@ -17,6 +17,8 @@ const FOLDERS = (dir: TempDir): PiFolders => ({
 	own: dir.join("pi-own"),
 	homes: dir.join("pi-homes"),
 	models: dir.join("models.db"),
+	// Where the stand-in keeps pi's files, as pi keeps them in its folder.
+	sessions: dir.join(".pi-sessions"),
 });
 
 function is<K extends AgentEvent["type"]>(kind: K) {
@@ -133,6 +135,15 @@ describe("pi as an agent over its RPC", () => {
 			contextWindow: 128000,
 		});
 		expect(turn.at(-1)).toEqual({ type: "turn_end", turn: "1", reason: "done", cursor: expect.any(String) });
+		// Once the turn ended, the entry pi keeps its input under.
+		const typed = (await Bun.file((await piSessionFile(dir.join(".pi-sessions"), opened.id)) ?? "").text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line))
+			.filter(record => record.message?.role === "user");
+		expect(turn.filter(event => event.type === "input_entry")).toEqual([
+			{ type: "input_entry", id: "1", entry: typed[0]?.id },
+		]);
 
 		await run.agent.compact();
 		expect(await run.next(is("compaction"))).toEqual({ type: "compaction", phase: "start" });
@@ -234,7 +245,11 @@ describe("pi as an agent over its RPC", () => {
 		await using dir = await TempDir.create("@pi-agent-");
 		const first = await start(dir);
 		const { id } = await first.agent.open(undefined, SETTINGS);
-		const file = path.join(dir.path(), ".pi-sessions", `${id}.jsonl`);
+		const sessionFile = async () => {
+			const found = await piSessionFile(dir.join(".pi-sessions"), id);
+			if (!found) throw new Error("pi kept no file");
+			return found;
+		};
 		for (const [number, words] of [
 			["1", "one"],
 			["2", "two"],
@@ -243,24 +258,70 @@ describe("pi as an agent over its RPC", () => {
 			await first.agent.prompt({ id: number, text: words });
 			// Each turn's end tells where pi's file stands: its answer, the file's last entry.
 			const end = (await first.turn()).at(-1);
-			const last = (await Bun.file(file).text()).trim().split("\n").at(-1);
+			const last = (await Bun.file(await sessionFile()).text()).trim().split("\n").at(-1);
 			expect(end).toMatchObject({ type: "turn_end", cursor: JSON.parse(last ?? "{}").id });
 		}
 		const copy = await first.agent.fork(id, "2");
 		await first.agent.close();
 
+		// Each input with its entry in pi's file.
+		const typed = (await Bun.file(await sessionFile()).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line))
+			.filter(record => record.message?.role === "user")
+			.map(record => record.id);
 		const again = await start(dir);
 		expect((await again.agent.open(id, SETTINGS)).inputs).toEqual([
-			{ text: "one" },
-			{ text: "two" },
-			{ text: "three" },
+			{ entry: typed[0], text: "one" },
+			{ entry: typed[1], text: "two" },
+			{ entry: typed[2], text: "three" },
 		]);
 		await again.agent.prompt({ id: "4", text: "four" });
 		expect((await again.turn())[0]).toEqual({ type: "turn_start", turn: "4" });
-		expect((await again.agent.open(copy, SETTINGS)).inputs).toEqual([{ text: "one" }, { text: "two" }]);
+		expect((await again.agent.open(copy, SETTINGS)).inputs).toEqual([
+			{ entry: typed[0], text: "one" },
+			{ entry: typed[1], text: "two" },
+		]);
 		// A conversation pi does not hold yet begins under its id.
 		expect(await again.agent.open("a-new-one", SETTINGS)).toMatchObject({ id: "a-new-one", inputs: [] });
 		await again.agent.close();
+	});
+
+	it("copies a conversation on the account of its model's provider before anything else, and none when none serves", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const folders = FOLDERS(dir);
+		await fs.mkdir(path.join(folders.own, "sessions"), { recursive: true });
+		await Bun.write(path.join(folders.own, "settings.json"), "{}");
+		await Bun.write(path.join(folders.own, "auth.json"), "{}");
+		const asked: string[] = [];
+		let serves = true;
+		const credentials: AgentCredentials = {
+			oauthToken: async provider => {
+				asked.push(provider);
+				if (!serves) throw new Error("Every account is held");
+				return `token of ${provider}`;
+			},
+		};
+		const run = await start(dir, { credentials, folders });
+		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });
+		await run.agent.prompt({ id: "1", text: "hello" });
+		await run.turn();
+		await run.agent.close();
+
+		asked.length = 0;
+		const forking = await start(dir, { credentials, folders });
+		const copy = await forking.agent.fork(id);
+		expect(asked).toEqual(["anthropic"]);
+		// The copy's process took its folder of tokens with it.
+		expect(await fs.readdir(folders.homes)).toEqual([]);
+		expect((await forking.agent.open(copy, SETTINGS)).inputs?.map(input => input.text)).toEqual(["hello"]);
+		await forking.agent.close();
+
+		serves = false;
+		const refused = await start(dir, { credentials, folders });
+		await expect(refused.agent.fork(id)).rejects.toThrow("Every account is held");
+		await refused.agent.close();
 	});
 
 	it("runs on Omoi Agent's token for the model's provider, in a folder of links to pi's own, and on its own sign-in otherwise", async () => {
