@@ -6,6 +6,8 @@ use omp_rpc::ExtensionUiRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::files::Facts;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -386,6 +388,31 @@ pub enum Request {
 		v: String,
 		from: i64,
 		to: i64,
+	},
+	/// A folder's entries, in pieces (`files::ListFrame`). Paths are whole, as `files::whole_path` makes them.
+	List {
+		path: String,
+	},
+	/// A file's bytes, in pieces (`files::ReadFrame`); none but its facts while those the app keeps still hold.
+	Read {
+		path: String,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		have: Option<Facts>,
+	},
+	/// Gives up the list or read of that request.
+	Stop {
+		read: String,
+	},
+	/// Which of these paths are there, and what they are.
+	Stat {
+		paths: Vec<String>,
+	},
+	/// The file or folder changes are told of (`files::Changed`), until it is unwatched by the path it answered.
+	Watch {
+		path: String,
+	},
+	Unwatch {
+		path: String,
 	},
 }
 

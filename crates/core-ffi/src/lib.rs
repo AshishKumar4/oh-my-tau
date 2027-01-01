@@ -21,6 +21,7 @@ uniffi::setup_scaffolding!();
 
 #[cfg(test)]
 mod any_text;
+mod files;
 mod look;
 mod notes;
 mod questions;

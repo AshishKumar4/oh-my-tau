@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::accounts::SignInFrame;
+use crate::files::{Changed, ListFrame, ReadFrame};
 use crate::hub::{PaneRef, Request, SessionsChange, TerminalsChange};
 use crate::screen::Step;
 
@@ -39,6 +40,15 @@ pub enum Incoming {
 	Ran { view: String, n: u64, outcome: Result<Keys, String> },
 	/// A step of an account being added.
 	SignIn(SignInFrame),
+	/// A piece of a folder's entries.
+	List(ListFrame),
+	/// The head or a piece of a file.
+	Read(ReadFrame),
+	/// A file or folder the app watches changed.
+	Changed(Changed),
+	/// A ping of the computer among its frames, which the app answers with [`pong`] as it reads it: so the computer
+	/// knows the line's pace, and shares it as `outbox.ts` says.
+	Ping(u64),
 	/// The computer refuses this connection, in its own words.
 	Refused(String),
 }
@@ -82,6 +92,13 @@ pub fn parse(line: &str) -> Result<Option<Incoming>, serde_json::Error> {
 		Some("sessions") => Incoming::Sessions(serde_json::from_value(value)?),
 		Some("terminals") => Incoming::Terminals(serde_json::from_value(value)?),
 		Some("signIn") => Incoming::SignIn(serde_json::from_value(value)?),
+		Some("list") => Incoming::List(serde_json::from_value(value)?),
+		Some("read") => Incoming::Read(serde_json::from_value(value)?),
+		Some("changed") => Incoming::Changed(serde_json::from_value(value)?),
+		Some("ping") => match value.get("n").and_then(Value::as_u64) {
+			Some(n) => Incoming::Ping(n),
+			None => return Ok(None),
+		},
 		Some("result") => {
 			let Some(id) = text(&value, "id") else { return Ok(None) };
 			let outcome = match text(&value, "error") {
@@ -185,6 +202,11 @@ pub fn view_sizes(v: &str) -> String {
 
 pub fn view_close(v: &str) -> String {
 	line(json!({"v": v, "close": true}))
+}
+
+/// The answer to the computer's ping `n`; `n` 0, before any, says the app answers them.
+pub fn pong(n: u64) -> String {
+	line(json!({"op": "pong", "n": n}))
 }
 
 pub fn open(pid: i64) -> String {

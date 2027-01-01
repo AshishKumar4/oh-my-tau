@@ -3,6 +3,7 @@
 use serde_json::{Map, Value};
 
 use crate::entry::{Block, Change, Entry, Facts};
+use crate::files::{Lines, Target, read_selector};
 use crate::highlight::Language;
 use crate::text::{first_line, without_folder, without_trailer};
 
@@ -203,6 +204,38 @@ impl Step {
 			}
 		}
 		names
+	}
+
+	/// The files it read, wrote or edited, where a click opens them: a read at the lines it read, a change at its first
+	/// changed line.
+	pub fn targets(&self) -> Vec<Target> {
+		let mut targets: Vec<Target> = Vec::new();
+		let mut add = |target: Target| {
+			if !target.path.is_empty() && !targets.iter().any(|known| known.path == target.path) {
+				targets.push(target);
+			}
+		};
+		match self.kind {
+			Kind::Read => {
+				let (path, lines) = read_selector(&self.subject);
+				// A reader that pages by line: `offset` is the first line, `limit` how many.
+				let number = |key: &str| self.arguments.get(key).and_then(Value::as_u64).and_then(|number| u32::try_from(number).ok());
+				let paged = number("offset").map(|first| Lines { first: first.max(1), last: first.max(1) + number("limit").unwrap_or(1).max(1) - 1 });
+				add(Target { path: path.to_owned(), lines: lines.or(paged) });
+			}
+			Kind::Edit => {
+				for change in self.facts.changes.iter().flatten() {
+					let first = change.diff.lines().find_map(|line| {
+						let (number, _) = line.strip_prefix(['+', '-'])?.split_once('|')?;
+						number.parse::<u32>().ok().filter(|number| *number > 0)
+					});
+					add(Target { path: change.path.clone().unwrap_or_else(|| self.subject.clone()), lines: first.map(|first| Lines { first, last: first }) });
+				}
+				add(Target { path: self.subject.clone(), lines: None });
+			}
+			_ => {}
+		}
+		targets
 	}
 
 	/// Lines added and removed by its changes.

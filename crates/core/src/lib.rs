@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod copy;
 pub mod drafts;
 pub mod entry;
+pub mod files;
 pub mod highlight;
 pub mod hosts;
 pub mod hub;

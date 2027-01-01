@@ -1,6 +1,7 @@
 //! The Markdown a model writes: its blocks, and the styles within a line. A reply that is still being written must
 //! read as well as a whole one.
 
+use crate::files::{Target, code_target, link_target};
 use crate::text::without_tags;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +146,18 @@ pub struct Style {
 	pub emphasis: bool,
 	pub code: bool,
 	pub strike: bool,
-	/// Where it leads; only web and mail addresses open, a file is on the computer.
+	/// Where it leads: a web or mail address.
 	pub link: Option<String>,
+	/// The file it names on the computer.
+	pub file: Option<Named>,
+}
+
+/// A file a text names, and where in it: a link names one for sure ([`link_target`]); code written as a file's name
+/// ([`code_target`]) may name none, and opens once the computer says it is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+	pub target: Target,
+	pub is_link: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +209,8 @@ fn parse_inline(text: &str, style: &Style, runs: &mut Vec<Run>) {
 				push(runs, std::mem::take(&mut plain), style.clone());
 				let code = &rest[ticks..ticks + end];
 				let code = if code.len() > 2 && code.starts_with(' ') && code.ends_with(' ') { &code[1..code.len() - 1] } else { code };
-				push(runs, code.to_owned(), Style { code: true, ..style.clone() });
+				let file = style.file.clone().or_else(|| code_target(code).map(|target| Named { target, is_link: false }));
+				push(runs, code.to_owned(), Style { code: true, file, ..style.clone() });
 				at += ticks + end + ticks;
 				continue;
 			}
@@ -207,7 +219,8 @@ fn parse_inline(text: &str, style: &Style, runs: &mut Vec<Run>) {
 			&& let Some((label, url, length)) = link_at(rest) {
 				push(runs, std::mem::take(&mut plain), style.clone());
 				let opens = url.starts_with("http") || url.starts_with("mailto:");
-				let inner = Style { link: opens.then(|| url.to_owned()), code: style.code || !opens, ..style.clone() };
+				let file = if opens { None } else { link_target(url).map(|target| Named { target, is_link: true }) };
+				let inner = Style { link: opens.then(|| url.to_owned()), code: style.code || !opens, file: file.or_else(|| style.file.clone()), ..style.clone() };
 				parse_inline(label, &inner, runs);
 				at += length;
 				continue;
@@ -395,6 +408,9 @@ mod tests {
 				if let Some(link) = &run.style.link {
 					marks.push_str(&format!("@{link}"));
 				}
+				if let Some(file) = &run.style.file {
+					marks.push_str(&format!("#{}{}", file.target.label(), if file.is_link { "" } else { "?" }));
+				}
 				if marks.is_empty() { run.text.clone() } else { format!("{}={marks}", run.text) }
 			})
 			.collect()
@@ -404,7 +420,9 @@ mod tests {
 	fn sets_emphasis_code_and_links_within_a_line() {
 		assert_eq!(shown(&inline("a **bold *both*** and `co*de` x")), vec!["a ", "bold =b", "both=bi", " and ", "co*de=c", " x"]);
 		assert_eq!(shown(&inline("snake_case_name and _it_")), vec!["snake_case_name and ", "it=i"]);
-		assert_eq!(shown(&inline("see [docs](https://x.org/a) or [file](src/a.ts)")), vec!["see ", "docs=@https://x.org/a", " or ", "file=c"]);
+		assert_eq!(shown(&inline("see [docs](https://x.org/a) or [file](src/a.ts)")), vec!["see ", "docs=@https://x.org/a", " or ", "file=c#src/a.ts"]);
+		// Code written as a file's name opens it; code of a program does not.
+		assert_eq!(shown(&inline("in `src/a.ts:3`, not `x.map`")), vec!["in ", "src/a.ts:3=c#src/a.ts:3?", ", not ", "x.map=c"]);
 		assert_eq!(shown(&inline("at https://x.org/a_(b). Done")), vec!["at ", "https://x.org/a_(b)=@https://x.org/a_(b)", ". Done"]);
 		assert_eq!(shown(&inline("2 * 3 * 4 and **open")), vec!["2 * 3 * 4 and **open"]);
 		assert_eq!(shown(&inline("~~gone~~ \\*kept\\*")), vec!["gone=s", " *kept*"]);
