@@ -22,6 +22,7 @@ import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { handover } from "../accounts/handover";
 import { knownAgent } from "../known";
+import { showPage } from "./page";
 import { type SessionPlace, SessionServer } from "./server";
 import { Session, type SessionOptions } from "./session";
 
@@ -83,9 +84,12 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 			accounts,
 		},
 	});
+	// Its window shows what it is and does, and where it is opened.
+	const hidePage = showPage(served.session, known.name);
 	const stopped = Promise.withResolvers<void>();
 	postmortem.exitCleanlyOnStopSignals();
 	const stopCleanup = postmortem.register("agent-session", async () => {
+		hidePage();
 		await served.stop();
 		auth.close();
 		stopped.resolve();

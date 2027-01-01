@@ -72,7 +72,9 @@ export type Mishap =
 	/** Hangs before it takes it. */
 	| "hangsBefore"
 	/** Refuses it, and takes nothing. */
-	| "refuses";
+	| "refuses"
+	/** Prepares it (a token to fetch) until it is stopped, then refuses it: nothing went to the program. */
+	| "prepares";
 
 export const MODELS: readonly AgentModel[] = [
 	{ id: "fast", name: "Fast", efforts: ["low", "high"], defaultEffort: "low", images: true, isDefault: true },
@@ -182,6 +184,13 @@ export class StandIn implements Agent {
 		const mishap = this.mishaps.shift();
 		if (mishap === undefined) return undefined;
 		if (mishap === "refuses") return Promise.reject(new Error("The stand-in refuses this input"));
+		if (mishap === "prepares") {
+			const { promise, reject } = Promise.withResolvers<never>();
+			this.#preparing = () => reject(new Error("Stopped before it went to the stand-in"));
+			this.hung.push(input);
+			this.#options.onHung?.(input);
+			return promise;
+		}
 		if (mishap === "hangs" && this.conversation !== undefined) this.#store.hold(this.conversation, input);
 		this.hung.push(input);
 		this.#options.onHung?.(input);
@@ -190,17 +199,22 @@ export class StandIn implements Agent {
 
 	/** Inputs a mishap left hanging. */
 	readonly hung: AgentInput[] = [];
+	/** Refuses the input being prepared, as a stop before it went does. */
+	#preparing: (() => void) | undefined;
 
 	/** Takes `input` into the conversation, and tells so unless it dies first. */
 	#take(input: AgentInput): Promise<void> {
 		const conversation = this.conversation;
 		if (conversation === undefined) throw new Error("No conversation is open");
-		this.#store.hold(conversation, input);
+		// A command leaves nothing in the conversation; where the program keeps no ids, it counts its inputs instead.
+		const isCommand = input.text.startsWith("/");
+		if (!isCommand) this.#store.hold(conversation, input);
 		if (this.dropsNextTold) {
 			this.dropsNextTold = false;
 			return this.#die();
 		}
-		this.#onEvent({ type: "input", id: input.id });
+		const position = (this.#store.conversations.get(conversation)?.length ?? 0) - 1;
+		this.#onEvent({ type: "input", id: input.id, ...(this.#options.keepsNoIds && !isCommand && { position }) });
 		return Promise.resolve();
 	}
 
@@ -229,6 +243,8 @@ export class StandIn implements Agent {
 	}
 
 	async stop(): Promise<void> {
+		this.#preparing?.();
+		this.#preparing = undefined;
 		if (this.#running) this.end("stopped");
 	}
 

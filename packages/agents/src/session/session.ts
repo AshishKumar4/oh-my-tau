@@ -34,15 +34,20 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
-import { LINE_ENTRY, type LineMessage, type LineRecord, outstanding } from "./line";
-import { cutArgs, cutMessage, cutText } from "./secrets";
-import { type StepEnd, Steps } from "./steps";
+import { type Agreed, agreed, LINE_ENTRY, LINE_VERSION, type LineMessage, type LineRecord, outstanding } from "./line";
+import { cutMessage, cutText } from "./secrets";
+import { SubagentLog } from "./subagents";
+import { type StepEnd, Steps, stepEnd, userContent } from "./steps";
 
 /** The custom entry that names the agent and its conversation; the last one holds. */
 export const AGENT_SESSION_ENTRY = "agent-session";
 
 /** The line in the chat that tells the session moved the turn to another account, or stopped at the last one's limit. */
 export const AGENT_ACCOUNT_ENTRY = "agent-account";
+
+/** The first pause before a store that failed is asked again, and the longest. */
+const STORE_PAUSE_MS = 1_000;
+const STORE_PAUSE_MOST_MS = 5 * 60_000;
 
 /** What the session says for the user when a turn goes on after its account's limit. */
 const CONTINUE = "Continue.";
@@ -152,6 +157,15 @@ export class Session implements FollowedSession {
 	#limitUntil: number | undefined;
 	/** The conversation as it last opened. */
 	#opened: AgentConversation | undefined;
+	/** Inputs the session sends in its own name, until the agent took them: the words it goes on with, or one sent again. */
+	readonly #own = new Map<string, AgentInput>();
+	/** The input the agent took last in the running turn, as the record knows it. */
+	#lastTaken: { id: string; position?: number; input: AgentInput } | undefined;
+	/** The running turn's input went again after a move: it goes once. */
+	#resent = false;
+	/** How long the session waits before it asks a store that failed again; it grows with each failure. */
+	#storePause = STORE_PAUSE_MS;
+	#storeRetry: NodeJS.Timeout | undefined;
 	/** Programs the session left for another start: what they say is not heard. */
 	readonly #left = new WeakSet<Agent>();
 	/** The turn moves to another start of the program: nothing else is sent meanwhile. */
@@ -170,6 +184,8 @@ export class Session implements FollowedSession {
 	#todos: TodoPhase[] = [];
 	#cost = 0;
 	readonly #subagents = new Map<string, RpcFollowAgent>();
+	/** The transcripts of the subagents, by their ids. */
+	readonly #subagentLogs = new Map<string, SubagentLog>();
 	readonly #asking = new Map<string, AbortController>();
 	#closed = false;
 	readonly #statusListeners = new Set<() => void>();
@@ -236,8 +252,8 @@ export class Session implements FollowedSession {
 	}
 
 	/**
-	 * Asks the user of each message in doubt that nobody is asked of now: at the start, and whenever a client comes,
-	 * as an answer left open is asked again.
+	 * Asks the user of each message in doubt that nobody is asked of now: at the start, whenever a client comes, and
+	 * again at once when the user put the question away unanswered, as the line waits for the answer.
 	 */
 	askDoubts(): void {
 		for (const [id, doubt] of this.#doubts) {
@@ -250,7 +266,7 @@ export class Session implements FollowedSession {
 				.then(answer =>
 					this.#serial(async () => {
 						doubt.asking = undefined;
-						if (answer === undefined || this.#doubts.get(id) !== doubt) return;
+						if (answer === undefined || this.#closed || this.#doubts.get(id) !== doubt) return;
 						this.#doubts.delete(id);
 						if (answer === "arrived") {
 							this.#write(doubt.waiting);
@@ -263,8 +279,25 @@ export class Session implements FollowedSession {
 						this.#lineChanged();
 					}),
 				)
-				.then(() => this.#pump());
+				.then(() => {
+					this.askDoubts();
+					void this.#pump();
+				});
 		}
+	}
+
+	/**
+	 * The program does not start: what was on its way stays unsettled, and the user is asked of it rather than left
+	 * waiting for a program that may not come.
+	 */
+	async #doubtWhatWasSent(): Promise<void> {
+		const doubts = this.#inDoubt;
+		this.#inDoubt = [];
+		for (const doubt of doubts) {
+			await this.#note({ op: "doubt", id: doubt.waiting.input.id });
+			this.#doubts.set(doubt.waiting.input.id, doubt);
+		}
+		if (doubts.length > 0 && this.#recovered) this.askDoubts();
 	}
 
 	/** Settles once what was outstanding at the start is settled: no client is served before. */
@@ -475,8 +508,13 @@ export class Session implements FollowedSession {
 
 	/** Writes a step of a message's way in the transcript, on disk before the caller goes on. */
 	async #note(record: LineRecord): Promise<void> {
-		this.sessionManager.appendCustomEntry(LINE_ENTRY, record);
+		this.#noteNow(record);
 		await this.#durable();
+	}
+
+	/** Writes a step of a message's way now; it reaches the disk with the next write that waits for it. */
+	#noteNow(record: LineRecord): void {
+		this.sessionManager.appendCustomEntry(LINE_ENTRY, { ...record, v: LINE_VERSION });
 	}
 
 	/** What the transcript holds is on disk: the file is made on the first need, and each write reaches it. */
@@ -519,7 +557,9 @@ export class Session implements FollowedSession {
 	async close(): Promise<void> {
 		this.#closed = true;
 		clearTimeout(this.#renewal);
+		clearTimeout(this.#storeRetry);
 		for (const asking of this.#asking.values()) asking.abort();
+		for (const doubt of this.#doubts.values()) doubt.asking?.abort();
 		const program = this.#program;
 		this.#program = undefined;
 		await program?.close();
@@ -538,6 +578,7 @@ export class Session implements FollowedSession {
 		this.#starting ??= this.#open()
 			.catch(error => {
 				this.#fault(`${error instanceof Error ? error.message : String(error)}`);
+				void this.#serial(() => this.#doubtWhatWasSent());
 				throw error;
 			})
 			.finally(() => {
@@ -598,11 +639,11 @@ export class Session implements FollowedSession {
 		const doubts = this.#inDoubt;
 		this.#inDoubt = [];
 		const held = opened.inputs;
-		const fresh = held && freshInputs(held, opened.inputsFrom, knownInputs(this.sessionManager.getBranch()));
+		const fresh = held && freshInputs(held, opened.inputsFrom, agreed(this.sessionManager.getBranch()));
 		const keepsNumbers = held?.some(input => input.id !== undefined) === true;
 		const onWay = new Map(doubts.map(doubt => [doubt.waiting.input.id, doubt]));
 		let byWords = !keepsNumbers && doubts.length === 1 ? doubts[0] : undefined;
-		for (const input of fresh ?? []) {
+		for (const { input, position } of fresh ?? []) {
 			let doubt = input.id === undefined ? undefined : onWay.get(input.id);
 			if (!doubt && byWords && input.id === undefined && sameInput(input, byWords.waiting.input)) {
 				doubt = byWords;
@@ -611,12 +652,13 @@ export class Session implements FollowedSession {
 			if (doubt) {
 				onWay.delete(doubt.waiting.input.id);
 				this.#write(doubt.waiting);
+				this.#noteNow({ op: "took", id: doubt.waiting.input.id, ...(position !== undefined && { position }) });
 				doubt.release();
 				continue;
 			}
 			// Typed in the agent's own window while the session did not hear it.
-			this.#steps.close();
-			this.#append({ role: "user", content: input.text, timestamp: Date.now() });
+			this.#steps.user({ role: "user", content: input.text, timestamp: Date.now() });
+			this.#noteNow({ op: "took", ...(input.id !== undefined && { id: input.id }), ...(position !== undefined && { position }) });
 		}
 		const lacks = fresh !== undefined && (keepsNumbers || doubts.length === 1);
 		for (const doubt of onWay.values()) {
@@ -677,7 +719,26 @@ export class Session implements FollowedSession {
 	async #accountFor(program: Agent): Promise<Agent | undefined> {
 		const accounts = this.#options.accounts;
 		if (!accounts) return program;
-		const serves = await accounts.serves(this.#settings.model);
+		const model = this.#settings.model;
+		let serves: "same" | "other" | "none";
+		try {
+			serves = await accounts.serves(model);
+		} catch (error) {
+			// The store failed or is busy: the message waits, and the store is asked again after a pause that grows.
+			const pause = this.#storePause;
+			this.#storePause = Math.min(pause * 2, STORE_PAUSE_MOST_MS);
+			this.#problem = this.#redact(
+				`Omoi Agent's accounts did not answer (${error instanceof Error ? error.message : String(error)}); asking again in ${Math.round(pause / 1000)} s.`,
+			);
+			this.#statusChanged();
+			clearTimeout(this.#storeRetry);
+			this.#storeRetry = setTimeout(() => void this.#pump(), pause);
+			this.#storeRetry.unref();
+			return undefined;
+		}
+		this.#storePause = STORE_PAUSE_MS;
+		// What the store said for one model starts no turn with another.
+		if (this.#settings.model !== model) return this.#accountFor(program);
 		if (serves === "same") return program;
 		if (serves === "none") {
 			this.#problem = `No account of Omoi Agent serves ${program.name} now: the message waits.`;
@@ -711,6 +772,8 @@ export class Session implements FollowedSession {
 		this.#lineChanged();
 		if (!steers) {
 			this.#turn = { id: undefined };
+			this.#lastTaken = undefined;
+			this.#resent = false;
 			this.#limited.clear();
 			this.#renewedInTurn = false;
 		}
@@ -745,11 +808,11 @@ export class Session implements FollowedSession {
 			this.#line.unshift(waiting);
 			unsent.release();
 			if (!steers && this.#turn?.id === undefined) this.#turn = undefined;
-			if (error !== undefined) {
+			if (error !== undefined && !this.#held) {
 				this.#problem = this.#redact(`${program.name} did not take the message: ${error instanceof Error ? error.message : String(error)}`);
 				await this.#note({ op: "hold" });
 				this.#held = true;
-			} else if (!taken && this.#turn) {
+			} else if (error === undefined && !taken && this.#turn) {
 				this.#turn.steers = false;
 			}
 			this.#lineChanged();
@@ -758,8 +821,7 @@ export class Session implements FollowedSession {
 
 	/** The agent took `waiting`: its entry goes after what the agent wrote before it. */
 	#write(waiting: Waiting): void {
-		this.#steps.close();
-		this.#append({ ...waiting.message, timestamp: Date.now() });
+		this.#steps.user(waiting.message);
 		this.#titleFromFirst();
 	}
 
@@ -806,41 +868,40 @@ export class Session implements FollowedSession {
 				return;
 			case "input": {
 				const sent = this.#sending.get(event.id);
-				if (!sent) return;
-				this.#sending.delete(event.id);
-				this.#write(sent.waiting);
-				sent.release();
+				const own = this.#own.get(event.id);
+				const input = sent?.waiting.input ?? own;
+				if (!input) return;
+				if (sent) {
+					this.#sending.delete(event.id);
+					this.#write(sent.waiting);
+					sent.release();
+				}
+				this.#own.delete(event.id);
+				this.#noteNow({ op: "took", id: event.id, ...(event.position !== undefined && { position: event.position }) });
+				this.#lastTaken = { id: event.id, input, ...(event.position !== undefined && { position: event.position }) };
 				return;
 			}
 			case "user_message":
-				this.#steps.close();
-				this.#append({
-					role: "user",
-					content: userContent(event.text, event.images),
-					timestamp: Date.now(),
-				});
+				this.#steps.write(event);
+				if (event.position !== undefined) this.#noteNow({ op: "took", position: event.position });
 				this.#titleFromFirst();
 				return;
+			// What is kept is cut of the handed tokens as it is written (see #append); what goes by live is not.
 			case "text":
-				if (event.subagent === undefined) this.#steps.text(this.#redact(event.delta));
+				this.#stepsOf(event.subagent)?.text(event.delta);
 				return;
 			case "thinking":
-				if (event.subagent === undefined) this.#steps.thinking(this.#redact(event.delta));
+				this.#stepsOf(event.subagent)?.thinking(event.delta);
 				return;
 			case "tool_start":
-				if (event.subagent !== undefined) return this.#subagentTool(event.subagent, event.tool);
-				this.#steps.toolStart(event.call, { tool: event.tool, args: cutArgs(event.args, this.#secrets()) });
+				if (event.subagent !== undefined) this.#subagentTool(event.subagent, event.tool);
+				this.#stepsOf(event.subagent)?.toolStart(event.call, event);
 				return;
 			case "tool_output":
-				if (event.subagent === undefined) this.#steps.toolOutput(event.call, this.#redact(event.delta));
+				this.#stepsOf(event.subagent)?.toolOutput(event.call, event.delta);
 				return;
 			case "tool_end":
-				if (event.subagent !== undefined) return;
-				this.#steps.toolEnd(event.call, {
-					...event,
-					output: this.#redact(event.output),
-					changes: event.changes?.map(change => ({ ...change, diff: this.#redact(change.diff) })),
-				});
+				this.#stepsOf(event.subagent)?.toolEnd(event.call, event);
 				return;
 			case "plan":
 				this.#todos = todoPhases(event.todos);
@@ -873,7 +934,17 @@ export class Session implements FollowedSession {
 			case "compaction":
 				this.#compacting = event.phase === "start";
 				return this.#statusChanged();
-			case "subagent_start":
+			case "subagent_start": {
+				const root = this.sessionManager.getSessionFile();
+				const log =
+					root &&
+					SubagentLog.open(root, event.id, {
+						cwd: this.sessionManager.getCwd(),
+						task: event.task && this.#redact(event.task),
+						origin: () => ({ provider: this.kind, model: event.model ?? this.#settings.model ?? this.kind }),
+						write: message => cutMessage(message, this.#secrets()),
+					});
+				if (log) this.#subagentLogs.set(event.id, log);
 				this.#subagents.set(event.id, {
 					id: event.id,
 					name: event.name ?? "agent",
@@ -884,6 +955,7 @@ export class Session implements FollowedSession {
 					startedAt: Date.now(),
 				});
 				return this.onAgentsChange?.();
+			}
 			case "subagent_progress": {
 				const row = this.#subagents.get(event.id);
 				if (!row) return;
@@ -896,6 +968,7 @@ export class Session implements FollowedSession {
 				return this.onAgentsChange?.();
 			}
 			case "subagent_end": {
+				this.#subagentLogs.get(event.id)?.end(subagentEnd(event.status));
 				const row = this.#subagents.get(event.id);
 				if (!row) return;
 				const { doing: _doing, tool: _tool, ...ended } = row;
@@ -917,7 +990,8 @@ export class Session implements FollowedSession {
 				if (this.#turn && this.#renewsRefused()) return;
 				return this.#fault(event.message);
 			case "title":
-				if (event.title !== this.sessionManager.getSessionName()) void this.sessionManager.setSessionName(event.title, "auto");
+				if (event.title !== this.sessionManager.getSessionName())
+					void this.sessionManager.setSessionName(this.#redact(event.title), "auto");
 				return;
 			case "retry":
 				this.#retrying = event.attempt;
@@ -937,6 +1011,18 @@ export class Session implements FollowedSession {
 			case "exit":
 				return this.#exited(program, event.error);
 		}
+	}
+
+	/** Where the work of `subagent` is written: the session's own steps, or the subagent's transcript. */
+	#stepsOf(subagent: string | undefined): Pick<Steps, "text" | "thinking" | "toolStart" | "toolOutput" | "toolEnd"> | undefined {
+		return subagent === undefined ? this.#steps : this.#subagentLogs.get(subagent);
+	}
+
+	/** The transcript of subagent `id` with all it did so far, while the session writes it or once it did. */
+	async subagentFile(id: string): Promise<string | undefined> {
+		const log = this.#subagentLogs.get(id);
+		await log?.settled();
+		return log?.file;
 	}
 
 	#subagentTool(id: string, tool: string): void {
@@ -1008,7 +1094,7 @@ export class Session implements FollowedSession {
 	async #nextAccount(accounts: AccountsInUse, message: string | undefined): Promise<boolean> {
 		const met = accounts.current;
 		if (met !== undefined) this.#limited.add(met.id);
-		const move = await accounts.reached(message ?? "", this.#limitUntil);
+		const move = await accounts.reached(this.#redact(message ?? ""), this.#limitUntil);
 		if (move.moved) return true;
 		this.#stopAtLimit(move.until ?? this.#limitUntil);
 		return false;
@@ -1016,8 +1102,8 @@ export class Session implements FollowedSession {
 
 	/**
 	 * Moves the turn to a new start of the program, on the account `prepare` makes ready, and goes on where it stopped:
-	 * every input the turn was given is in the conversation, as the agent told when it took each, so the session says
-	 * "Continue." in the user's stead, which the chat shows as its own line. Once around the accounts in a turn.
+	 * with "Continue." in the user's stead, which the chat shows as its own line, when the conversation as it opened
+	 * again holds the input the agent took last; else with that input itself, once. Once around the accounts in a turn.
 	 */
 	async #goOn(program: Agent, accounts: AccountsInUse, prepare: () => Promise<boolean>): Promise<void> {
 		this.#moving = true;
@@ -1026,7 +1112,13 @@ export class Session implements FollowedSession {
 			const next = await this.#restart(program);
 			const account = accounts.current;
 			if (account !== undefined && this.#limited.has(account.id)) return this.#stopAtLimit(this.#limitUntil);
-			const own: AgentInput = { id: crypto.randomUUID(), text: CONTINUE };
+			const last = this.#lastTaken;
+			const held = last && this.#opened ? holdsInput(this.#opened, last) : undefined;
+			if (!last || (!held && this.#resent)) {
+				this.#problem = `${next.name} went on with ${account?.label ?? "its own sign-in"} without your last message: send it again.`;
+				return this.#turnOver();
+			}
+			const input: AgentInput = held ? { id: crypto.randomUUID(), text: CONTINUE } : last.input;
 			const went = await this.#serial(async () => {
 				// The user may have stopped the agent meanwhile: then nothing goes.
 				if (this.#held || this.#program !== next) return false;
@@ -1035,20 +1127,22 @@ export class Session implements FollowedSession {
 					AGENT_ACCOUNT_ENTRY,
 					`Went on with ${account?.label ?? "its own sign-in"}`,
 					true,
-					{ account: account?.label, input: own.id },
+					{ account: account?.label, ...(held && { input: input.id }) },
 					"agent",
 					undefined,
 					true,
 				);
 				await this.#durable();
+				this.#resent = !held;
+				this.#own.set(input.id, input);
 				this.#turn = { id: undefined };
 				return true;
 			});
 			if (!went) return this.#turnOver();
-			await next.prompt(own);
+			await next.prompt(input);
 		} catch (error) {
 			this.#turnOver();
-			if (this.#program) this.#emit({ type: "notice", level: "error", message: this.#redact(String(error)) });
+			if (this.#program && !this.#held) this.#emit({ type: "notice", level: "error", message: String(error) });
 		} finally {
 			this.#moving = false;
 		}
@@ -1159,10 +1253,6 @@ function userWords(message: UserMessage): string {
 	return message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
 }
 
-function userContent(text: string, images: readonly ImageContent[] | undefined): UserMessage["content"] {
-	return images?.length ? [{ type: "text", text }, ...images] : text;
-}
-
 function userMessage(input: AgentInput, submission: string | undefined, sentBy: string | undefined): UserMessage {
 	return {
 		role: "user",
@@ -1173,17 +1263,10 @@ function userMessage(input: AgentInput, submission: string | undefined, sentBy: 
 	};
 }
 
-function stepEnd(reason: TurnEndReason, error: string | undefined): StepEnd {
-	switch (reason) {
-		case "done":
-			return { reason: "stop" };
-		case "length":
-			return { reason: "length" };
-		case "stopped":
-			return { reason: "aborted" };
-		default:
-			return { reason: "error", message: error ?? reason };
-	}
+function subagentEnd(status: "done" | "failed" | "stopped"): StepEnd {
+	if (status === "done") return { reason: "stop" };
+	if (status === "stopped") return { reason: "aborted" };
+	return { reason: "error", message: "The subagent failed" };
 }
 
 const EFFORT_LEVELS: readonly ConfiguredThinkingLevel[] = [
@@ -1223,31 +1306,32 @@ function lastRecord(entries: readonly SessionEntry[]): AgentSessionRecord | unde
 }
 
 /** An input of the conversation as the transcript has it: a user message, or one the session sent itself. */
-interface KnownInput {
-	readonly id?: string;
-}
-
-/** The inputs the transcript has, in order: the user's messages, and what the session sent in their stead. */
-function knownInputs(branch: readonly SessionEntry[]): KnownInput[] {
-	return branch.flatMap((entry): KnownInput[] => {
-		if (entry.type === "message" && entry.message.role === "user") return [{ id: entry.message.submission }];
-		if (entry.type === "custom_message" && entry.customType === AGENT_ACCOUNT_ENTRY && isRecord(entry.details)) {
-			return typeof entry.details.input === "string" ? [{ id: entry.details.input }] : [];
-		}
-		return [];
-	});
+/**
+ * The held inputs the record lacks, each with its place where the program counts: those after the last one both know,
+ * by id where the program keeps ids, else by the program's own place. Undefined when nothing places them.
+ */
+function freshInputs(
+	held: readonly HeldInput[],
+	from: number | undefined,
+	record: Agreed,
+): { input: HeldInput; position?: number }[] | undefined {
+	const placed = held.map((input, index) => ({ input, ...(from !== undefined && { position: from + index }) }));
+	const last = held.findLastIndex(input => input.id !== undefined && record.ids.has(input.id));
+	if (last >= 0) return placed.slice(last + 1);
+	if (from !== undefined) return placed.filter(({ position }) => position !== undefined && position > (record.position ?? -1));
+	return record.ids.size === 0 && record.position === undefined ? placed : undefined;
 }
 
 /**
- * The held inputs the transcript lacks: those after the last one it has, known by number where the program keeps
- * them, else by place. Undefined when nothing places them.
+ * Whether the conversation holds the input the record knows the program took last: by its id, else by its place;
+ * undefined when nothing tells.
  */
-function freshInputs(held: readonly HeldInput[], from: number | undefined, known: readonly KnownInput[]): readonly HeldInput[] | undefined {
-	const numbers = new Set(known.flatMap(input => input.id ?? []));
-	const last = held.findLastIndex(input => input.id !== undefined && numbers.has(input.id));
-	if (last >= 0) return held.slice(last + 1);
-	if (from !== undefined) return held.slice(Math.max(0, known.length - from));
-	return known.length === 0 || held.length === 0 ? held : undefined;
+function holdsInput(opened: AgentConversation, last: { id: string; position?: number }): boolean | undefined {
+	const held = opened.inputs;
+	if (!held) return undefined;
+	if (held.some(input => input.id === last.id)) return true;
+	if (last.position !== undefined && opened.inputsFrom !== undefined) return opened.inputsFrom + held.length > last.position;
+	return held.some(input => input.id !== undefined) ? false : undefined;
 }
 
 /** Whether a held input without a number has the words and pictures of `input`. */

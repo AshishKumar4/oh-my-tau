@@ -112,8 +112,23 @@ export const item = type({
 	"model?": "string | null",
 	"receiverThreadIds?": "string[]",
 	"agentsStates?": { "[string]": type({ status: "string", "message?": "string | null" }) },
+	"startedAtMs?": "number | null",
+	"completedAtMs?": "number | null",
 });
 export type CodexItem = typeof item.infer;
+
+/** A page of a thread's turns, each whole with its items: the thread as Codex saved it. */
+export const turnsHistoryResult = type({
+	data: type({
+		id: "string",
+		"status?": "string",
+		"error?": type({ message: "string" }).or("null"),
+		"startedAt?": "number | null",
+		"completedAt?": "number | null",
+		"items?": item.array(),
+	}).array(),
+	"nextCursor?": "string | null",
+});
 
 // --- notifications ---------------------------------------------------------------------------------------------------
 

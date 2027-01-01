@@ -49,7 +49,7 @@ export function handover(kind: AgentKind, auth: AuthStorage, sessionId: string):
 	if (kind === "agy") {
 		return new HomeHandover(of("antigravity-cli"), account => !isSignIn(account), async account => agyAccountHome(account.secret), false);
 	}
-	return new TokenHandover(of);
+	return new TokenHandover(of, TOKEN_PROVIDERS[kind]);
 }
 
 abstract class AccountHandover implements Handover {
@@ -100,6 +100,12 @@ abstract class AccountHandover implements Handover {
 	}
 }
 
+/** The account picked for the next turn, with the model it was picked for; none where the store serves none. */
+interface Picked {
+	readonly model: string | undefined;
+	readonly account: Account | undefined;
+}
+
 /** A program that reads its account from its home: the home is made ready before each start. */
 class HomeHandover extends AccountHandover {
 	readonly #accounts: SessionAccounts;
@@ -107,6 +113,9 @@ class HomeHandover extends AccountHandover {
 	readonly #home: (account: Account) => Promise<string>;
 	/** The program reads the token from its home only at its start: a renewed one needs a new start. */
 	readonly #renews: boolean;
+	#pick: Picked | undefined;
+	/** The model the session asked for last. */
+	#model: string | undefined;
 
 	constructor(
 		accounts: SessionAccounts,
@@ -136,11 +145,24 @@ class HomeHandover extends AccountHandover {
 	}
 
 	async serves(model: string | undefined): Promise<"same" | "other" | "none"> {
-		return this.compare(await this.#served(model), this.#accounts);
+		this.#model = model;
+		const account = await this.#served(model);
+		const serves = this.compare(account, this.#accounts);
+		// The program starts again on the account picked: only then the pick is kept for its start.
+		this.#pick = serves === "other" ? { model, account } : undefined;
+		return serves;
 	}
 
+	override async reached(message: string, until: number | undefined): Promise<LimitMove> {
+		this.#pick = undefined;
+		return super.reached(message, until);
+	}
+
+	/** Starts on the account picked for the turn: a start that no turn picked for picks with the model asked last. */
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
-		const account = await this.#served(undefined, this.takeRenewal());
+		const renewal = this.takeRenewal();
+		const account = renewal || !this.#pick ? await this.#served(this.#model, renewal) : this.#pick.account;
+		this.#pick = undefined;
 		if (!account && this.#accounts.keeps()) throw new Error("No account of Omoi Agent serves this agent now");
 		this.account = account;
 		if (!account) return {};
@@ -149,13 +171,22 @@ class HomeHandover extends AccountHandover {
 	}
 }
 
-/** A program that asks for the token of a provider, when it starts and when it runs out. */
+/** The provider a program asks its token of, where the session knows it before the program asks. */
+const TOKEN_PROVIDERS: Partial<Record<AgentKind, string>> = { claude: "anthropic" };
+
+/**
+ * A program that asks for the token of a provider: it gets the account the session picked for the turn, never one
+ * picked again by its asking. A provider it switches to gets its own pick, and the old one is forgotten.
+ */
 class TokenHandover extends AccountHandover {
 	readonly #of: (provider: string) => SessionAccounts;
+	#provider: string | undefined;
+	#pick: (Picked & { readonly provider: string }) | undefined;
 
-	constructor(of: (provider: string) => SessionAccounts) {
+	constructor(of: (provider: string) => SessionAccounts, provider: string | undefined) {
 		super();
 		this.#of = of;
+		this.#provider = provider;
 	}
 
 	get renewAt(): undefined {
@@ -166,12 +197,26 @@ class TokenHandover extends AccountHandover {
 		return this.#of(account.provider);
 	}
 
+	async #pickFor(provider: string, model: string | undefined, renewal?: Renewal): Promise<Account | undefined> {
+		const account = await this.#of(provider).pick(renewal, model);
+		const picked = account && isSignIn(account) ? account : undefined;
+		this.#provider = provider;
+		this.#pick = { provider, model, account: picked };
+		return picked;
+	}
+
 	async serves(model: string | undefined): Promise<"same" | "other" | "none"> {
-		const provider = this.account?.provider;
+		const provider = this.#provider;
 		if (provider === undefined) return "same";
-		const accounts = this.#of(provider);
-		const served = await accounts.pick(undefined, model);
-		return this.compare(served && isSignIn(served) ? served : undefined, accounts);
+		return this.compare(await this.#pickFor(provider, model), this.#of(provider));
+	}
+
+	override async reached(message: string, until: number | undefined): Promise<LimitMove> {
+		const move = await super.reached(message, until);
+		// The next token is the store's next pick, for the same model.
+		const picked = this.#pick;
+		if (picked) await this.#pickFor(picked.provider, picked.model);
+		return move;
 	}
 
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
@@ -179,9 +224,17 @@ class TokenHandover extends AccountHandover {
 			credentials: {
 				oauthToken: async provider => {
 					const renewal = this.account?.provider === provider ? this.takeRenewal() : undefined;
-					const account = await this.#of(provider).pick(renewal);
-					// A stored key is not a sign-in: such a program runs on its own.
-					if (!account || !isSignIn(account)) return undefined;
+					const picked = this.#pick;
+					const account =
+						picked?.provider === provider && !renewal
+							? picked.account
+							: await this.#pickFor(provider, picked?.model, renewal);
+					if (!account) {
+						// The store keeps accounts of the provider and serves none: the program does not run on its own.
+						if (this.#of(provider).keeps()) throw new Error(`No account of Omoi Agent serves ${provider} now`);
+						this.account = undefined;
+						return undefined;
+					}
 					this.account = account;
 					this.hand(account);
 					return account.secret;

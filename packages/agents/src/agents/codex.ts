@@ -59,6 +59,7 @@ import {
 	threadNameUpdated,
 	threadResult,
 	tokenUsageUpdated,
+	turnsHistoryResult,
 	turnCompleted,
 	turnStarted,
 	turnStartResult,
@@ -222,6 +223,38 @@ export class CodexAgent implements Agent {
 			if (listed.data.some(item => item.id === thread)) return true;
 		}
 		return false;
+	}
+
+	/**
+	 * The thread as Codex saved it, as the events this agent tells of a turn while it runs, each at the time Codex
+	 * gave it, oldest first: so a conversation made outside Omoi is written as the session writes one.
+	 */
+	async history(thread: string): Promise<{ at: number; event: AgentEvent }[]> {
+		const told: { at: number; event: AgentEvent }[] = [];
+		let cursor: string | undefined;
+		do {
+			const page = await this.#client.request(
+				"thread/turns/list",
+				{ threadId: thread, limit: TURNS_PAGE, sortDirection: "asc", itemsView: "full", ...(cursor && { cursor }) },
+				turnsHistoryResult,
+			);
+			for (const turn of page.data) {
+				const began = (turn.startedAt ?? 0) * 1000;
+				let at = began;
+				const tell = (event: AgentEvent, when?: number | null) => {
+					at = Math.max(at, when ?? at);
+					told.push({ at, event });
+				};
+				tell({ type: "turn_start", turn: turn.id });
+				for (const item of turn.items ?? []) {
+					for (const event of historyEvents(item, this.#cwd)) tell(event, item.completedAtMs ?? item.startedAtMs);
+				}
+				const reason: TurnEndReason = turn.status === "interrupted" ? "stopped" : turn.status === "failed" ? "failed" : "done";
+				tell({ type: "turn_end", turn: turn.id, reason, ...(turn.error && { error: turn.error.message }) }, (turn.completedAt ?? 0) * 1000);
+			}
+			cursor = page.nextCursor ?? undefined;
+		} while (cursor);
+		return told;
 	}
 
 	/** The inputs of the thread's last turns, oldest first, with the ids they were sent with; all of them for a short thread. */
@@ -696,11 +729,13 @@ export class CodexAgent implements Agent {
 	}
 
 	#exited(code: number): void {
-		for (const sent of this.#sent.values()) sent.taken.reject(new Error(`Codex ended (exit code ${code})`));
+		const sent = [...this.#sent.values()];
 		this.#sent.clear();
 		this.#asked.clear();
 		this.#turn = undefined;
+		// Its end is told first: an input on its way is then in doubt, not refused.
 		this.#emit({ type: "exit", ...(code !== 0 && { error: `Codex ended with exit code ${code}` }) });
+		for (const input of sent) input.taken.reject(new Error(`Codex ended (exit code ${code})`));
 	}
 
 	/** A request of Codex's for the user, answered once the user replies. */
@@ -844,6 +879,24 @@ function wholeText(text: string, sign: "+" | "-"): Hunk {
 	return sign === "+"
 		? { oldStart: 0, oldLines: 0, newStart: count ? 1 : 0, newLines: count, lines: marked }
 		: { oldStart: count ? 1 : 0, oldLines: count, newStart: 0, newLines: 0, lines: marked };
+}
+
+/** What a saved item of Codex's tells, as the live agent tells it when the item ends. */
+function historyEvents(item: CodexItem, cwd: string): AgentEvent[] {
+	switch (item.type) {
+		case "userMessage":
+			return [{ type: "user_message", text: inputText(item.content ?? []) }];
+		case "agentMessage":
+			return item.text ? [{ type: "text", delta: item.text }] : [];
+		case "reasoning":
+			return item.summary?.length ? [{ type: "thinking", delta: item.summary.join("\n\n") }] : [];
+	}
+	const call = callOf(item, cwd);
+	if (!call) return [];
+	return [
+		{ type: "tool_start", call: item.id, ...call },
+		{ type: "tool_end", call: item.id, ...callEnd(item, "", cwd) },
+	];
 }
 
 /** The omp tool a Codex item stands for, so that it gets that tool's card. */

@@ -20,14 +20,15 @@ if (process.argv.includes("--version")) {
 }
 
 type Json = Record<string, unknown>;
-interface HeldItem {
+type HeldItem = {
 	type: "userMessage";
 	id: string;
 	clientId: string | null;
 	content: { type: "text"; text: string; text_elements: [] }[];
-}
+};
+/** A thread as Codex saves it: each turn with every item it completed, and how it ended. */
 interface Thread {
-	turns: { id: string; items: HeldItem[] }[];
+	turns: { id: string; status?: string; items: Json[] }[];
 	approvalPolicy: string;
 }
 
@@ -51,12 +52,8 @@ function readThreads(text: string): Record<string, Thread> {
 			approvalPolicy: String(thread.approvalPolicy ?? "on-request"),
 			turns: thread.turns.filter(isRecord).map(turn => ({
 				id: String(turn.id),
-				items: (Array.isArray(turn.items) ? turn.items : []).filter(isRecord).map(item => ({
-					type: "userMessage",
-					id: String(item.id),
-					clientId: typeof item.clientId === "string" ? item.clientId : null,
-					content: [{ type: "text", text: words(item.content), text_elements: [] }],
-				})),
+				...(typeof turn.status === "string" && { status: turn.status }),
+				items: (Array.isArray(turn.items) ? turn.items : []).filter(isRecord),
 			})),
 		};
 	}
@@ -99,9 +96,20 @@ function userItem(input: unknown, clientId: unknown): HeldItem {
 	};
 }
 
-function item(thread: string, turn: string, value: object, completed = true) {
+function item(thread: string, turn: string, value: Json, completed = true) {
 	notify("item/started", { threadId: thread, turnId: turn, item: value, startedAtMs: Date.now() });
-	if (completed) notify("item/completed", { threadId: thread, turnId: turn, item: value, completedAtMs: Date.now() });
+	if (!completed) return;
+	notify("item/completed", { threadId: thread, turnId: turn, item: value, completedAtMs: Date.now() });
+	// The user's inputs are saved as they come.
+	if (value.type !== "userMessage") keep(thread, turn, value);
+}
+
+/** Saves a completed item in its turn, as Codex keeps a thread. */
+function keep(thread: string, turn: string, value: Json) {
+	const saved = threads.get(thread)?.turns.find(candidate => candidate.id === turn);
+	if (!saved) return;
+	saved.items.push(value);
+	save();
 }
 
 function say(thread: string, turn: string, text: string) {
@@ -109,6 +117,7 @@ function say(thread: string, turn: string, text: string) {
 	notify("item/started", { threadId: thread, turnId: turn, item: { type: "agentMessage", id, text: "" } });
 	for (const piece of text.match(/.{1,5}/gs) ?? []) notify("item/agentMessage/delta", { threadId: thread, turnId: turn, itemId: id, delta: piece });
 	notify("item/completed", { threadId: thread, turnId: turn, item: { type: "agentMessage", id, text } });
+	keep(thread, turn, { type: "agentMessage", id, text });
 }
 
 function spend(thread: string, turn: string) {
@@ -125,6 +134,11 @@ function spend(thread: string, turn: string) {
 
 function end(thread: string, turn: string, status: string, error: Json | null = null) {
 	active = undefined;
+	const saved = threads.get(thread)?.turns.find(candidate => candidate.id === turn);
+	if (saved) {
+		saved.status = status;
+		save();
+	}
 	notify("turn/completed", { threadId: thread, turn: { id: turn, status, error, items: [] } });
 }
 
@@ -152,7 +166,9 @@ async function play(thread: string, turn: string, text: string) {
 			}
 			notify("item/commandExecution/outputDelta", { threadId: thread, turnId: turn, itemId: id, delta: "a.txt\n" });
 			notify("item/commandExecution/outputDelta", { threadId: thread, turnId: turn, itemId: id, delta: "b.txt\n" });
-			notify("item/completed", { threadId: thread, turnId: turn, item: { ...running, status: "completed", aggregatedOutput: "a.txt\nb.txt\n", exitCode: 0 } });
+			const ran = { ...running, status: "completed", aggregatedOutput: "a.txt\nb.txt\n", exitCode: 0 };
+			notify("item/completed", { threadId: thread, turnId: turn, item: ran });
+			keep(thread, turn, ran);
 			say(thread, turn, "Two files.");
 			spend(thread, turn);
 			return end(thread, turn, "completed");
@@ -275,7 +291,8 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 			return { thread: { id: threadId }, model: params.model ?? "gpt-5.5", reasoningEffort: "medium" };
 		}
 		case "thread/turns/list": {
-			const all = [...(threads.get(String(params.threadId))?.turns ?? [])].reverse();
+			const saved = threads.get(String(params.threadId))?.turns ?? [];
+			const all = params.sortDirection === "asc" ? [...saved] : [...saved].reverse();
 			const turns = all.slice(0, Number(params.limit ?? 50));
 			return { data: turns, nextCursor: turns.length < all.length ? "more" : null, backwardsCursor: null };
 		}

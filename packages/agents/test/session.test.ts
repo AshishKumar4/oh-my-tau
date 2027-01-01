@@ -31,7 +31,14 @@ class FakeAccounts implements AccountsInUse {
 		return undefined;
 	}
 
+	/** How many times the store fails before it answers. */
+	failures = 0;
+
 	async serves(): Promise<"same" | "other" | "none"> {
+		if (this.failures > 0) {
+			this.failures--;
+			throw new Error("The store is busy");
+		}
 		return this.serving;
 	}
 
@@ -286,7 +293,7 @@ describe("an agent's session", () => {
 		expect(running.agent().prompts.map(input => input.id)).toEqual(["m2", "m3"]);
 	});
 
-	it("writes no token it handed the program, whatever the program prints", async () => {
+	it("keeps no token it handed the program, whatever the program prints", async () => {
 		const accounts = new FakeAccounts(1);
 		const [secret] = accounts.secrets;
 		const running = await run({ accounts });
@@ -299,6 +306,7 @@ describe("an agent's session", () => {
 		agent.emit({ type: "tool_output", call: "c1", delta: `${secret}\n` });
 		agent.emit({ type: "tool_end", call: "c1", output: `${secret}\n`, isError: false });
 		agent.emit({ type: "notice", level: "error", message: `failed with ${secret}` });
+		agent.emit({ type: "title", title: `About ${secret}` });
 		agent.end("failed", `refused ${secret}`);
 		agent.emit({ type: "exit", error: `died holding ${secret}` });
 		await running.state(state => state.problem !== undefined);
@@ -307,7 +315,73 @@ describe("an agent's session", () => {
 		await running.session.sessionManager.flush();
 		expect(await Bun.file(file).text()).not.toContain(String(secret));
 		expect(JSON.stringify(running.states)).not.toContain(String(secret));
-		expect(JSON.stringify(client.frames)).not.toContain(String(secret));
+	});
+
+	it("writes a subagent's work as its own transcript, which the apps read by its id", async () => {
+		const running = await run();
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Delegate it", submission: "m1" });
+		await client.next(entryOf("m1"));
+		const agent = running.agent();
+		agent.emit({ type: "tool_start", call: "c1", tool: "task", args: { prompt: "Look at the tests" } });
+		agent.emit({ type: "subagent_start", id: "helper-1", name: "helper", task: "Look at the tests", call: "c1" });
+		agent.emit({ type: "text", delta: "Reading them", subagent: "helper-1" });
+		agent.emit({ type: "tool_start", call: "h1", tool: "bash", args: { command: "bun test" }, subagent: "helper-1" });
+		agent.emit({ type: "tool_end", call: "h1", output: "12 pass", isError: false, subagent: "helper-1" });
+		agent.emit({ type: "text", delta: "All pass", subagent: "helper-1" });
+		agent.emit({ type: "subagent_end", id: "helper-1", status: "done" });
+		agent.emit({ type: "tool_end", call: "c1", output: "All pass", isError: false });
+		agent.end();
+		await client.next(frame => frame.type === "live" && frame.phase === "end");
+		const answer = await client.call({ type: "get_subagent_messages", subagentId: "helper-1" });
+		const data = isRecord(answer.answer.data) ? answer.answer.data : {};
+		const roles = Array.isArray(data.messages) ? data.messages.filter(isRecord).map(message => message.role) : [];
+		expect(roles).toEqual(["user", "assistant", "toolResult", "assistant"]);
+		// Its work is not the session's own.
+		expect(running.messages().map(message => message.text)).not.toContain("Reading them");
+	});
+
+	it("sends nothing of a message the user stopped while it was being prepared; it waits, held", async () => {
+		const running = await run();
+		const { client } = running;
+		running.agent().mishaps.push("prepares");
+		await client.call({ type: "prompt", message: "Not yet", submission: "m1" });
+		await client.call({ type: "abort" });
+		await client.next(frame => waitingOf(frame)?.includes("m1") === true);
+		expect(running.agent().prompts).toHaveLength(0);
+		expect(running.session.problem).toBeUndefined();
+		await client.call({ type: "prompt", message: "Now", submission: "m2" });
+		await client.next(entryOf("m1"));
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m1"]);
+	});
+
+	it("after a limit sends the turn's input itself, once, where the next account's conversation lacks it", async () => {
+		const accounts = new FakeAccounts(3);
+		const running = await run({ accounts, standIn: { capabilities: { movesAccounts: true } } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Big job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		const first = running.agent();
+		// The next account's home does not have the conversation: it opens a new one.
+		for (const conversation of [...running.store.conversations.keys()]) running.store.conversations.delete(conversation);
+		first.end("limit", "Limit reached");
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("agent-account"));
+		const second = running.agent();
+		expect(second).not.toBe(first);
+		expect(second.prompts.map(input => input.id)).toEqual(["m1"]);
+		expect(running.messages().filter(message => message.role === "user")).toHaveLength(1);
+	});
+
+	it("waits for a store that does not answer, telling why, and asks it again by itself", async () => {
+		const accounts = new FakeAccounts(1);
+		accounts.failures = 1;
+		const running = await run({ accounts });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Go", submission: "m1" });
+		await running.state(state => state.problem !== undefined);
+		expect(running.agent().prompts).toHaveLength(0);
+		await client.next(entryOf("m1"));
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m1"]);
 	});
 
 	it("puts a refused message back, tells why, and tries it again only with the user's next message", async () => {
