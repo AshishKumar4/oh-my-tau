@@ -8,9 +8,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { agentTranscripts } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AgentKind } from "./agent";
-import { AGENT_SESSION_ENTRY } from "./session/session";
-import { typedMessage } from "./agents/claude-transcript";
+import { claudeHistory } from "./agents/claude-translate";
+import { CodexAgent } from "./agents/codex";
+import { piHistory } from "./agents/pi";
+import type { TimedEvent } from "./history";
+import { Steps } from "./session/steps";
+import { findCodex } from "./wire/codex/program";
+import { AGENT_SESSION_ENTRY, type AgentSessionRecord } from "./session/session";
+import { transcriptFile, typedMessage } from "./agents/claude-transcript";
 import { piSessionsDir } from "./wire/pi/program";
 
 /** A conversation a program keeps, to resume in its agent. */
@@ -39,6 +48,8 @@ export interface SavedSource {
 	list(limit: number, except?: ReadonlySet<string>): Promise<SavedConversation[]>;
 	/** The conversation of the program's id `id`, when it keeps one. */
 	find(id: string): Promise<SavedConversation | undefined>;
+	/** The conversation of the program's id `id` as its agent tells its turns; `after`: an earlier reading's cursor. */
+	history(id: string, cwd: string, after?: string): AsyncIterable<TimedEvent>;
 }
 
 /** How much of a conversation file's start and of its end is read to list it. */
@@ -71,10 +82,9 @@ async function modifiedAt(file: string): Promise<number | undefined> {
 	}
 }
 
-/** The newest `limit` of `files` by their time, newest first; `except`: the ids, by `idOf` a file, left out. */
+/** `files` by their time, newest first; `except`: the ids, by `idOf` a file, left out. */
 async function newest(
 	files: readonly string[],
-	limit: number,
 	except: ReadonlySet<string> = new Set(),
 	idOf: (file: string) => string = file => file,
 ): Promise<{ file: string; modified: number }[]> {
@@ -82,8 +92,24 @@ async function newest(
 	const timed = await Promise.all(kept.map(async file => ({ file, modified: await modifiedAt(file) })));
 	return timed
 		.flatMap(({ file, modified }) => (modified === undefined ? [] : [{ file, modified }]))
-		.sort((left, right) => right.modified - left.modified || left.file.localeCompare(right.file))
-		.slice(0, limit);
+		.sort((left, right) => right.modified - left.modified || left.file.localeCompare(right.file));
+}
+
+/**
+ * The first `limit` rows of `files`, newest first: each file read as it comes, `limit` at a time, until as many were
+ * rows (a file of a conversation no person began is none).
+ */
+async function rows(
+	files: readonly { file: string; modified: number }[],
+	limit: number,
+	row: (file: string, modified: number) => Promise<SavedConversation | undefined>,
+): Promise<SavedConversation[]> {
+	const found: SavedConversation[] = [];
+	for (let at = 0; at < files.length && found.length < limit; at += limit) {
+		const read = await Promise.all(files.slice(at, at + limit).map(({ file, modified }) => row(file, modified)));
+		for (const one of read) if (one && found.length < limit) found.push(one);
+	}
+	return found;
 }
 
 /** The records of a JSONL file's start and of its end, whole lines only; the same record is not read twice. */
@@ -144,9 +170,27 @@ function row(
 
 const UUID_FILE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i;
 
+/** Claude Code's ways in that no person types in: its SDK and `-p`. */
+const CLAUDE_PROGRAMMATIC: Record<string, true> = { "sdk-cli": true, "sdk-ts": true, "sdk-py": true };
+
+/**
+ * Whether a person began a Claude conversation, as Claude's own list tells it: not by `-p` or the SDK (its
+ * `entrypoint`), not a daemon's (`sessionKind`), not a session another one's tool started (its first and last
+ * messages `nestedSession`).
+ */
+function claudeByPerson(head: readonly Record<string, unknown>[], tail: readonly Record<string, unknown>[]): boolean {
+	const entrypoint = [...head, ...tail].find(record => typeof record.entrypoint === "string")?.entrypoint;
+	if (typeof entrypoint === "string" && Object.hasOwn(CLAUDE_PROGRAMMATIC, entrypoint)) return false;
+	const messages = [...head, ...tail].filter(record => "parentUuid" in record);
+	const first = messages[0];
+	if (first?.sessionKind === "daemon" || first?.sessionKind === "daemon-worker") return false;
+	return !(first?.nestedSession === true && messages.at(-1)?.nestedSession === true);
+}
+
 /** What a Claude transcript's ends tell: its id and folder, its first message, the title the user or Claude gave. */
 async function claudeRow(file: string, modified: number): Promise<SavedConversation | undefined> {
 	const { head, tail } = await ends(file);
+	if (!claudeByPerson(head, tail)) return undefined;
 	let cwd: string | undefined;
 	let created: number | undefined;
 	let first: string | undefined;
@@ -177,9 +221,7 @@ export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.hom
 					if (UUID_FILE.test(name)) files.push(path.join(projects, folder, name));
 				}
 			}
-			const chosen = await newest(files, limit, except, file => path.basename(file, ".jsonl"));
-			const rows = await Promise.all(chosen.map(({ file, modified }) => claudeRow(file, modified)));
-			return rows.flatMap(found => (found ? [found] : []));
+			return rows(await newest(files, except, file => path.basename(file, ".jsonl")), limit, claudeRow);
 		},
 		async find(id) {
 			for (const folder of await entries(projects)) {
@@ -188,6 +230,11 @@ export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.hom
 				if (modified !== undefined) return claudeRow(file, modified);
 			}
 			return undefined;
+		},
+		async *history(id, cwd, after) {
+			const file = await transcriptFile(root, cwd, id);
+			if (!file) throw new Error(`Claude Code keeps no conversation ${id}`);
+			yield* claudeHistory(file, cwd, after);
 		},
 	};
 }
@@ -219,6 +266,8 @@ async function codexRow(
 	const meta = head[0];
 	const payload = meta?.type === "session_meta" && isRecord(meta.payload) ? meta.payload : undefined;
 	if (typeof payload?.id !== "string" || typeof payload.cwd !== "string") return undefined;
+	// A thread another program ran: `codex exec`, Codex as an MCP server, a subagent of another thread.
+	if (payload.source === "exec" || payload.source === "mcp" || isRecord(payload.source)) return undefined;
 	let first: string | undefined;
 	for (const record of head) {
 		const said = isRecord(record.payload) ? record.payload : undefined;
@@ -267,9 +316,9 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 		agent: "codex",
 		async list(limit, except) {
 			const [rollouts, names] = await Promise.all([codexRollouts(root), codexNames(root)]);
-			const chosen = await newest(rollouts, limit, except, rolloutId);
-			const rows = await Promise.all(chosen.map(({ file, modified }) => codexRow(file, modified, names)));
-			return rows.flatMap(found => (found ? [found] : []));
+			return rows(await newest(rollouts, except, rolloutId), limit, (file, modified) =>
+				codexRow(file, modified, names),
+			);
 		},
 		async find(id) {
 			const file = (await codexRollouts(root)).find(rollout => rolloutId(rollout) === id);
@@ -277,6 +326,28 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 			return file === undefined || modified === undefined
 				? undefined
 				: codexRow(file, modified, await codexNames(root));
+		},
+		async *history(id, cwd, after) {
+			// Codex itself reads its thread back, through the same mapping its agent tells a running turn with.
+			const found = await findCodex();
+			if (!found.found) throw new Error(found.message);
+			const codex = await CodexAgent.start(found.path, { cwd, home: root, onEvent: () => {} });
+			try {
+				const told = await codex.history(id);
+				// A turn is read whole: the cursor is the last turn read, and a later reading goes on after it.
+				let turn = "";
+				let reached = after === undefined;
+				for (const { at, event } of told) {
+					if (event.type === "turn_start") turn = event.turn;
+					if (!reached) {
+						reached = event.type === "turn_end" && event.turn === after;
+						continue;
+					}
+					yield { at, event, cursor: turn };
+				}
+			} finally {
+				await codex.close();
+			}
 		},
 	};
 }
@@ -336,13 +407,16 @@ export function piSaved(sessions = piSessionsDir()): SavedSource {
 	return {
 		agent: "pi",
 		async list(limit, except) {
-			const chosen = await newest(await files(() => true), limit, except, piId);
-			const rows = await Promise.all(chosen.map(({ file, modified }) => piRow(file, modified)));
-			return rows.flatMap(found => (found ? [found] : []));
+			return rows(await newest(await files(() => true), except, piId), limit, piRow);
 		},
 		async find(id) {
-			const [file] = await newest(await files(name => piId(name) === id), 1);
+			const [file] = await newest(await files(name => piId(name) === id));
 			return file && piRow(file.file, file.modified);
+		},
+		async *history(id, cwd, after) {
+			const [file] = await files(name => piId(name) === id);
+			if (!file) throw new Error(`pi keeps no conversation ${id}`);
+			yield* piHistory(file, cwd, after);
 		},
 	};
 }
@@ -426,4 +500,98 @@ export async function savedConversation(
 		if (found) return found;
 	}
 	return undefined;
+}
+
+/** The entry that tells what of a program's conversation a transcript of ours holds: where a next import goes on. */
+export const AGENT_IMPORT_ENTRY = "agent-import";
+
+/** The transcript of ours of id `sessionId`, in whichever project folder of `root` it lies. */
+async function transcriptOf(root: string, sessionId: string): Promise<string | undefined> {
+	for (const folder of await entries(root)) {
+		for (const name of await entries(path.join(root, folder))) {
+			if (name.endsWith(`_${sessionId}.jsonl`)) return path.join(root, folder, name);
+		}
+	}
+	return undefined;
+}
+
+/** What the last import into a transcript read to; undefined when no import made it. */
+function lastImport(manager: SessionManager): { through?: string } | undefined {
+	const entries = manager.getEntriesView();
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry?.type !== "custom" || entry.customType !== AGENT_IMPORT_ENTRY || !isRecord(entry.data)) continue;
+		return typeof entry.data.through === "string" ? { through: entry.data.through } : {};
+	}
+	return undefined;
+}
+
+/**
+ * Makes a program's saved conversation a session of ours, to go on with in its agent: a transcript in the agent's
+ * transcripts (`agentTranscripts`) holding its past turns as the session writes an agent's turns, each at the time it
+ * happened, and the record that names the conversation, so the session opens that one. Its id is the conversation's
+ * `sessionId`. Asked again, it adds what the program kept since. The transcript is written beside and moved in
+ * whole: a cut in the middle leaves none or the one before.
+ */
+export async function importConversation(
+	saved: SavedConversation,
+	options: { root?: string; sources?: readonly SavedSource[] } = {},
+): Promise<string> {
+	const source = (options.sources ?? SOURCES()).find(candidate => candidate.agent === saved.agent);
+	if (!source) throw new Error(`Omoi reads no conversations of ${saved.agent}`);
+	const root = options.root ?? agentTranscripts(saved.agent);
+	const storage = new FileSessionStorage();
+	const existing = await transcriptOf(root, saved.sessionId);
+	const dir = existing ? path.dirname(existing) : await computeDefaultSessionDirAsync(saved.cwd, storage, root);
+	await fs.mkdir(dir, { recursive: true });
+	const stage = await fs.mkdtemp(path.join(dir, ".import-"));
+	try {
+		let manager: SessionManager;
+		let after: string | undefined;
+		if (existing) {
+			const staged = path.join(stage, path.basename(existing));
+			await fs.copyFile(existing, staged);
+			manager = await SessionManager.open(staged, stage, storage, { throwIfMissing: true });
+			const imported = lastImport(manager);
+			// A session of ours that was no import has nothing to take from the program.
+			if (!imported) {
+				await manager.close();
+				return saved.sessionId;
+			}
+			after = imported.through;
+		} else {
+			manager = SessionManager.create(saved.cwd, stage, storage, { sessionId: saved.sessionId });
+			const record: AgentSessionRecord = { agent: saved.agent, conversation: saved.id };
+			manager.appendCustomEntry(AGENT_SESSION_ENTRY, record);
+			if (saved.title) await manager.setSessionName(saved.title);
+		}
+		let time = saved.created;
+		let through = after;
+		const steps = new Steps(
+			{ append: message => manager.appendMessage(message), emit: () => {}, streaming: () => {} },
+			() => ({ provider: saved.agent, model: saved.agent }),
+			() => time,
+		);
+		for await (const { at, event, cursor } of source.history(saved.id, saved.cwd, after)) {
+			time = at;
+			steps.write(event);
+			through = cursor;
+		}
+		if (existing && through === after) {
+			await manager.close();
+			return saved.sessionId;
+		}
+		manager.appendCustomEntry(AGENT_IMPORT_ENTRY, {
+			conversation: saved.id,
+			...(through !== undefined && { through }),
+		});
+		await manager.flush();
+		const file = manager.getSessionFile();
+		await manager.close();
+		if (!file) throw new Error("The imported conversation was not written");
+		await fs.rename(file, existing ?? path.join(dir, path.basename(file)));
+		return saved.sessionId;
+	} finally {
+		await fs.rm(stage, { recursive: true, force: true });
+	}
 }

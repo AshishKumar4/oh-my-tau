@@ -4,20 +4,26 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentEvent } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	AGENT_IMPORT_ENTRY,
 	claudeSaved,
 	codexSaved,
 	conversationsOfOurs,
+	importConversation,
 	piSaved,
+	type SavedSource,
 	savedConversation,
 	savedConversations,
 } from "../src/saved";
 import { standinProgram } from "./standins/launch";
 
-const ASK = { mode: { approval: "ask" as const, plan: false } };
+const YOLO = { mode: { approval: "yolo" as const, plan: false } };
 
 /** Runs Claude Code's stand-in on the config folder `home` until its turn for `text` ends. */
 async function claudeTurn(dir: TempDir, home: string, conversation: string | undefined, text: string) {
+	// Claude Code's own sign-in, as the stand-in keeps it.
+	await Bun.write(path.join(home, "standin-account"), "ada@example.com");
 	const ended = Promise.withResolvers<void>();
 	const inputs: string[] = [];
 	const agent = await claudeAgent(
@@ -30,7 +36,8 @@ async function claudeTurn(dir: TempDir, home: string, conversation: string | und
 		},
 		await standinProgram(dir.path(), "claude"),
 	);
-	const opened = await agent.open(conversation, ASK);
+	// Its calls run without asking: nobody answers here.
+	const opened = await agent.open(conversation, YOLO);
 	for (const input of opened.inputs ?? []) inputs.push(input.text);
 	await agent.prompt({ id: crypto.randomUUID(), text });
 	await ended.promise;
@@ -133,6 +140,40 @@ describe("conversations the programs keep", () => {
 			title: "Speed up the build",
 		});
 
+		// Only what a person began: Codex's exec, MCP and subagent threads and Claude's -p, SDK and nested runs are left
+		// out, however new; the limit is filled with older ones.
+		const ran = async (source: unknown, at: number) => {
+			const id = crypto.randomUUID();
+			const file = path.join(codex, "sessions", "2026", "01", "02", `rollout-2026-01-02T00-00-00-${id}.jsonl`);
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			await Bun.write(
+				file,
+				`${JSON.stringify({ type: "session_meta", payload: { id, cwd: "/work/api", source } })}\n`,
+			);
+			await fs.utimes(file, new Date(at), new Date(at));
+		};
+		await ran("exec", 9000);
+		await ran("mcp", 9001);
+		await ran({ subagent: "review" }, 9002);
+		expect((await codexSaved(codex).list(1)).map(saved => saved.id)).toEqual([thread]);
+		const claudeRoot = dir.join("claude");
+		const project = path.join(claudeRoot, "projects", "-work-web");
+		await fs.mkdir(project, { recursive: true });
+		const claudeFile = async (fields: Record<string, unknown>, at: number) => {
+			const id = crypto.randomUUID();
+			const record = { type: "user", uuid: crypto.randomUUID(), parentUuid: null, cwd: "/work/web", ...fields };
+			const file = path.join(project, `${id}.jsonl`);
+			await Bun.write(file, `${JSON.stringify({ ...record, message: { role: "user", content: "hi" } })}\n`);
+			await fs.utimes(file, new Date(at), new Date(at));
+			return id;
+		};
+		const typed = await claudeFile({ entrypoint: "cli" }, 1000);
+		await claudeFile({ entrypoint: "sdk-cli" }, 5000);
+		await claudeFile({ entrypoint: "sdk-ts" }, 5001);
+		await claudeFile({ entrypoint: "cli", sessionKind: "daemon" }, 5002);
+		await claudeFile({ entrypoint: "cli", userType: "external", nestedSession: true }, 5003);
+		expect((await claudeSaved(claudeRoot).list(1)).map(saved => saved.id)).toEqual([typed]);
+
 		// A session of ours that went on with p2, and one that imported p1: neither is offered again.
 		const transcripts = dir.join("ours");
 		await fs.mkdir(path.join(transcripts, "--work-app--"), { recursive: true });
@@ -156,5 +197,158 @@ describe("conversations the programs keep", () => {
 				saved => saved.id,
 			),
 		).toEqual([]);
+	});
+
+	it("makes a Claude conversation a session of ours with its past turns as the session writes them, and adds what came after", async () => {
+		await using dir = await TempDir.create("@saved-");
+		const home = dir.join("claude-home");
+		await fs.mkdir(home, { recursive: true });
+		await Bun.write(dir.join("a.txt"), "one\n");
+		await claudeTurn(dir, home, undefined, "work");
+		const [row] = await claudeSaved(home).list(10);
+		if (!row) throw new Error("No conversation listed");
+		const root = dir.join("ours");
+		const sources = [claudeSaved(home)];
+		expect(await importConversation(row, { root, sources })).toBe(row.sessionId);
+
+		const read = async () => {
+			const [file] = await Array.fromAsync(new Bun.Glob(`*/*_${row.sessionId}.jsonl`).scan(root));
+			if (!file) throw new Error("No transcript");
+			const manager = await SessionManager.open(path.join(root, file), path.dirname(path.join(root, file)));
+			const entries = manager.getEntries();
+			await manager.close();
+			return { file: path.join(root, file), entries };
+		};
+		const first = await read();
+		const kinds = first.entries.map(entry =>
+			entry.type === "message" ? `${entry.message.role}` : entry.type === "custom" ? entry.customType : entry.type,
+		);
+		expect(kinds[0]).toBe("agent-session");
+		expect(kinds.at(-1)).toBe(AGENT_IMPORT_ENTRY);
+		const record = first.entries.find(entry => entry.type === "custom" && entry.customType === "agent-session");
+		expect(record?.type === "custom" && record.data).toEqual({ agent: "claude", conversation: row.id });
+		const messages = first.entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		// The user's message at the time Claude kept it.
+		expect(messages[0]).toMatchObject({ role: "user", content: "work" });
+		const calls = messages.flatMap(message =>
+			message.role === "assistant"
+				? message.content.flatMap(block => (block.type === "toolCall" ? [block.name] : []))
+				: [],
+		);
+		expect(calls).toEqual(["bash", "edit"]);
+		const edited = messages.find(message => message.role === "toolResult" && message.toolName === "edit");
+		expect(edited?.role === "toolResult" && edited.details).toMatchObject({ perFileResults: [{ path: "a.txt" }] });
+		expect(await Array.fromAsync(new Bun.Glob("*/.import-*").scan({ cwd: root, onlyFiles: false }))).toEqual([]);
+
+		// What came after is added, nothing twice; asked with nothing new, the transcript stays as it is.
+		await claudeTurn(dir, home, row.id, "go on");
+		expect(await importConversation(row, { root, sources })).toBe(row.sessionId);
+		const second = await read();
+		const typed = second.entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+		);
+		expect(typed).toEqual(["work", "go on"]);
+		const before = await Bun.file(second.file).text();
+		await importConversation(row, { root, sources });
+		expect(await Bun.file(second.file).text()).toBe(before);
+
+		// A reading cut in the middle leaves the transcript as it was.
+		await claudeTurn(dir, home, row.id, "more");
+		const broken: SavedSource = {
+			...sources[0]!,
+			async *history(id, cwd, after) {
+				for await (const told of sources[0]!.history(id, cwd, after)) {
+					yield told;
+					throw new Error("cut");
+				}
+			},
+		};
+		await expect(importConversation(row, { root, sources: [broken] })).rejects.toThrow("cut");
+		expect(await Bun.file(second.file).text()).toBe(before);
+		expect(await Array.fromAsync(new Bun.Glob("*/.import-*").scan({ cwd: root, onlyFiles: false }))).toEqual([]);
+	});
+
+	it("makes a pi conversation a session of ours: its pictures, its calls on omp's cards, its edits", async () => {
+		await using dir = await TempDir.create("@saved-");
+		const sessions = dir.join("pi-sessions");
+		const folder = path.join(sessions, "--work-app--");
+		await fs.mkdir(folder, { recursive: true });
+		const id = crypto.randomUUID();
+		const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+		const lines = [
+			{ type: "session", version: 3, id, timestamp: at(0), cwd: "/work/app" },
+			{
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: at(1),
+				message: {
+					role: "user",
+					content: [
+						{ type: "text", text: "fix a.txt" },
+						{ type: "image", data: "aGk=", mimeType: "image/png" },
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "a1",
+				parentId: "u1",
+				timestamp: at(2),
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: "Editing." },
+						{ type: "toolCall", id: "c1", name: "edit", arguments: { path: "/work/app/a.txt" } },
+					],
+					stopReason: "toolUse",
+				},
+			},
+			{
+				type: "message",
+				id: "r1",
+				parentId: "a1",
+				timestamp: at(3),
+				message: {
+					role: "toolResult",
+					toolCallId: "c1",
+					toolName: "edit",
+					content: [{ type: "text", text: "Edited" }],
+					details: { patch: "--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-one\n+two\n" },
+					isError: false,
+				},
+			},
+			{
+				type: "message",
+				id: "a2",
+				parentId: "r1",
+				timestamp: at(4),
+				message: { role: "assistant", content: [{ type: "text", text: "Done." }], stopReason: "stop" },
+			},
+		];
+		await Bun.write(
+			path.join(folder, `${at(0).replace(/[:.]/g, "-")}_${id}.jsonl`),
+			`${lines.map(line => JSON.stringify(line)).join("\n")}\n`,
+		);
+		const [row] = await piSaved(sessions).list(10);
+		if (!row) throw new Error("No conversation listed");
+		const root = dir.join("ours");
+		await importConversation(row, { root, sources: [piSaved(sessions)] });
+		const [file] = await Array.fromAsync(new Bun.Glob(`*/*_${id}.jsonl`).scan(root));
+		if (!file) throw new Error("No transcript");
+		const manager = await SessionManager.open(path.join(root, file), path.dirname(path.join(root, file)));
+		const messages = manager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		await manager.close();
+		expect(messages[0]).toMatchObject({
+			role: "user",
+			content: [
+				{ type: "text", text: "fix a.txt" },
+				{ type: "image", data: "aGk=", mimeType: "image/png" },
+			],
+			timestamp: Date.parse(at(1)),
+		});
+		const edit = messages.find(message => message.role === "toolResult");
+		expect(edit).toMatchObject({ toolName: "edit", details: { perFileResults: [{ path: "a.txt" }] } });
+		expect(messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "Done." }] });
 	});
 });

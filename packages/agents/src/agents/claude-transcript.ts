@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { isEnoent, isRecord, readLines } from "@oh-my-pi/pi-utils";
 
 /** The texts Claude Code writes as a user entry when a turn is stopped; no one typed them. */
-const INTERRUPT_MARKERS: Record<string, true> = {
+export const INTERRUPT_MARKERS: Record<string, true> = {
 	"[Request interrupted by user]": true,
 	"[Request interrupted by user for tool use]": true,
 };
@@ -31,7 +31,7 @@ function projectFolder(cwd: string): string {
 }
 
 /** The conversation's file, in its project's folder or, when Claude named that folder otherwise, in another. */
-async function transcriptFile(configDir: string, cwd: string, id: string): Promise<string | undefined> {
+export async function transcriptFile(configDir: string, cwd: string, id: string): Promise<string | undefined> {
 	const projects = path.join(configDir, "projects");
 	const expected = path.join(projects, projectFolder(cwd), `${id}.jsonl`);
 	if (await Bun.file(expected).exists()) return expected;

@@ -4,9 +4,13 @@
  * through this one translation.
  */
 import { type } from "@oh-my-pi/omptype";
-import type { AgentEvent, AgentToolCall, FileChange, TodoItem } from "../agent";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { AgentEvent, AgentToolCall, FileChange, TodoItem, TurnEndReason } from "../agent";
 import { sessionPath, unifiedDiff } from "../diff";
 import { textBlock, thinkingBlock, toolResultBlock, toolUseBlock } from "../wire/claude/protocol";
+import { branchOf, jsonRecords, type TimedEvent } from "../history";
+import { INTERRUPT_MARKERS, typedMessage } from "./claude-transcript";
 
 // Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
 const bashInput = type({ command: "string" });
@@ -235,5 +239,76 @@ export class ClaudeTranslator {
 	/** A turn ended: its calls that did not end never will. */
 	endTurn(): void {
 		this.#calls.clear();
+	}
+}
+
+const imageBlock = type({ type: "'image'", source: { data: "string", media_type: "string" } });
+
+function pictures(record: Record<string, unknown>): ImageContent[] {
+	const content = isRecord(record.message) ? record.message.content : undefined;
+	if (!Array.isArray(content)) return [];
+	return content.flatMap(block => {
+		const image = imageBlock(block);
+		return image instanceof type.errors
+			? []
+			: [{ type: "image" as const, data: image.source.data, mimeType: image.source.media_type }];
+	});
+}
+
+/**
+ * Claude Code's saved conversation (its transcript file), as the live agent tells its turns: the current branch in
+ * the order Claude wrote it, each event at its record's time. `after`: the record a reading before went to; only what
+ * comes after it. The file is read twice, the second time along the branch only; only its records' ids stay in memory.
+ */
+export async function* claudeHistory(file: string, cwd: string, after?: string): AsyncGenerator<TimedEvent> {
+	const branch = await branchOf(file, record =>
+		typeof record.uuid === "string" && record.isSidechain !== true
+			? { id: record.uuid, parent: typeof record.parentUuid === "string" ? record.parentUuid : undefined }
+			: undefined,
+	);
+	if (after !== undefined && !branch.has(after)) {
+		throw new Error("Claude Code's conversation went back before what Omoi took of it");
+	}
+	let told: TimedEvent[] = [];
+	let time = 0;
+	let cursor = after ?? "";
+	const translator = new ClaudeTranslator(cwd, event => told.push({ at: time, event, cursor }));
+	let turn: { id: string; reason: TurnEndReason } | undefined;
+	let reached = after === undefined;
+	for await (const record of jsonRecords(file)) {
+		if (typeof record.uuid !== "string" || !branch.has(record.uuid)) continue;
+		if (!reached) {
+			reached = record.uuid === after;
+			continue;
+		}
+		cursor = record.uuid;
+		const recorded = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
+		if (!Number.isNaN(recorded)) time = recorded;
+		const typed = typedMessage(record);
+		if (typed) {
+			if (turn) told.push({ at: time, event: { type: "turn_end", turn: turn.id, reason: turn.reason }, cursor });
+			turn = { id: record.uuid, reason: "done" };
+			const images = pictures(record);
+			told.push({ at: time, event: { type: "turn_start", turn: turn.id }, cursor });
+			told.push({
+				at: time,
+				event: { type: "user_message", text: typed.text, ...(images.length > 0 && { images }) },
+				cursor,
+			});
+		} else if (record.type === "assistant" && isRecord(record.message) && Array.isArray(record.message.content)) {
+			translator.blocks(record.message.content, undefined, false);
+		} else if (record.type === "user" && isRecord(record.message)) {
+			const { content } = record.message;
+			const marker = typeof content === "string" ? content : Array.isArray(content) ? textOf(content) : "";
+			// Claude writes its words for a stopped turn as the user's.
+			if (turn && Object.hasOwn(INTERRUPT_MARKERS, marker)) turn.reason = "stopped";
+			else translator.results(content, record.toolUseResult, undefined);
+		}
+		yield* told;
+		told = [];
+	}
+	if (turn) {
+		translator.endTurn();
+		yield { at: time, event: { type: "turn_end", turn: turn.id, reason: turn.reason }, cursor };
 	}
 }
