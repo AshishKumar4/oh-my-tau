@@ -7,11 +7,11 @@
 
 Omoi (思い, Japanese for a thought or a feeling) is one place for your coding agents and terminals. They run on your own computers. You reach all of them from [the terminal](docs/home.md), [the Mac and the iPhone](https://github.com/AshishKumar4/omoi-ios), and [Linux](apps/linux).
 
-A session runs the coding agent that comes with Omoi, OMP. I build it on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps the tools and integrations of Oh My Pi and changes how supported models receive instructions and delegate work.
+The coding agent in your sessions is Omoi Agent. Its command is `omp`. I build it on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps the tools and integrations of Oh My Pi and changes how supported models receive instructions and delegate work.
 
 ## What is different, and why?
 
-I want supported models to feel at home in OMP. The Claude Code, Codex and Gemini CLI profiles load locally recorded client prompts and present familiar tool names and schemas. OMP executes these tools. Its tools with no native counterpart remain available.
+I want supported models to feel at home in Omoi Agent. The Claude Code, Codex and Gemini CLI profiles load locally recorded client prompts and present familiar tool names and schemas. Omoi Agent executes these tools. Its tools with no native counterpart remain available.
 
 The goal is to reduce interface differences, not to reproduce the original clients. Conversation forks and Fusion mode extend how agents share context and divide work. These changes do not guarantee identical behavior or cost savings. Provider subscriptions and usage limits still apply.
 
@@ -21,7 +21,7 @@ The goal is to reduce interface differences, not to reproduce the original clien
 curl -fsSL https://raw.githubusercontent.com/AshishKumar4/omoi/main/scripts/install.sh | bash
 ```
 
-The installer builds OMP from source and puts `omoi` and `omp` on your PATH. They are the same program. It:
+The installer builds Omoi Agent from source and puts `omoi` and `omp` on your PATH. They are the same program. It:
 
 1. Checks for Bun and Rust and offers to install the ones you lack.
 2. Keeps the source in `~/.omp/src/oh-my-pi`.
@@ -42,7 +42,7 @@ Or type `omoi` for [Home](docs/home.md): every session and terminal of your PC o
 
 <img alt="Omoi Home: a sidebar with every session by what it needs, beside the window of the selected one and the question it asks" src="assets/omoi-home.png">
 
-Inside OMP, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:
+Inside Omoi Agent, use `/login` to connect a provider and `/model` to choose a model. Or choose the model when you start:
 
 ```sh
 omp --model openai-codex/gpt-6-astra
@@ -72,7 +72,7 @@ See [profile/README.md](profile/README.md) for what it contains.
 
 ## Gemini through Antigravity CLI (agy)
 
-agy is Google's Antigravity CLI. OMP runs it as an agent on your own Google sign-in, so models such as Gemini 4 Neon work inside OMP.
+agy is Google's Antigravity CLI. Omoi Agent runs it as an agent on your own Google sign-in, so models such as Gemini 4 Neon work inside Omoi Agent.
 
 Set it up once:
 
@@ -83,8 +83,8 @@ Set it up once:
    ```
 
 2. Run `agy`, sign in with Google, then quit agy.
-3. Enable agy in OMP: run `omp login antigravity-cli`, or `/login` inside OMP.
-4. Start OMP on an agy model:
+3. Enable agy in Omoi Agent: run `omp login antigravity-cli`, or `/login` inside Omoi Agent.
+4. Start Omoi Agent on an agy model:
 
    ```sh
    omp --model antigravity-cli/gemini-4-neon
@@ -92,19 +92,19 @@ Set it up once:
 
    `omp models antigravity-cli` lists every model agy offers.
 
-The installer does steps 1 and 3 for you when you answer yes, or with `--agy`. The sign-in in step 2 is yours alone: OMP never signs in for you and never reads agy's credentials.
+The installer does steps 1 and 3 for you when you answer yes, or with `--agy`. The sign-in in step 2 is yours alone: Omoi Agent never signs in for you and never reads agy's credentials.
 
-### How OMP works with agy
+### How Omoi Agent works with agy
 
-agy is the agent. It keeps its own prompt and runs its own file, shell, search and web tools; OMP shows those calls with its own tool cards. OMP offers its other tools (subagents, memory, IRC and the like) to agy over MCP, including `read`, `write` and `grep`, which open, message and search OMP's own links such as `history://` and `agent://`. OMP answers agy's permission requests from the session's tools, so a session without write or shell tools keeps agy from writing or running commands too. agy reads your project's `AGENTS.md` itself. OMP adds a short note to agy's system prompt, through the extension agy offers for it, so agy waits for events instead of polling and starts subagents with OMP's `task` tool.
+agy is the agent. It keeps its own prompt and runs its own file, shell, search and web tools; Omoi Agent shows those calls with its own tool cards. Omoi Agent offers its other tools (subagents, memory, IRC and the like) to agy over MCP, including `read`, `write` and `grep`, which open, message and search Omoi Agent's own links such as `history://` and `agent://`. Omoi Agent answers agy's permission requests from the session's tools, so a session without write or shell tools keeps agy from writing or running commands too. agy reads your project's `AGENTS.md` itself. Omoi Agent adds a short note to agy's system prompt, through the extension agy offers for it, so agy waits for events instead of polling and starts subagents with Omoi Agent's `task` tool.
 
-Messages you send while agy works reach it between two of its own model calls, and so do advisor notes and finished jobs. agy's questions open OMP's question form. OMP continues agy's saved conversation, also after a restart or a failed turn. When you return to agy after another model's turns, or after OMP compacted the session, agy keeps its conversation and first reads an update of what it missed. agy starts a new conversation, with a short handoff of the earlier text, only when it has none yet or when you rewind past its last turn; a first switch with long history compacts first.
+Messages you send while agy works reach it between two of its own model calls, and so do advisor notes and finished jobs. agy's questions open Omoi Agent's question form. Omoi Agent continues agy's saved conversation, also after a restart or a failed turn. When you return to agy after another model's turns, or after Omoi Agent compacted the session, agy keeps its conversation and first reads an update of what it missed. agy starts a new conversation, with a short handoff of the earlier text, only when it has none yet or when you rewind past its last turn; a first switch with long history compacts first.
 
-agy runs in its normal home (`~/.gemini/antigravity-cli`). OMP prefers the `agy` on your `PATH` and otherwise downloads Google's release itself. Enabling agy stores a marker row in OMP, never a credential; a hold on that row keeps OMP from starting agy. OMP's agy sessions share the home with your own: OMP writes nothing into agy's config, leaves every conversation in agy's store, and changes no agy settings. OMP starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless you set that variable yourself.
+agy runs in its normal home (`~/.gemini/antigravity-cli`). Omoi Agent prefers the `agy` on your `PATH` and otherwise downloads Google's release itself. Enabling agy stores a marker row in Omoi Agent, never a credential; a hold on that row keeps Omoi Agent from starting agy. Omoi Agent's agy sessions share the home with your own: Omoi Agent writes nothing into agy's config, leaves every conversation in agy's store, and changes no agy settings. Omoi Agent starts agy with `AGY_CLI_AUTO_COMPACT_OVERRIDE=90%` unless you set that variable yourself.
 
 ## Profiles and forks
 
-The installer records each client's system prompt from the clients installed on your machine; the prompts are not bundled in this repository. Sign in to Claude Code or Codex first. Gemini CLI needs no sign-in: the installer records it in API-key mode against a local gateway that answers for it, so the recording never reaches Google. Recording needs Python 3. Without a capture, the Claude Code and Codex profiles keep their tool adaptations but use OMP's prompt, and Gemini models stay native.
+The installer records each client's system prompt from the clients installed on your machine; the prompts are not bundled in this repository. Sign in to Claude Code or Codex first. Gemini CLI needs no sign-in: the installer records it in API-key mode against a local gateway that answers for it, so the recording never reaches Google. Recording needs Python 3. Without a capture, the Claude Code and Codex profiles keep their tool adaptations but use Omoi Agent's prompt, and Gemini models stay native.
 
 `harness.mode` accepts `auto` (the default), `native`, `claude-code`, `codex`, `gemini-cli`, or `pi`. Each session, including each subagent, resolves `auto` from its own active model:
 
@@ -115,7 +115,7 @@ The installer records each client's system prompt from the clients installed on 
 
 Use `native` to disable profile prompts and tool adaptations. The other explicit values force that profile on the selected model. The `pi` profile uses a bundled prompt.
 
-Under `gemini-cli`, OMP's tools answer to Gemini CLI's names: `run_shell_command`, `read_file`, `write_file`, `replace`, `glob`, `search_file_content`, `google_web_search`, `write_todos`, and `save_memory`. `list_directory` and `web_fetch` read through `read`; `web_fetch` fetches the first URL in its prompt. Gemini CLI's `codebase_investigator` has no OMP counterpart and is not offered. Requests keep each provider's own client headers. Profiles do not promise the original clients' behavior or request settings. `wait` stays available in Claude Code mode; captures that declare `TaskOutput` present it under that name.
+Under `gemini-cli`, Omoi Agent's tools answer to Gemini CLI's names: `run_shell_command`, `read_file`, `write_file`, `replace`, `glob`, `search_file_content`, `google_web_search`, `write_todos`, and `save_memory`. `list_directory` and `web_fetch` read through `read`; `web_fetch` fetches the first URL in its prompt. Gemini CLI's `codebase_investigator` has no Omoi Agent counterpart and is not offered. Requests keep each provider's own client headers. Profiles do not promise the original clients' behavior or request settings. `wait` stays available in Claude Code mode; captures that declare `TaskOutput` present it under that name.
 
 When a capture is served, Claude Code request headers use its client version. `PI_AI_CLAUDE_CODE_VERSION` overrides it.
 
@@ -143,7 +143,7 @@ Background `bash` and `eval` commands, whether started in the background or move
 
 Fusion mode is inspired by Devin Fusion. A lead agent plans and reviews the work; a persistent sidekick implements and verifies it. The default sidekick is Devin's SWE-2: connect Devin with `/login devin` or `DEVIN_API_KEY`.
 
-Inside OMP:
+Inside Omoi Agent:
 
 ```text
 /fusion on
@@ -173,7 +173,7 @@ Set `OMP_HARNESS_CACHE_DIR` to choose a different local profile cache. The defau
 - `tools.disabled` lists built-in tools to exclude from every session and profile. Use native names such as `glob` or `grep`, not profile names.
 - `skills.enableManagedUser` controls the managed auto-learn skill source independently of other sources. It defaults to `true`; set it in `config.yml` to hide managed skills. See [skills](docs/skills.md).
 - The model hub's Roles view lists enabled agents for each role. A custom role with no agents and outside the quick-switch cycle shows `no agents`. Selecting it explains how to assign an agent to it.
-- When you save a non-default role assignment, OMP warns if a higher settings layer still overrides it.
+- When you save a non-default role assignment, Omoi Agent warns if a higher settings layer still overrides it.
 
 `task.agentModelOverrides` accepts `@ROLE` aliases. For example, put this in `~/.omp/agent/config.yml` to run `reviewer` on a custom `review` role:
 
@@ -201,7 +201,7 @@ Hindsight and Mnemopi replay saved memory recall on resume instead of recalling 
 
 Codex code mode renders base64 `data:` URLs passed to `image(...)` as image content rather than JSON text.
 
-For OMP's other features and settings, see the [upstream documentation](https://github.com/can1357/oh-my-pi#readme).
+For Omoi Agent's other features and settings, see the [upstream documentation](https://github.com/can1357/oh-my-pi#readme).
 
 ## Credits and license
 
