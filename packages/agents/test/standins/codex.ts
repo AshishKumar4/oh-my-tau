@@ -7,7 +7,8 @@
  * `ask` (a question for the user), `wait` (holds until a steer or an interrupt), `limit` (the account's limit),
  * `helper` (one of Codex's own agents), `flaky` (two retries before it answers), `fast` (the turn ends before its start is answered), anything else (one line of
  * text). Otherwise a start is answered before the turn's first notification. `codex --version` tells its version.
- * While `$CODEX_HOME/standin-resume-fails` is there, it cannot read a thread it has.
+ * While `$CODEX_HOME/standin-resume-fails` is there, it cannot read a thread it has. `crash` prints its key outside any
+ * frame and on stderr, and exits.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -70,6 +71,9 @@ const record = (value: unknown) => {
 	fs.appendFileSync(path.join(home, "standin.log"), `${JSON.stringify(value)}\n`);
 };
 
+// Which variables it was started with, by name: the test reads whose sign-ins reached it.
+record({ environment: Object.keys(process.env).sort() });
+
 const write = (frame: object) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 const notify = (method: string, params: object) => write({ method, params });
 let nextRequest = 0;
@@ -128,6 +132,12 @@ async function play(thread: string, turn: string, text: string) {
 	const [first, ...rest] = text.trim().split(/\s+/);
 	const never = threads.get(thread)?.approvalPolicy === "never";
 	switch (first) {
+		case "crash":
+			// It prints its own key where nobody reads it as a frame, and dies.
+			process.stdout.write(`not a frame: ${process.env.CODEX_API_KEY}\n`);
+			process.stderr.write(`fatal: ${process.env.CODEX_API_KEY}\n`);
+			process.exit(3);
+			break;
 		case "run": {
 			const command = rest.join(" ") || "ls";
 			const id = `cmd-${crypto.randomUUID().slice(0, 8)}`;
