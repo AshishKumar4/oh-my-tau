@@ -2915,6 +2915,12 @@ describe("steering a running agy turn", () => {
 			undefined,
 		],
 		[
+			"a late tool result of another fork's with the words of its own last message, which was lost",
+			["set it up", "job 7 finished"],
+			[["set it up"], lateResult],
+			undefined,
+		],
+		[
 			"a late tool result it was sent itself, and not the last words sent after it",
 			["set it up", "hello"],
 			[["set it up"], lateResult],

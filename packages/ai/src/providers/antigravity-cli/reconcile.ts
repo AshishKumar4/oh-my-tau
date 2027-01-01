@@ -924,8 +924,11 @@ export function savedCopy(
 	if (newestSent && blockDigest(newestSent.text) === sent.last && newestSent.index === newest) {
 		return { received: end, unsaved };
 	}
-	// What was sent last stands after the input matched: OMP wrote it beside the input, or has rewritten the message since.
-	const lastAt = replayed.findIndex((text, index) => index >= end && blockDigest(text) === sent.last);
+	// What was sent last stands after the input matched: OMP has rewritten the message since. In a section of OMP's own
+	// the same words are a tool's, not the user's.
+	const lastAt = replayed.findIndex(
+		(text, index) => index >= end && !beside[index] && blockDigest(text) === sent.last,
+	);
 	if (lastAt >= 0) return { received: lastAt + 1, unsaved: [] };
 	// It is not in the copy, so the conversation got nothing after it. Only sections counted before the lost input can
 	// stand there: anything else is another fork's, be it a continue prompt or the words of this session's next input.
