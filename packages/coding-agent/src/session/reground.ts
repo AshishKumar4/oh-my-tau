@@ -15,8 +15,8 @@ import { REGROUND_MESSAGE_TYPE } from "./transcript/messages";
 import { blockAnswers, MESSAGE_SHARE, UserWordsCollector } from "./user-words";
 
 /** The most tokens what a reground brings may take, and its share of the model's window. */
-const REGROUND_TOKENS = 30_000;
-const REGROUND_WINDOW_SHARE = 0.03;
+const REGROUND_TOKENS = 50_000;
+const REGROUND_WINDOW_SHARE = 0.05;
 
 /** What `/reground` was asked for: a time frame, and the user's own word on what to look at. */
 export interface RegroundRequest {

@@ -146,7 +146,7 @@ describe("/reground", () => {
 	});
 
 	it("reads a time frame, names what did not fit by its link, and keeps the user's word on what to look at", async () => {
-		// 3% of a 100k window: 3,000 tokens.
+		// 5% of a 100k window: 5,000 tokens.
 		const model = pinnedModel("anthropic", "claude-opus-5-5", 100_000);
 		const manager = SessionManager.inMemory();
 		conversation(manager, [
@@ -172,7 +172,7 @@ describe("/reground", () => {
 		expect(request).not.toContain("OLD-RULE");
 		expect(request).toMatch(/conversation\?until=\d{4}-\d\d-\d\dT/);
 		expect(output.join("\n")).toContain("Regrounding on");
-		expect(session.agent.tokenizer.countTokens(request)).toBeLessThan(4_000);
+		expect(session.agent.tokenizer.countTokens(request)).toBeLessThan(6_000);
 
 		await reground(session, "since monday");
 		await reground(session, "check the release notes against my rules");
