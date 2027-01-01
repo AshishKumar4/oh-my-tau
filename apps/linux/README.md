@@ -11,7 +11,7 @@ It is the desktop sibling of Home in the terminal and of the iPhone app: the sam
 - A session opens as a conversation drawn by the app: Markdown with colored code, the reply as it is written, and the work folded into lines that open.
 - A question is answered with one click, or by typing its number and Enter. One that asks for more opens as a form.
 - What you write is kept on disk until the computer has it. After a lost connection it goes out once, or the app asks you.
-- Select text in a reply and comment on it; the comments go out together as one message.
+- Select text in a reply and comment on it; the comments go out together as one message. Or pin it for the agents, where the session's omp has `/keep`: it stays word for word before the agent and all its subagents, and what is pinned shows above the message field, each whole on a click, to unpin.
 - Paste a picture, as a screenshot, into the message; it goes with it.
 - A terminal opens as the whole tmux window, every pane where tmux puts it. Your tmux prefix works as in Home: after a moment it shows your keys; new and numbered windows, splits, next pane, rename and close work, and every other key of your table runs in tmux on the pane.
 - A session that runs in tmux shows its terminal instead of its conversation, and back, with one key.

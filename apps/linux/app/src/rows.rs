@@ -34,6 +34,10 @@ pub struct RowContext {
 	pub toggle_turn: Rc<dyn Fn(&str)>,
 	/// The text of a reply or prompt that was selected, for a note, and what kind of text it is.
 	pub comment: Rc<dyn Fn(&gtk::Label, &'static str)>,
+	/// What is selected in a label goes to the agents as a pin (`/keep`).
+	pub pin: Rc<dyn Fn(&gtk::Label)>,
+	/// Enabled while the session pins: an omp that has `/keep`. Each label's own way to pin follows it.
+	pub pins: gtk::gio::SimpleAction,
 }
 
 impl RowContext {
@@ -91,6 +95,10 @@ const SELECTED: std::time::Duration = std::time::Duration::from_millis(250);
 fn with_notes(label: &gtk::Label, kind: &'static str, context: &RowContext) {
 	let menu = gtk::gio::Menu::new();
 	menu.append(Some("Comment on the selection…"), Some("row.comment"));
+	// Only where the session has `/keep`.
+	let pin = gtk::gio::MenuItem::new(Some("Pin for the Agents"), Some("row.pin"));
+	pin.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+	menu.append_item(&pin);
 	label.set_extra_menu(Some(&menu));
 	let group = gtk::gio::SimpleActionGroup::new();
 	let action = gtk::gio::SimpleAction::new("comment", None);
@@ -99,6 +107,15 @@ fn with_notes(label: &gtk::Label, kind: &'static str, context: &RowContext) {
 	action.connect_activate(move |_, _| {
 		if let Some(label) = target.upgrade() {
 			comment(&label, kind);
+		}
+	});
+	group.add_action(&action);
+	let action = gtk::gio::SimpleAction::new("pin", None);
+	context.pins.bind_property("enabled", &action, "enabled").sync_create().build();
+	let (pin, target) = (context.pin.clone(), label.downgrade());
+	action.connect_activate(move |_, _| {
+		if let Some(label) = target.upgrade() {
+			pin(&label);
 		}
 	});
 	group.add_action(&action);

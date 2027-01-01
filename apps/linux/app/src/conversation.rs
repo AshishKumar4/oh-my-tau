@@ -16,7 +16,7 @@ use omoi_core::note::{self, Note};
 use omoi_core::question::{Number, Question, number};
 use omoi_core::rows::Row;
 use omoi_core::step::Kind;
-use omp_rpc::FollowWaitingKind;
+use omp_rpc::{FollowPin, FollowWaitingKind};
 
 use crate::chat::{Chat, ChatChange};
 use crate::computer::{Change, Computer, State};
@@ -83,6 +83,13 @@ pub struct ConversationView {
 	draft_key: RefCell<String>,
 	notes_tray: gtk::Box,
 	notes_label: gtk::Label,
+	/// What the user pinned for the agents, one click away, and the pins it shows with whether they could be unpinned.
+	pins_button: gtk::MenuButton,
+	pins_shown: RefCell<Option<Vec<FollowPin>>>,
+	/// Their Unpin buttons, in their order.
+	unpins: RefCell<Vec<gtk::Button>>,
+	/// Enabled while the session pins (`/keep`): the selection's menus offer it then.
+	can_pin: gio::SimpleAction,
 	images_tray: gtk::Box,
 	/// What an empty conversation shows.
 	fresh: gtk::Box,
@@ -135,9 +142,11 @@ impl ConversationView {
 		let notes_tray = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).css_classes(["notes-tray"]).visible(false).build();
 		notes_tray.append(&notes_label);
 		let images_tray = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).css_classes(["images-tray"]).visible(false).build();
+		let pins_button = gtk::MenuButton::builder().css_classes(["flat", "pins-button"]).halign(gtk::Align::Start).tooltip_text("What the agents keep word for word").popover(&gtk::Popover::new()).visible(false).build();
 		let question = adw::Bin::new();
 		let writing = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).margin_start(18).margin_end(18).margin_top(6).margin_bottom(16).build();
 		writing.append(&question);
+		writing.append(&pins_button);
 		writing.append(&notes_tray);
 		writing.append(&images_tray);
 		writing.append(&bar);
@@ -183,6 +192,10 @@ impl ConversationView {
 			draft_key: RefCell::new(String::new()),
 			notes_tray,
 			notes_label,
+			pins_button,
+			pins_shown: RefCell::new(None),
+			unpins: RefCell::default(),
+			can_pin: gio::SimpleAction::new("can-pin", None),
 			images_tray,
 			fresh,
 			toast,
@@ -242,7 +255,7 @@ impl ConversationView {
 
 	fn row_context(self: &Rc<Self>) -> RowContext {
 		let weak = Rc::downgrade(self);
-		let comment = Rc::downgrade(self);
+		let (comment, pin) = (Rc::downgrade(self), Rc::downgrade(self));
 		RowContext {
 			chat: self.chat.clone(),
 			opened: Rc::new(RefCell::new(HashSet::new())),
@@ -262,6 +275,12 @@ impl ConversationView {
 					view.comment_on(label, kind);
 				}
 			}),
+			pin: Rc::new(move |label: &gtk::Label| {
+				if let Some(view) = pin.upgrade() {
+					view.pin_selection(label);
+				}
+			}),
+			pins: self.can_pin.clone(),
 		}
 	}
 
@@ -847,6 +866,11 @@ impl ConversationView {
 		self.model.set_label(conversation.status().model.as_ref().map(|model| model.name.as_str()).or(session.as_ref().and_then(|session| session.model.as_deref())).unwrap_or(""));
 		self.stop.set_visible(conversation.is_working());
 		self.files.set_visible(self.computer.has("files"));
+		drop(conversation);
+		self.chat.learn_commands();
+		self.can_pin.set_enabled(self.chat.can_pin());
+		self.update_pins();
+		let conversation = self.chat.conversation.borrow();
 		let state = self.computer.state();
 		// What shows is from before while the computer has not told what is now: it stands there pale.
 		let is_live = conversation.has_ended() || state == State::Live && conversation.state().shows_now;
@@ -1136,6 +1160,77 @@ impl ConversationView {
 		self.notes_label.set_label(&if count == 1 { "1 comment goes with your next message".to_owned() } else { format!("{count} comments go with your next message") });
 	}
 
+	/// What is selected in a label goes to the agents as a pin (`/keep`), at once, and the selection goes.
+	fn pin_selection(self: &Rc<Self>, label: &gtk::Label) {
+		let Some((start, end)) = label.selection_bounds() else { return };
+		let text: String = label.text().chars().skip(start.min(end) as usize).take(start.abs_diff(end) as usize).collect();
+		self.pin(label, &text);
+	}
+
+	/// `text`, selected in `label`, goes to the agents as a pin, and the selection goes.
+	fn pin(&self, label: &gtk::Label, text: &str) {
+		if text.trim().is_empty() || !self.chat.can_pin() {
+			return;
+		}
+		self.chat.pin(text);
+		label.select_region(0, 0);
+	}
+
+	/// What the user pinned for the agents, above the message field: each whole on a click, with a way to unpin it. Made
+	/// anew only when the pins changed, in the popover that may be open.
+	fn update_pins(self: &Rc<Self>) {
+		let pins = self.chat.pins();
+		let can_unpin = !self.chat.is_unpinning() && !self.chat.has_ended();
+		if self.pins_shown.borrow().as_ref() == Some(&pins) {
+			for unpin in self.unpins.borrow().iter() {
+				unpin.set_sensitive(can_unpin);
+			}
+			return;
+		}
+		self.pins_shown.replace(Some(pins.clone()));
+		self.pins_button.set_visible(!pins.is_empty());
+		let count = if pins.len() == 1 { "1 text".to_owned() } else { format!("{} texts", pins.len()) };
+		let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+		head.append(&gtk::Image::from_icon_name("view-pin-symbolic"));
+		head.append(&line_label(&format!("{count} pinned for the agents"), &["quiet", "small"]));
+		self.pins_button.set_child(Some(&head));
+		let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).width_request(360).build();
+		let mut unpins = Vec::new();
+		for (index, pin) in pins.iter().enumerate() {
+			let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+			let name = line_label(&omoi_core::text::first_line(&pin.text), &[]);
+			name.set_hexpand(true);
+			name.set_max_width_chars(40);
+			title.append(&name);
+			title.append(&line_label(&crate::files::time_text(pin.at), &["quiet", "small"]));
+			let whole = text_label(&escape(&pin.text), &["pin-text"]);
+			whole.set_selectable(true);
+			let unpin = gtk::Button::builder().label("Unpin").css_classes(["flat", "small"]).halign(gtk::Align::End).sensitive(can_unpin).build();
+			let weak = Rc::downgrade(self);
+			unpin.connect_clicked(move |button| {
+				// Two quick clicks drop one: places move once it is gone.
+				button.set_sensitive(false);
+				if let Some(view) = weak.upgrade() {
+					view.chat.unpin(index);
+				}
+			});
+			let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_start(8).margin_bottom(6).build();
+			body.append(&whole);
+			body.append(&unpin);
+			unpins.push(unpin);
+			let pin = gtk::Expander::builder().label_widget(&title).child(&body).build();
+			list.append(&pin);
+		}
+		self.unpins.replace(unpins);
+		let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(420).child(&list).build();
+		if let Some(popover) = self.pins_button.popover() {
+			popover.set_child(Some(&scroller));
+			if pins.is_empty() {
+				popover.popdown();
+			}
+		}
+	}
+
 	/// A field under what is selected in a label: what is written there is a comment on it, kept until the comments are
 	/// sent together. Nothing selected, it is on all of the text.
 	fn comment_on(self: &Rc<Self>, label: &gtk::Label, kind: &'static str) {
@@ -1147,6 +1242,9 @@ impl ConversationView {
 		let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 		row.append(&field);
 		row.append(&add);
+		// Beside the comment, what is selected can go to the agents as a pin, where the session has `/keep`.
+		let pin = gtk::Button::builder().label("Pin for the Agents").tooltip_text("It stays word for word before the agent and all its subagents").css_classes(["flat"]).visible(range.is_some() && self.chat.can_pin()).build();
+		row.append(&pin);
 		let popover = gtk::Popover::builder().child(&row).position(gtk::PositionType::Bottom).css_classes(["comment"]).build();
 		// On the view, not the label: a row can be drawn anew while the comment is written.
 		popover.set_parent(&self.root);
@@ -1175,6 +1273,18 @@ impl ConversationView {
 		let written = write.clone();
 		field.connect_activate(move |_| written());
 		add.connect_clicked(move |_| write());
+		{
+			// What was selected when it opened: the popover has the keyboard now.
+			let (weak, label, popover, quote) = (Rc::downgrade(self), label.downgrade(), popover.downgrade(), quote.clone());
+			pin.connect_clicked(move |_| {
+				if let (Some(view), Some(label)) = (weak.upgrade(), label.upgrade()) {
+					view.pin(&label, &quote);
+				}
+				if let Some(popover) = popover.upgrade() {
+					popover.popdown();
+				}
+			});
+		}
 		// Ctrl+C still copies what is selected: the field has nothing of its own to copy yet.
 		let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
 		let (typed, closes) = (field.clone(), popover.downgrade());

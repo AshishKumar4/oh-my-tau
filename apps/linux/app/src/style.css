@@ -616,6 +616,17 @@ button.option:hover {
   border-radius: 8px;
   padding: 4px 10px;
 }
+/* What the agents keep word for word: quiet, above the message field, each whole on a click. */
+.pins-button {
+  padding: 2px 8px;
+  min-height: 0;
+}
+.pins-button image {
+  color: var(--quiet);
+}
+.pin-text {
+  font-size: 0.95em;
+}
 .images-tray .pasted {
   border-radius: 8px;
   border: 1px solid var(--line);

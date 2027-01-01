@@ -905,24 +905,26 @@ fn cannot_show(name: &str, why: &str) -> gtk::Widget {
 	page.upcast()
 }
 
+/// The sign of an entry, of those the desktop's own theme has: a name it lacks draws as a red sign that says nothing.
 fn icon_of(entry: &Entry) -> &'static str {
 	match entry.kind {
 		EntryKind::Folder => "folder-symbolic",
-		EntryKind::Other => "emblem-symbolic-link-symbolic",
+		EntryKind::Other => "insert-link-symbolic",
 		EntryKind::File => match kind_of(&entry.name, None) {
 			Kind::Pdf | Kind::Document => "x-office-document-symbolic",
 			Kind::Image => "image-x-generic-symbolic",
 			Kind::Table => "x-office-spreadsheet-symbolic",
 			Kind::Media => "video-x-generic-symbolic",
-			Kind::Code | Kind::Html => "text-x-script-symbolic",
+			Kind::Html => "web-browser-symbolic",
 			Kind::Unknown => "package-x-generic-symbolic",
-			Kind::Markdown | Kind::Text => "text-x-generic-symbolic",
+			Kind::Code | Kind::Markdown | Kind::Text => "text-x-generic-symbolic",
 		},
 	}
 }
 
-/// When a file changed, as the desktop says it: the time today, the day this year, else the day and year.
-fn time_text(mtime: f64) -> String {
+/// When a file changed, or anything else happened, as the desktop says it: the time today, the day this year, else the
+/// day and year.
+pub(crate) fn time_text(mtime: f64) -> String {
 	let (Ok(time), Ok(now)) = (glib::DateTime::from_unix_local((mtime / 1000.0) as i64), glib::DateTime::now_local()) else { return String::new() };
 	let format = if time.ymd() == now.ymd() {
 		"%H:%M"

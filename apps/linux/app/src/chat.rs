@@ -13,7 +13,7 @@ use omoi_core::conversation::{Change, Conversation, Effect, Failure, Outcome};
 use omoi_core::copy::{Image, Note};
 use omoi_core::drafts;
 use omoi_core::entry::Entry;
-use omp_rpc::{AbortCommand, GetEntryCommand, RpcNotification};
+use omp_rpc::{AbortCommand, FollowPin, GetAvailableCommandsCommand, GetEntryCommand, RpcNotification};
 
 use crate::computer::Computer;
 use crate::copy::LocalCopy;
@@ -49,13 +49,16 @@ pub struct Chat {
 	follow_answered: RefCell<Vec<oneshot::Sender<()>>>,
 	/// Changes and take backs asked for here, by their request, until they are answered.
 	requests: RefCell<HashMap<String, oneshot::Sender<Outcome>>>,
+	/// The names of the session's own commands, once it told them; asked once while it is current.
+	commands: RefCell<Option<Vec<String>>>,
+	asks_commands: Cell<bool>,
 }
 
 impl Chat {
 	pub fn new(computer: Weak<Computer>, pid: i64, session_id: Option<String>, copy: LocalCopy) -> Rc<Chat> {
 		let found = session_id.as_deref().map_or(omoi_core::copy::Found::Nothing, |id| copy.conversation(id));
 		let conversation = RefCell::new(Conversation::new(pid, session_id, found));
-		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), shown_at: Cell::default(), was_settled: Cell::new(true), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default() })
+		Rc::new(Chat { computer, conversation, copy, changed: Observers::default(), on_screen: Cell::new(0), shown_at: Cell::default(), was_settled: Cell::new(true), working: Cell::new(false), follow_answered: RefCell::default(), requests: RefCell::default(), commands: RefCell::default(), asks_commands: Cell::new(false) })
 	}
 
 	pub fn listen(&self, listener: impl Fn(&ChatChange) -> ControlFlow + 'static) {
@@ -115,7 +118,55 @@ impl Chat {
 
 	pub(crate) fn moved_to(self: &Rc<Self>, pid: i64) {
 		self.conversation.borrow_mut().pid = pid;
+		// Another process may be of another omp.
+		self.commands.replace(None);
 		self.set_ended(false);
+	}
+
+	/// Asks the session for its commands, once, while it is current: they say what it can do beside messages.
+	pub fn learn_commands(self: &Rc<Self>) {
+		if self.commands.borrow().is_some() || self.asks_commands.get() || !self.is_current() {
+			return;
+		}
+		let Some(computer) = self.computer() else { return };
+		self.asks_commands.set(true);
+		let asked = computer.call(self.pid(), &GetAvailableCommandsCommand {}, false);
+		let chat = Rc::downgrade(self);
+		glib::spawn_future_local(async move {
+			let listed = asked.await;
+			let Some(chat) = chat.upgrade() else { return };
+			chat.asks_commands.set(false);
+			if let Ok(listed) = listed {
+				chat.commands.replace(Some(listed.into_iter().map(|command| command.name).collect()));
+				chat.emit(ChatChange::State);
+			}
+		});
+	}
+
+	/// The session pins texts for its agents (`/keep`): an omp that has the command, running.
+	pub fn can_pin(&self) -> bool {
+		!self.has_ended() && self.commands.borrow().as_ref().is_some_and(|names| names.iter().any(|name| name == "keep"))
+	}
+
+	/// What the user pinned for the agents, in order.
+	pub fn pins(&self) -> Vec<FollowPin> {
+		self.conversation.borrow().pins().to_vec()
+	}
+
+	/// Pins a text word for word for the agent and all its subagents, as the command typed in the message field goes.
+	pub fn pin(self: &Rc<Self>, text: &str) {
+		self.conversation.borrow_mut().pin(glib::uuid_string_random().into(), text);
+		self.deliver();
+	}
+
+	/// Unpins the pin at `index` by its place; none other until that is done (`is_unpinning`).
+	pub fn unpin(self: &Rc<Self>, index: usize) {
+		self.conversation.borrow_mut().unpin(glib::uuid_string_random().into(), index);
+		self.deliver();
+	}
+
+	pub fn is_unpinning(&self) -> bool {
+		self.conversation.borrow().state().is_unpinning
 	}
 
 	pub(crate) fn save(self: &Rc<Self>) {
