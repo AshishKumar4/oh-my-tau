@@ -11,8 +11,10 @@ import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-m
 import type { TakenMessages } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
 import type { Agent, AgentConversation, AgentInput } from "../agent";
 import type { TimedEvent } from "../history";
+import { Front } from "./front";
 import {
 	agreed,
+	cutTurn,
 	freshInputs,
 	LINE_ENTRY,
 	type LineMessage,
@@ -396,14 +398,22 @@ export class Delivery {
 		const whole = reading ? reading.findLastIndex(({ event }) => event.type === "turn_end") + 1 : told.length;
 		let time = Date.now();
 		const writer = this.#host.readBack(() => time);
-		let writing = false;
+		// What follows an input: written whole, not at all, or, of the session's own turn a crash cut, what the
+		// transcript lacks after the front it holds.
+		let writing: boolean | Front = false;
 		let next = 0;
 		for (const [index, { at, event }] of told.entries()) {
 			const isWhole = index < whole;
 			if (event.type !== "user_message") {
 				if (!writing) continue;
+				const out = writing === true ? [event] : writing.take(event);
+				if (out.length === 0) continue;
+				if (writing !== true) {
+					for (const [call, tool] of writing.unfinished()) writer.resume(call, tool);
+					writing = true;
+				}
 				time = at;
-				writer.write(event);
+				for (const told of out) writer.write(told);
 				continue;
 			}
 			const input = settled.inputs[next];
@@ -416,10 +426,16 @@ export class Delivery {
 				...(entry !== undefined && { entry }),
 			};
 			if ("known" in input) {
+				const id =
+					input.id ??
+					(event.id !== undefined && record.ids.has(event.id) ? event.id : undefined) ??
+					(entry === undefined ? undefined : record.byEntry.get(entry));
 				// Its record in the program's conversation is noted where the transcript lacked it.
-				const id = input.id ?? (event.id !== undefined && record.ids.has(event.id) ? event.id : undefined);
 				if (entry !== undefined && !record.entries.has(entry) && id !== undefined)
 					this.#noteNow({ op: "took", id, entry });
+				// A turn of its own the session never saw end is completed from what the program holds of it.
+				const cut = isWhole && id !== undefined ? cutTurn(branch, opened.id, id) : undefined;
+				if (cut) writing = new Front(cut);
 				continue;
 			}
 			time = at;

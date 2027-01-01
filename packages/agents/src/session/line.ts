@@ -107,6 +107,8 @@ function readOf(entry: SessionEntry): Extract<LineRecord, { op: "read" }> | unde
 export interface Agreed {
 	readonly ids: ReadonlySet<string>;
 	readonly entries: ReadonlySet<string>;
+	/** The session's inputs by their records in the program's conversation. */
+	readonly byEntry: ReadonlyMap<string, string>;
 	/** The last place the program told of an input it took. */
 	readonly position?: number;
 	/** Inputs it took whose record and place are not known, in the order taken: each is found by its words, once. */
@@ -128,6 +130,7 @@ export interface Words {
 export function agreed(branch: readonly SessionEntry[]): Agreed {
 	const ids = new Set<string>();
 	const entries = new Set<string>();
+	const byEntry = new Map<string, string>();
 	let position: number | undefined;
 	const unplaced = new Map<string, Words>();
 	for (const entry of branch) {
@@ -149,6 +152,7 @@ export function agreed(branch: readonly SessionEntry[]): Agreed {
 		if (record?.op !== "took") continue;
 		if (record.id !== undefined) ids.add(record.id);
 		if (record.entry !== undefined) entries.add(record.entry);
+		if (record.entry !== undefined && record.id !== undefined) byEntry.set(record.entry, record.id);
 		if (record.position !== undefined) position = Math.max(position ?? record.position, record.position);
 		if (record.id === undefined) continue;
 		if (record.text !== undefined && record.position === undefined && record.entry === undefined) {
@@ -157,7 +161,7 @@ export function agreed(branch: readonly SessionEntry[]): Agreed {
 			unplaced.delete(record.id);
 		}
 	}
-	return { ids, entries, ...(position !== undefined && { position }), unplaced: [...unplaced.values()] };
+	return { ids, entries, byEntry, ...(position !== undefined && { position }), unplaced: [...unplaced.values()] };
 }
 
 /** An input of the program's conversation, with its place where the program counts its inputs. */
@@ -323,6 +327,20 @@ function tookOf(entry: SessionEntry): Extract<LineRecord, { op: "took" }> | unde
 	if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) return undefined;
 	const record = lineRecord(entry.data);
 	return record?.op === "took" ? record : undefined;
+}
+
+/**
+ * The turn the session's own input `id` began, where the transcript never saw it end (no reading of `conversation`
+ * after it): what the transcript holds of it, up to the next input. Undefined where it saw the end.
+ */
+export function cutTurn(branch: readonly SessionEntry[], conversation: string, id: string): SessionEntry[] | undefined {
+	const at = branch.findLastIndex(
+		entry => entry.type === "message" && entry.message.role === "user" && entry.message.submission === id,
+	);
+	if (at < 0 || branch.slice(at + 1).some(entry => readOf(entry)?.conversation === conversation)) return undefined;
+	const rest = branch.slice(at + 1);
+	const next = rest.findIndex(entry => entry.type === "message" && entry.message.role === "user");
+	return next < 0 ? rest : rest.slice(0, next);
 }
 
 /**

@@ -6,7 +6,7 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { AgentEvent } from "../src/agent";
 import { entryOf, type Frame, run, type Running, stops, useHomes } from "./harness";
-import { StandIn, StandInStore } from "./stand-in";
+import { StandIn, StandInStore, type Step } from "./stand-in";
 
 useHomes();
 
@@ -278,5 +278,70 @@ describe("a conversation that goes on in the program's own window", () => {
 			["user", "Next"],
 		]);
 		expect(running.agent().prompts.map(input => input.id)).toEqual(["m2"]);
+	});
+
+	describe("completes the session's own turn a crash cut, from what the program finished of it", () => {
+		/** Sends `text`, lets the program tell `live` of its turn, and the session ends then; the program finishes it. */
+		async function cut(live: (agent: StandIn) => void, steps: readonly Step[]): Promise<Running> {
+			const store = new StandInStore();
+			const first = await run({ store, reads: true });
+			await first.client.call({ type: "prompt", message: "Count the files", submission: "m1" });
+			await first.client.next(entryOf("m1"));
+			const agent = first.agent();
+			live(agent);
+			const conversation = agent.conversation;
+			if (conversation === undefined) throw new Error("No conversation is open");
+			const file = await closed(first);
+			store.answer(conversation, steps);
+			const second = await run({ store, file, reads: true });
+			// Once: a later opening brings nothing again.
+			return run({ store, file: await closed(second), reads: true });
+		}
+
+		const steps: readonly Step[] = [
+			{ text: "Looking." },
+			{ call: "c1", tool: "bash", output: "a.txt" },
+			{ text: "One more." },
+			{ call: "c2", tool: "bash", output: "b.txt" },
+			{ text: "Two files." },
+		];
+		const whole: [string, string][] = [
+			["user", "Count the files"],
+			["assistant", "Looking."],
+			["toolResult", "a.txt"],
+			["assistant", "One more."],
+			["toolResult", "b.txt"],
+			["assistant", "Two files."],
+		];
+
+		it("before its first step", async () => {
+			expect(said(await cut(() => {}, steps))).toEqual(whole);
+		});
+
+		it("between two calls", async () => {
+			const after = await cut(agent => {
+				agent.emit({ type: "text", delta: "Looking." });
+				agent.emit({ type: "tool_start", call: "c1", tool: "bash", args: {} });
+				agent.emit({ type: "tool_end", call: "c1", output: "a.txt", isError: false });
+				// Told, but not yet kept when the session ended.
+				agent.emit({ type: "text", delta: "One more." });
+			}, steps);
+			expect(said(after)).toEqual(whole);
+		});
+
+		it("in the middle of a call the program then finished", async () => {
+			const after = await cut(agent => {
+				agent.emit({ type: "text", delta: "Looking." });
+				agent.emit({ type: "tool_start", call: "c1", tool: "bash", args: {} });
+			}, steps);
+			expect(said(after)).toEqual(whole);
+			// The call's card has the end it came to.
+			const results = after.session.sessionManager
+				.getBranch()
+				.flatMap(entry =>
+					entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.toolCallId] : [],
+				);
+			expect(results).toEqual(["c1", "c2"]);
+		});
 	});
 });
