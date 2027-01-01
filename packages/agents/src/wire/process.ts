@@ -15,6 +15,7 @@ import {
 	parseEnvFile,
 	readLines,
 } from "@oh-my-pi/pi-utils";
+import { programsEnvironmentNow } from "../environment";
 
 /** Variables that carry an agent's own sign-in, which no other agent's program gets. */
 const AGENT_SIGN_INS = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CODEX_API_KEY"];
@@ -37,7 +38,7 @@ export interface ProgramEnvironmentOptions {
 	 * stays beside it, so the account that runs is the one chosen.
 	 */
 	readonly onAccount?: boolean;
-	/** The environment to start from; Omoi's own. */
+	/** The environment to start from; the one programs are started in (see `programsEnvironment`). */
 	readonly env?: Record<string, string | undefined>;
 }
 
@@ -47,7 +48,7 @@ export interface ProgramEnvironmentOptions {
  * secrets, and without other agents' sign-ins; on an account of Omoi Agent, without any credential of the shell.
  */
 export function programEnvironment(cwd: string, options: ProgramEnvironmentOptions = {}): Record<string, string> {
-	const result = filterChildShellEnv(options.env ?? Bun.env, cwd);
+	const result = filterChildShellEnv(options.env ?? programsEnvironmentNow(), cwd);
 	for (const file of [path.join(getConfigRootDir(), ".env"), path.join(getAgentDir(), ".env")]) {
 		const values = parseEnvFile(file);
 		for (const name in values) if (result[name] === values[name]) delete result[name];

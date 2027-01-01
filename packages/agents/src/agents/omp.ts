@@ -9,6 +9,7 @@ import { $whichAll, isEnoent } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentStart, StartAgent } from "../agent";
 import { type FoundProgram, findProgram, type ProgramSpec } from "../wire/find";
 import { decode, type RpcAgentSpec, rpcAgent } from "./rpc";
+import { programsEnvironment } from "../environment";
 
 export const OMP_PROGRAM: ProgramSpec = {
 	name: "Oh My Pi",
@@ -43,7 +44,8 @@ export async function findOmp(
 	options: { where?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<FoundProgram> {
 	if (options.where !== undefined) return findProgram(OMP_PROGRAM, options);
-	for (const candidate of $whichAll("omp", { PATH: (options.env ?? Bun.env).PATH ?? "" })) {
+	const env = options.env ?? (await programsEnvironment());
+	for (const candidate of $whichAll("omp", { PATH: env.PATH ?? "" })) {
 		if (!(await isOmoi(candidate))) return findProgram(OMP_PROGRAM, { ...options, where: candidate });
 	}
 	return { found: false, reason: "missing", message: `${OMP_PROGRAM.name} is not installed: ${OMP_PROGRAM.install}` };

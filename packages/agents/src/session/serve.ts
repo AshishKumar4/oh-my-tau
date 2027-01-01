@@ -16,6 +16,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { isEnoent, postmortem } from "@oh-my-pi/pi-utils";
 import { handover } from "../accounts/handover";
+import { programsEnvironment } from "../environment";
 import type { KnownAgent } from "../known";
 import { importConversation, type SavedSource, savedConversation, savedSource } from "../saved";
 import type { Door, SessionPlace } from "./door";
@@ -41,6 +42,8 @@ export async function serveAgentSession(front: {
 	readonly handOver: () => void;
 }): Promise<void> {
 	const { args, known, place, opening, door } = front;
+	// Whatever finds or starts a program does so in the user's shell's environment, read by now.
+	await programsEnvironment();
 	// A program that is missing or too old is the session's problem to tell, not a reason to end.
 	const start = await known.load();
 	await Settings.init();

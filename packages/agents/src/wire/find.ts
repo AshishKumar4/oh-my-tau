@@ -5,6 +5,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $which, compareVersions, isEnoent } from "@oh-my-pi/pi-utils";
+import { programsEnvironment } from "../environment";
 
 /** The oldest version of a program that works with Omoi, how its version reads, and how it is updated. */
 interface VersionCheck {
@@ -48,7 +49,7 @@ export async function findProgram(
 	spec: ProgramSpec,
 	options: { where?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<FoundProgram> {
-	const env = options.env ?? Bun.env;
+	const env = options.env ?? (await programsEnvironment());
 	const chosen = options.where ?? $which(spec.command, { PATH: env.PATH ?? "" });
 	if (!chosen) {
 		return { found: false, reason: "missing", message: `${spec.name} is not installed: ${spec.install}` };

@@ -58,7 +58,7 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 ];
 
 /** An agent that speaks ACP as it is, Omoi's or the user's. */
-function acpAgent(program: AcpProgram, env: Record<string, string | undefined>): KnownAgent {
+function acpAgent(program: AcpProgram, env: Record<string, string | undefined> | undefined): KnownAgent {
 	const find = () => findAcpProgram(program, env);
 	return {
 		kind: program.id,
@@ -72,7 +72,10 @@ function acpAgent(program: AcpProgram, env: Record<string, string | undefined>):
 	};
 }
 
-/** Where the agents are read from: the user's `acp.json`, and the environment their programs are found in. */
+/**
+ * Where the agents are read from: the user's `acp.json`, and the environment their programs are found in; the one
+ * programs are found in without (see `programsEnvironment`).
+ */
 export interface AgentPlaces {
 	readonly acpFile?: string;
 	readonly env?: Record<string, string | undefined>;
@@ -80,7 +83,7 @@ export interface AgentPlaces {
 
 /** Every agent Omoi runs, read now: its own, the ACP agents it knows, and those of the user's `acp.json`. */
 function allAgents(places: AgentPlaces = {}): { agents: KnownAgent[]; named: NamedAcpAgent[] } {
-	const env = places.env ?? Bun.env;
+	const { env } = places;
 	const own = [...KNOWN_AGENTS, ...ACP_PROGRAMS.map(program => acpAgent(program, env))];
 	const named = namedAcpAgents(new Set(own.map(agent => agent.kind)), places.acpFile);
 	const theirs = named.flatMap(agent => (agent.program ? [acpAgent(agent.program, env)] : []));

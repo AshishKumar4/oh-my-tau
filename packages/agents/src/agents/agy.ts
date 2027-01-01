@@ -17,6 +17,7 @@ import type { Agent, AgentStart, StartAgent } from "../agent";
 import { type FoundProgram, findProgram, type ProgramSpec } from "../wire/find";
 import { programEnvironment } from "../wire/process";
 import { type AcpTurnNotice, startAcpAgent } from "./acp";
+import { programsEnvironment } from "../environment";
 
 export const AGY_PROGRAM: ProgramSpec = {
 	name: "Antigravity CLI",
@@ -32,7 +33,8 @@ export const AGY_PROGRAM: ProgramSpec = {
  * agy where Omoi Agent finds it: `PI_AGY_PATH`, the user's `agy` on PATH, or the release Omoi Agent installed. One it
  * has not installed is missing here: starting an agent installs nothing.
  */
-export async function findAgy(env: Record<string, string | undefined> = Bun.env): Promise<FoundProgram> {
+export async function findAgy(given?: Record<string, string | undefined>): Promise<FoundProgram> {
+	const env = given ?? (await programsEnvironment());
 	const chosen = env.PI_AGY_PATH || $which("agy", { PATH: env.PATH ?? "" });
 	if (chosen) return findProgram(AGY_PROGRAM, { where: chosen, env });
 	const installed = await Bun.file(path.join(getAntigravityCliDir(), "bin", "install.json")).exists();

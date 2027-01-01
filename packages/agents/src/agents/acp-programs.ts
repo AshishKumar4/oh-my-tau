@@ -9,6 +9,7 @@ import { $which, getConfigRootDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils
 import type { StartAgent } from "../agent";
 import { type FoundProgram, findProgram } from "../wire/find";
 import { frameProblem, programEnvironment } from "../wire/process";
+import { programsEnvironment } from "../environment";
 
 /** An agent that speaks ACP: its id, its name, the command that starts it in ACP, and how one signs in to it. */
 export interface AcpProgram {
@@ -49,10 +50,11 @@ export const ACP_PROGRAMS: readonly AcpProgram[] = [
 ];
 
 /** The program of an agent that speaks ACP: on PATH, or where its command names it. */
-export function findAcpProgram(
+export async function findAcpProgram(
 	program: AcpProgram,
-	env: Record<string, string | undefined> = Bun.env,
+	given?: Record<string, string | undefined>,
 ): Promise<FoundProgram> {
+	const env = given ?? (await programsEnvironment());
 	const [command] = program.command;
 	const where = path.isAbsolute(command) ? command : ($which(command, { PATH: env.PATH ?? "" }) ?? undefined);
 	return findProgram({ name: program.name, command, install: program.install }, { ...(where && { where }), env });

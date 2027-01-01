@@ -14,6 +14,7 @@ import {
 import { readSessionHeaderPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { useUserEnvironment } from "../environment";
 import { knownAgent } from "../known";
 import { Door, type SessionPlace } from "./door";
 import { showStarting } from "./page";
@@ -69,6 +70,8 @@ export interface Opening {
 export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 	leaveTerminal();
 	postmortem.exitCleanlyOnStopSignals();
+	// Its programs are found and started as in the user's terminal; the shell is read meanwhile.
+	useUserEnvironment();
 	const known = knownAgent(args.agent);
 	const pid = process.pid;
 	const place: SessionPlace = {
