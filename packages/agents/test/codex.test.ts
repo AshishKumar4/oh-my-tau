@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CodexAgent } from "../src/agents/codex";
+import { mcpToolName } from "../src/mcp";
 import { Steps } from "../src/session/steps";
 import type { AgentMode } from "../src/agent";
 import { entryOf, home, run, stops, useHomes } from "./harness";
@@ -223,6 +224,7 @@ describe("a Codex session", () => {
 			["hello", "m1"],
 			["run ls", "m2"],
 			["edit a.txt", "m3"],
+			["mcp the docs", "m4"],
 		]) {
 			const from = live.client.frames.length;
 			await live.client.call({ type: "prompt", message, submission });
@@ -231,6 +233,15 @@ describe("a Codex session", () => {
 		const thread = live.session.conversation;
 		if (thread === undefined) throw new Error("No thread");
 		const shown = live.messages().map(({ role, text }) => ({ role, text }));
+		// An MCP call gets the card of Omoi Agent's own calls to that server's tool.
+		const calls = live.session.sessionManager
+			.getBranch()
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.flatMap(part => (part.type === "toolCall" ? [part.name] : []))
+					: [],
+			);
+		expect(calls).toContain(mcpToolName("team_docs", "lookup"));
 		for (const stop of stops.splice(0)) await stop();
 
 		const binary = await standinProgram(home.path(), "codex");

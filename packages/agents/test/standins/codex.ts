@@ -200,6 +200,20 @@ async function play(thread: string, turn: string, text: string) {
 			spend(thread, turn);
 			return end(thread, turn, "completed");
 		}
+		case "mcp": {
+			// A tool of an MCP server whose name has an underscore of its own.
+			item(thread, turn, {
+				type: "mcpToolCall",
+				id: `mcp-${crypto.randomUUID().slice(0, 8)}`,
+				server: "team_docs",
+				tool: "lookup",
+				arguments: { query: rest.join(" ") },
+				status: "completed",
+				result: { content: [{ type: "text", text: "Found it." }] },
+			});
+			say(thread, turn, "Looked it up.");
+			return end(thread, turn, "completed");
+		}
 		case "edit": {
 			// Codex names files by their full paths; a new file comes as its whole text.
 			const file = path.join(process.cwd(), rest[0] ?? "a.txt");

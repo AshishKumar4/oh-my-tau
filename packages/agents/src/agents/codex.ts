@@ -4,7 +4,6 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type {
 	Agent,
 	AgentCapabilities,
@@ -25,6 +24,7 @@ import type {
 } from "../agent";
 import { codexLaunch } from "../accounts/codex";
 import { type Hunk, sessionPath, unifiedDiff } from "../diff";
+import { mcpToolName } from "../mcp";
 import { CodexClient, CodexError } from "../wire/codex/client";
 import { frameProblem } from "../wire/process";
 import { findCodex } from "../wire/codex/program";
@@ -1041,7 +1041,7 @@ function callOf(item: CodexItem, cwd: string): { tool: string; args: Record<stri
 		}
 		case "mcpToolCall":
 			return {
-				tool: createMCPToolName(item.server ?? "mcp", item.tool ?? "tool"),
+				tool: mcpToolName(item.server ?? "mcp", item.tool ?? "tool"),
 				args: isRecord(item.arguments) ? item.arguments : {},
 			};
 		case "dynamicToolCall":
