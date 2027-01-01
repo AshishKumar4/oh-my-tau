@@ -232,30 +232,74 @@ describe("pi as an agent over its RPC", () => {
 		await Bun.write(path.join(folders.own, "settings.json"), "{}");
 		await Bun.write(path.join(folders.own, "auth.json"), "{}");
 		let token = "token-1";
+		const asked: string[] = [];
 		const credentials: AgentCredentials = {
-			oauthToken: async provider => (provider === "anthropic" ? token : undefined),
+			oauthToken: async provider => {
+				asked.push(provider);
+				return provider === "anthropic" || provider === "openai-codex" ? `${token} of ${provider}` : undefined;
+			},
 		};
 		const run = await start(dir, { credentials, folders });
 		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });
 		await run.agent.prompt({ id: "1", text: "key" });
-		expect(text(await run.turn())).toBe("Key: token-1, links sessions settings.json");
+		expect(text(await run.turn())).toBe("Key: token-1 of anthropic, links sessions settings.json");
+		// Only the provider it runs is asked: a renewal is of that account.
+		expect(new Set(asked)).toEqual(new Set(["anthropic"]));
 
 		// Renewed between turns: a new process on the same conversation.
 		token = "token-2";
 		await run.agent.prompt({ id: "2", text: "key" });
-		expect(text(await run.turn())).toBe("Key: token-2, links sessions settings.json");
+		expect(text(await run.turn())).toBe("Key: token-2 of anthropic, links sessions settings.json");
 
-		// A provider Omoi Agent has no account of runs on pi's own sign-in.
+		// The provider refused the account's token: signed out, for Omoi Agent to renew it.
+		await run.agent.prompt({ id: "3", text: "refused" });
+		const refused = await run.turn();
+		expect(refused.some(event => event.type === "signed_out")).toBe(true);
+		expect(refused.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
+
+		// Another provider asked for during a turn waits for the next one; one Omoi Agent has no account of runs on
+		// pi's own sign-in.
+		await run.agent.prompt({ id: "4", text: "wait" });
 		await run.agent.configure({ ...SETTINGS, model: "standin/model-a" });
-		await run.agent.prompt({ id: "3", text: "key" });
+		expect(await run.agent.steer({ id: "5", text: "go on" })).toBe(true);
+		expect(text(await run.turn())).toBe("Waiting.Heard: go on");
+		await run.agent.prompt({ id: "6", text: "key" });
 		const own = await run.turn();
 		expect(text(own)).toBe("Key: own");
-		expect(own[0]).toEqual({ type: "turn_start", turn: "3" });
-		await run.agent.close();
+		expect(own[0]).toEqual({ type: "turn_start", turn: "6" });
+
+		// Back on an account; a process that ends by itself takes its folder of tokens with it.
+		await run.agent.configure({ ...SETTINGS, model: "anthropic/claude-a" });
+		await run.agent.prompt({ id: "7", text: "crash" });
+		await run.next(is("exit"));
 		expect(await fs.readdir(folders.homes)).toEqual([]);
 
 		const again = await start(dir, { credentials, folders });
-		expect((await again.agent.open(id, SETTINGS)).inputs?.map(input => input.text)).toEqual(["key", "key", "key"]);
+		const held = await again.agent.open(id, SETTINGS);
+		expect(held.inputs?.map(input => input.text)).toEqual(["key", "key", "refused", "wait", "go on", "key", "crash"]);
+		await again.agent.close();
+		expect(await fs.readdir(folders.homes)).toEqual([]);
+	});
+
+	it("holds the pictures of its messages, and messages of pictures alone", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const run = await start(dir);
+		const { id } = await run.agent.open(undefined, SETTINGS);
+		const picture = { type: "image" as const, data: "aGk=", mimeType: "image/png" };
+		await run.agent.prompt({ id: "1", text: "look", images: [picture] });
+		await run.turn();
+		await run.agent.prompt({ id: "2", text: "", images: [picture, picture] });
+		await run.turn();
+		await run.agent.close();
+
+		const again = await start(dir);
+		expect(await again.agent.open(id, SETTINGS)).toMatchObject({
+			inputs: [
+				{ text: "look", images: 1 },
+				{ text: "", images: 2 },
+			],
+			inputsFrom: 0,
+		});
 		await again.agent.close();
 	});
 
@@ -312,7 +356,14 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 		await run.agent.stop();
 		expect((await run.turn()).at(-1)).toMatchObject({ type: "turn_end", turn: "3", reason: "stopped" });
 
+		// Its own command runs at once: a turn with no message.
+		await run.agent.prompt({ id: "3b", text: "/session" });
+		const local = await run.turn();
+		expect(local.map(event => event.type)).toEqual(["turn_start", "input", "turn_end"]);
+		expect(local.at(-1)).toMatchObject({ reason: "done" });
+
 		// Turn 1 holds "wait" and its steer; turn 3 the second "wait".
+		const whole = await run.agent.fork(undefined);
 		const copy = await run.agent.fork("1");
 		await run.agent.rewind("1");
 		await run.agent.prompt({ id: "4", text: "four" });
@@ -326,6 +377,11 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 			"four",
 		]);
 		expect((await again.agent.open(copy, SETTINGS)).inputs?.map(input => input.text)).toEqual(["wait", "also this"]);
+		expect((await again.agent.open(whole, SETTINGS)).inputs?.map(input => input.text)).toEqual([
+			"wait",
+			"also this",
+			"wait",
+		]);
 		await again.agent.close();
 	});
 

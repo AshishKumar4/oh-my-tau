@@ -1,4 +1,20 @@
+import * as os from "node:os";
+import * as path from "node:path";
 import { type FoundProgram, findProgram, type ProgramSpec } from "../find";
+import { programEnvironment } from "../process";
+
+/**
+ * pi's own folder, with its sign-ins, settings and conversations: `PI_CODING_AGENT_DIR` as the user's shell gives it
+ * (Omoi's own `.env` may set that name for Omoi), else `~/.pi/agent`.
+ */
+export function piAgentDir(cwd: string = os.homedir()): string {
+	return programEnvironment(cwd).PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+}
+
+/** Where pi keeps its conversations: `PI_CODING_AGENT_SESSION_DIR`, else the `sessions` of its folder. */
+export function piSessionsDir(cwd: string = os.homedir()): string {
+	return programEnvironment(cwd).PI_CODING_AGENT_SESSION_DIR ?? path.join(piAgentDir(cwd), "sessions");
+}
 
 export const PI_PROGRAM: ProgramSpec = {
 	name: "pi",

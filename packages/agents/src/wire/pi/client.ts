@@ -41,7 +41,8 @@ export interface PiStartOptions {
 	args?: readonly string[];
 	/** Asks for the lossless framing of omp's protocol 2, whose large frames come in chunks. */
 	framing?: "v2";
-	env?: Record<string, string | undefined>;
+	/** What runs it on an account of Omoi Agent, over the user's environment; its own sign-in without. */
+	account?: Record<string, string>;
 	onEvent(event: PiClientEvent): void;
 	/** An extension's dialog; answer it with {@link PiClient.answer}. Notices come here too, to be told. */
 	onUiRequest(request: PiUiRequest): void;
@@ -66,7 +67,7 @@ export class PiClient {
 		this.#program = new AgentProgram({
 			command: [options.binary, "--mode", "rpc", ...(options.args ?? [])],
 			cwd: options.cwd,
-			env: programEnvironment(options.cwd, [], options.env),
+			env: { ...programEnvironment(options.cwd, { onAccount: options.account !== undefined }), ...options.account },
 		});
 		this.closed = this.#read();
 		if (options.framing === "v2") {

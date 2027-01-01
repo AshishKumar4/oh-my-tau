@@ -18,6 +18,7 @@ import type {
 	TurnEndReason,
 } from "../agent";
 import { sessionPath } from "../diff";
+import { TurnLife } from "../turn";
 import { frameProblem } from "../wire/process";
 import { type PiClientEvent, PiClient } from "../wire/pi/client";
 import {
@@ -25,7 +26,6 @@ import {
 	type PiUiRequest,
 	piCommands,
 	piEntries,
-	piForkMessages,
 	piLevels,
 	piModels,
 	piState,
@@ -42,8 +42,6 @@ export interface RpcAgentSpec {
 	resume(conversation: string): string[];
 	/** The omp tool a call stands for. */
 	tool(name: string, args: Record<string, unknown>): AgentToolCall;
-	/** The command that lists the user's messages of the branch with their entries. */
-	readonly userMessages: "get_fork_messages" | "get_branch_messages";
 	/** The command that lists its own commands. */
 	readonly commands: "get_commands" | "get_available_commands";
 	/**
@@ -57,6 +55,8 @@ export interface RpcAgentSpec {
 	readonly forkCuts: "before" | "after";
 	/** Stops the run; the steers it had not taken yet come back: how many. */
 	stop(client: PiClient): Promise<number>;
+	/** The command that copies the whole conversation: pi's `clone`, or omp's `fork` without an entry. */
+	readonly copyWhole: "clone" | "fork";
 	/** Takes back the steers it holds and did not take in the turn that ended: the session keeps them. */
 	dropQueue(client: PiClient): Promise<void>;
 	/** Extra framing the agent speaks (omp's protocol 2). */
@@ -82,6 +82,11 @@ export interface RpcAccountRun {
 	close(): Promise<void>;
 }
 
+/** The provider of a model named `provider/model`. */
+function providerOf(model: string): string {
+	return model.slice(0, model.indexOf("/"));
+}
+
 function sameTokens(a: ReadonlyMap<string, string> | undefined, b: ReadonlyMap<string, string> | undefined): boolean {
 	return a?.size === b?.size && [...(a ?? [])].every(([provider, token]) => b?.get(provider) === token);
 }
@@ -102,6 +107,9 @@ function textOf(content: string | readonly unknown[] | undefined): string {
 		})
 		.join("");
 }
+
+/** A prompt's answer when it ran at once without the model, and no run follows. */
+const localPrompt = type({ agentInvoked: "false" });
 
 const providerBody = type({ "error?": type({ message: "string" }).or("string"), "message?": "string" });
 
@@ -141,10 +149,34 @@ export function decode<T>(
 	return decoded;
 }
 
+/** A message of the user on the active branch, with its entry and the entry before it. */
+interface BranchInput {
+	entry: string;
+	parent?: string;
+	text: string;
+	images: number;
+}
+
+/** The words and the number of pictures of a user's message. */
+function userContent(content: unknown): { text: string; images: number } {
+	if (typeof content === "string") return { text: content, images: 0 };
+	if (!Array.isArray(content)) return { text: "", images: 0 };
+	let text = "";
+	let images = 0;
+	for (const part of content) {
+		const block = contentBlock(part);
+		if (block instanceof type.errors) continue;
+		if (block.type === "text") text += block.text ?? "";
+		if (block.type === "image") images++;
+	}
+	return { text, images };
+}
+
+const contentBlock = type({ type: "string", "text?": "string" });
+
 interface Turn {
-	id: string;
-	/** The prompt that starts the turn, until the agent tells its message: then it took it. */
-	prompt?: { id: string; taken: PromiseWithResolvers<void> };
+	/** Begins when the agent tells the prompt's message, or at once for a run it began by itself; ends once. */
+	life: TurnLife;
 	/** The prompt command's id, which omp's `prompt_result` names. */
 	request?: string;
 	stopping: boolean;
@@ -165,6 +197,8 @@ class RpcAgent implements Agent {
 	#typed = 0;
 	/** The numbers of the messages taken as steers: they belong to the turn before them. */
 	readonly #steered = new Set<number>();
+	/** Settings given during a turn, for the next one. */
+	#next: AgentSettings | undefined;
 	/** Steers the agent took into its queue and has not told yet, oldest first. */
 	readonly #steers: { id: string; resolve(taken: boolean): void }[] = [];
 	readonly #asks = new Map<string, (reply: AgentReply) => void>();
@@ -209,7 +243,7 @@ class RpcAgent implements Agent {
 			name: this.#spec.name,
 			cwd: this.#start.cwd,
 			args,
-			env: { ...Bun.env, ...this.#account?.env },
+			...(this.#account && { account: this.#account.env }),
 			...(this.#spec.framing && { framing: this.#spec.framing }),
 			onEvent: event => {
 				if (live) this.#queue(() => (client === this.#client ? this.#receive(event) : undefined));
@@ -238,28 +272,27 @@ class RpcAgent implements Agent {
 		return client;
 	}
 
-	/** The tokens of the accounts Omoi Agent has of the providers the program takes them for. */
-	async #tokens(): Promise<Map<string, string>> {
-		const tokens = new Map<string, string>();
+	/**
+	 * The token of the account Omoi Agent has of `provider`, as the one the program runs on: only the provider it runs
+	 * is asked, so a renewal Omoi Agent makes is of that account. Undefined when the program runs on its own sign-in.
+	 */
+	async #tokens(provider: string | undefined): Promise<Map<string, string> | undefined> {
 		const credentials = this.#start.credentials;
-		if (!credentials) return tokens;
-		for (const provider of this.#spec.accounts?.providers ?? []) {
-			const token = await credentials.oauthToken(provider);
-			if (token !== undefined) tokens.set(provider, token);
-		}
-		return tokens;
+		if (!credentials || provider === undefined || !this.#spec.accounts?.providers.includes(provider))
+			return undefined;
+		const token = await credentials.oauthToken(provider);
+		return token === undefined ? undefined : new Map([[provider, token]]);
 	}
 
 	/**
-	 * Runs the process on the accounts of Omoi Agent when it has one of `provider`'s (the model's when undefined), and
-	 * on its own sign-in when it has not: anew, on the same conversation, when that changed or a token was renewed.
+	 * Runs the process on the account of Omoi Agent of `provider` (the model's when undefined) when it has one, and on
+	 * its own sign-in when it has not: anew, on the same conversation, when that changed or a token was renewed.
 	 */
 	async #onAccount(provider: string | undefined): Promise<PiClient> {
 		const client = this.#open();
 		if (!this.#spec.accounts || !this.#start.credentials) return client;
 		const runs = provider ?? decode(piState, await client.request({ type: "get_state" }), "state").model?.provider;
-		const tokens = await this.#tokens();
-		const wanted = runs !== undefined && tokens.has(runs) ? tokens : undefined;
+		const wanted = await this.#tokens(runs);
 		if (sameTokens(wanted, this.#account?.tokens)) return client;
 		const conversation = this.#conversation;
 		await this.#shut();
@@ -268,44 +301,54 @@ class RpcAgent implements Agent {
 
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.close();
-		await this.#launch(conversation, await this.#tokens());
+		this.#next = undefined;
+		await this.#launch(conversation, await this.#tokens(settings.model && providerOf(settings.model)));
 		await this.configure(settings);
 		const client = await this.#onAccount(undefined);
-		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
-		this.#typed = held.messages.length;
+		const branch = await this.#branch(client);
+		this.#typed = branch.inputs.length;
 		this.#steered.clear();
 		const now = decode(piState, await client.request({ type: "get_state" }), "state");
 		return {
 			id: now.sessionId,
 			...(now.model && { model: `${now.model.provider}/${now.model.id}` }),
 			...(now.thinkingLevel && { effort: now.thinkingLevel }),
-			inputs: held.messages.map(message => ({ text: message.text })),
-			// The user's messages of the whole branch.
-			inputsFrom: 0,
+			inputs: branch.inputs.map(input => ({ text: input.text, ...(input.images > 0 && { images: input.images }) })),
+			...(branch.whole && { inputsFrom: 0 }),
 		};
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
 		if (this.#turn) throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
+		const next = this.#next;
+		this.#next = undefined;
+		if (next) await this.configure(next);
 		// Between turns: a renewed token runs on.
 		const client = await this.#onAccount(undefined);
 		const turn: Turn = {
-			id: String(this.#typed + 1),
-			prompt: { id: input.id, taken: Promise.withResolvers<void>() },
+			life: new TurnLife(String(this.#typed + 1), input.id, event => this.#emit(event)),
 			request: crypto.randomUUID(),
 			stopping: false,
 		};
 		this.#turn = turn;
+		let answer: unknown;
 		try {
-			await client.request(
+			answer = await client.request(
 				{ type: "prompt", message: input.text, ...(input.images && { images: [...input.images] }) },
 				turn.request,
 			);
 		} catch (error) {
-			if (this.#turn === turn) this.#turn = undefined;
+			if (this.#turn === turn) this.#endTurn("failed", error instanceof Error ? error.message : String(error));
 			throw error;
 		}
-		await turn.prompt?.taken.promise;
+		const local = localPrompt(answer);
+		if (!(local instanceof type.errors) && this.#turn === turn) {
+			// A command of its own that ran at once (omp's builtin slash commands): a turn without a message.
+			turn.life.id = `local-${turn.request}`;
+			turn.life.begin();
+			this.#endTurn("done", undefined);
+		}
+		await turn.life.taken;
 	}
 
 	async steer(input: AgentInput): Promise<boolean> {
@@ -346,13 +389,17 @@ class RpcAgent implements Agent {
 	}
 
 	async configure(settings: AgentSettings): Promise<void> {
+		// The running turn keeps its own: the settings wait for the next.
+		if (this.#turn) {
+			this.#next = settings;
+			return;
+		}
 		let client = this.#open();
 		if (settings.model) {
-			const slash = settings.model.indexOf("/");
-			const provider = settings.model.slice(0, slash);
+			const provider = providerOf(settings.model);
 			// The process runs on the sign-in of the model's provider: another provider may need another process.
 			client = await this.#onAccount(provider);
-			await client.request({ type: "set_model", provider, modelId: settings.model.slice(slash + 1) });
+			await client.request({ type: "set_model", provider, modelId: settings.model.slice(provider.length + 1) });
 		}
 		if (settings.effort) await client.request({ type: "set_thinking_level", level: settings.effort });
 	}
@@ -397,9 +444,10 @@ class RpcAgent implements Agent {
 		const copy = this.#run(this.#spec.resume(conversation), false);
 		try {
 			const next = turn === undefined ? undefined : await this.#nextTurn(copy, turn);
-			if (!next) await copy.request({ type: "clone" });
+			if (!next) await copy.request({ type: this.#spec.copyWhole });
 			else if (this.#spec.forkCuts === "before") await copy.request({ type: "fork", entryId: next.entry });
-			else await copy.request({ type: "fork", entryId: await this.#entryBefore(copy, next.entry) });
+			else if (next.parent) await copy.request({ type: "fork", entryId: next.parent });
+			else throw new Error(`${this.#spec.name} holds nothing before that turn`);
 			return decode(piState, await copy.request({ type: "get_state" }), "state").sessionId;
 		} finally {
 			await copy.close();
@@ -422,20 +470,37 @@ class RpcAgent implements Agent {
 	 * A message taken as a steer belongs to its turn. Which ones were is known while this agent runs; of a conversation
 	 * it went on with, each message before counts as a turn's.
 	 */
-	async #nextTurn(client: PiClient, turn: string): Promise<{ number: number; entry: string } | undefined> {
-		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
-		for (let number = Number(turn) + 1; number <= held.messages.length; number++) {
-			const message = held.messages[number - 1];
-			if (message && !this.#steered.has(number)) return { number, entry: message.entryId };
+	async #nextTurn(client: PiClient, turn: string): Promise<({ number: number } & BranchInput) | undefined> {
+		if (!/^\d+$/.test(turn)) throw new Error(`${this.#spec.name}'s conversation holds no message of that turn`);
+		const { inputs } = await this.#branch(client);
+		for (let number = Number(turn) + 1; number <= inputs.length; number++) {
+			const input = inputs[number - 1];
+			if (input && !this.#steered.has(number)) return { number, ...input };
 		}
 		return undefined;
 	}
 
-	async #entryBefore(client: PiClient, entry: string): Promise<string> {
-		const { entries } = decode(piEntries, await client.request({ type: "get_entries" }), "entries");
-		const parent = entries.find(candidate => candidate.id === entry)?.parentId;
-		if (!parent) throw new Error(`${this.#spec.name} holds nothing before that turn`);
-		return parent;
+	/**
+	 * The user's messages of the active branch, oldest first, with their entries; `whole` when the branch reads back
+	 * to the conversation's start.
+	 */
+	async #branch(client: PiClient): Promise<{ inputs: BranchInput[]; whole: boolean }> {
+		const { entries, leafId } = decode(piEntries, await client.request({ type: "get_entries" }), "entries");
+		const byId = new Map(entries.map(entry => [entry.id, entry]));
+		const inputs: BranchInput[] = [];
+		let at = leafId;
+		while (at) {
+			const entry = byId.get(at);
+			// The branch names an entry the agent did not give: what comes before it is unknown.
+			if (!entry) return { inputs: inputs.reverse(), whole: false };
+			const message = entry.type === "message" ? entry.message : undefined;
+			if (message?.role === "user") {
+				const { text, images } = userContent(message.content);
+				inputs.push({ entry: entry.id, ...(entry.parentId && { parent: entry.parentId }), text, images });
+			}
+			at = entry.parentId ?? null;
+		}
+		return { inputs: inputs.reverse(), whole: true };
 	}
 
 	async close(): Promise<void> {
@@ -522,6 +587,10 @@ class RpcAgent implements Agent {
 				this.#client = undefined;
 				if (this.#turn) this.#endTurn("failed", error ?? `${this.#spec.name} ended during the turn`);
 				for (const steer of this.#steers.splice(0)) steer.resolve(false);
+				// What ran it on an account goes with it: its tokens stay nowhere.
+				const account = this.#account;
+				this.#account = undefined;
+				await account?.close();
 				this.#emit({ type: "exit", ...(error && { error }) });
 				return;
 			}
@@ -536,21 +605,19 @@ class RpcAgent implements Agent {
 			case "agent_start":
 				// A run of steers left queued when the last one ended.
 				if (!turn) {
-					this.#turn = { id: String(this.#typed + 1), stopping: false };
-					this.#emit({ type: "turn_start", turn: this.#turn.id });
+					this.#turn = {
+						life: new TurnLife(String(this.#typed + 1), undefined, told => this.#emit(told)),
+						stopping: false,
+					};
+					this.#turn.life.begin();
 				}
 				return;
 			case "message_end": {
 				const { message } = event;
 				if (message.role === "user") {
-					// pi took the prompt: the turn begins here, the user's message first.
-					const prompt = turn?.prompt;
-					if (turn && prompt) {
-						turn.prompt = undefined;
+					// The agent took the prompt: the turn begins here, the user's message first.
+					if (turn?.life.begin()) {
 						this.#typed++;
-						this.#emit({ type: "turn_start", turn: turn.id });
-						this.#emit({ type: "input", id: prompt.id });
-						prompt.taken.resolve();
 						return;
 					}
 					const steer = this.#steers.shift();
@@ -584,13 +651,17 @@ class RpcAgent implements Agent {
 					turn.error = raw === undefined ? undefined : errorSentence(raw);
 					// pi's own sign-in ran out (its words, from pi-ai's auth): the user signs in again in pi.
 					const provider = raw && /^OAuth refresh failed for ([\w.-]+)/.exec(raw)?.[1];
+					const quoted = raw === undefined ? undefined : quotedError(raw);
 					if (raw && provider) {
 						turn.reason = "signed_out";
-						const why = quotedError(raw)?.message;
 						this.#emit({
 							type: "signed_out",
-							message: `${this.#spec.name} is signed out of ${provider}${why ? `: ${why}` : ""}. Run ${this.#spec.kind} in a terminal and sign in again with /login.`,
+							message: `${this.#spec.name} is signed out of ${provider}${quoted ? `: ${quoted.message}` : ""}. Run ${this.#spec.kind} in a terminal and sign in again with /login.`,
 						});
+					} else if (this.#account && quoted && /\b40[13]$/.test(quoted.said)) {
+						// The provider refused the account's token: Omoi Agent renews it, or takes another account.
+						turn.reason = "signed_out";
+						this.#emit({ type: "signed_out", message: `${this.#spec.name}: ${quoted.message}` });
 					}
 				} else turn.reason = undefined;
 				return;
@@ -749,16 +820,14 @@ class RpcAgent implements Agent {
 		const turn = this.#turn;
 		if (!turn) return;
 		this.#turn = undefined;
-		if (turn.prompt) {
-			// It never began: the prompt's caller hears why.
-			turn.prompt.taken.reject(new Error(error ?? `${this.#spec.name} ended before it took the prompt`));
-			return;
-		}
 		for (const request of this.#asks.keys()) {
 			this.#emit({ type: "request_closed", request });
 			this.answer(request, { type: "cancel" });
 		}
 		this.#calls.clear();
-		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
+		turn.life.end(
+			reason,
+			error ?? (turn.life.running ? undefined : `${this.#spec.name} ended before it took the prompt`),
+		);
 	}
 }
