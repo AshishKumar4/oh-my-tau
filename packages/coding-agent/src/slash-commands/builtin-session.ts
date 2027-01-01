@@ -454,15 +454,19 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { session } = runtime;
 			const text = command.args.trim() || newestAnswer(session.sessionManager.getBranch());
 			if (!text) return usage("Nothing to keep: the agent has not answered you yet. Use /keep <text>.", runtime);
-			const pins = [...session.pins.filter(pin => pin.text !== text), { text, at: Date.now() }];
-			const tokens = session.agent.tokenizer.countTokens(renderPins(pins));
+			let tokens = 0;
+			const isHeld = session.changePins(pins => {
+				const next = [...pins.filter(pin => pin.text !== text), { text, at: Date.now() }];
+				tokens = session.agent.tokenizer.countTokens(renderPins(next));
+				return tokens > PINS_TOKENS ? pins : next;
+			});
 			if (tokens > PINS_TOKENS) {
 				return usage(
 					`Too long to keep: with this, what is kept takes ${tokens.toLocaleString("en-US")} of at most ${PINS_TOKENS.toLocaleString("en-US")} tokens, and every agent carries it all the time. Keep the part that matters, or drop something (/kept).`,
 					runtime,
 				);
 			}
-			if (!session.setPins(pins)) return usage("Nothing can be kept: this session is not saved.", runtime);
+			if (!isHeld) return usage("Nothing can be kept: this session is not saved.", runtime);
 			await runtime.output(
 				`Kept: ${keptLine(text)}\nIt stays word for word through every compaction, here and in every subagent. /kept lists and drops.`,
 			);
@@ -488,13 +492,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return commandConsumed();
 			}
 			if (drop === "all") {
-				session.setPins([]);
+				session.changePins(() => []);
 				await runtime.output("Dropped everything that was kept.");
 				return commandConsumed();
 			}
 			const dropped = pins[Number(drop) - 1];
 			if (!dropped) return usage(`There is no number ${drop} in what is kept.`, runtime);
-			session.setPins(pins.filter(pin => pin !== dropped));
+			session.changePins(now => now.filter(pin => pin.at !== dropped.at || pin.text !== dropped.text));
 			await runtime.output(`Dropped: ${keptLine(dropped.text)}`);
 			return commandConsumed();
 		},
