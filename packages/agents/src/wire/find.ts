@@ -6,23 +6,28 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $which, compareVersions, isEnoent } from "@oh-my-pi/pi-utils";
 
-export interface ProgramSpec {
-	/** What people call it: "Claude Code". */
-	readonly name: string;
-	/** Its command: `claude`. */
-	readonly command: string;
+/** The oldest version of a program that works with Omoi, how its version reads, and how it is updated. */
+interface VersionCheck {
 	/** The oldest version that works with Omoi. */
 	readonly minVersion: string;
-	/** What the user does to get it: a sentence that ends the message. */
-	readonly install: string;
 	/** What the user does to update it. */
 	readonly update: string;
 	/** The version in what `<command> --version` printed. */
 	readonly version: (output: string) => string | undefined;
 }
 
+export type ProgramSpec = {
+	/** What people call it: "Claude Code". */
+	readonly name: string;
+	/** Its command: `claude`. */
+	readonly command: string;
+	/** What the user does to get it: a sentence that ends the message. */
+	readonly install: string;
+	/** Where no version is known to be too old, any found one works and none is asked for. */
+} & (VersionCheck | { readonly minVersion?: undefined });
+
 export type FoundProgram =
-	| { readonly found: true; readonly path: string; readonly version: string }
+	| { readonly found: true; readonly path: string; readonly version?: string }
 	| {
 			readonly found: false;
 			readonly reason: "missing" | "too_old" | "broken";
@@ -61,6 +66,7 @@ export async function findProgram(
 			message: `${spec.name} is not at ${binary}: ${spec.install}`,
 		};
 	}
+	if (spec.minVersion === undefined) return { found: true, path: binary };
 	const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 	let known = versions.get(binary);
 	if (known?.stamp !== stamp) {
