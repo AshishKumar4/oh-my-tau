@@ -74,6 +74,9 @@ function piFolders(cwd: string): PiFolders {
 	};
 }
 
+/** The folders this process's programs run in now. */
+const homesInUse = new Set<string>();
+
 function isRunning(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -86,27 +89,43 @@ function isRunning(pid: number): boolean {
 
 /**
  * pi on access tokens of Omoi Agent: a folder of pi's own (`PI_CODING_AGENT_DIR`) that holds everything of the user's
- * through links, but its sign-ins, which are the tokens as keys. pi sends a Claude OAuth token and a Codex access token
- * given as a key as it sends its own, and never renews a key: Omoi Agent does, between turns.
+ * through links, but its sign-ins, which are the tokens as pi keeps a sign-in: the access token, no refresh token, and
+ * an expiry pi never reaches, so it never renews one itself: Omoi Agent does, between turns. (As a key, pi takes no
+ * Codex model at all: its Codex models need a sign-in.)
  */
 async function piOnTokens({ own, homes }: PiFolders, tokens: ReadonlyMap<string, string>): Promise<RpcAccountRun> {
 	await fs.mkdir(path.join(own, "sessions"), { recursive: true });
 	await fs.mkdir(homes, { recursive: true, mode: 0o700 });
-	// Folders of processes that are gone hold tokens no one uses.
+	// Folders no program runs in hold tokens no one uses: of processes that are gone, or left here by a cleanup that
+	// failed.
 	for (const left of await fs.readdir(homes)) {
 		const pid = Number(/^home-(\d+)-/.exec(left)?.[1]);
-		if (pid && pid !== process.pid && !isRunning(pid))
-			await fs.rm(path.join(homes, left), { recursive: true, force: true });
+		const folder = path.join(homes, left);
+		const unused = pid === process.pid ? !homesInUse.has(folder) : pid > 0 && !isRunning(pid);
+		if (unused) await fs.rm(folder, { recursive: true, force: true });
 	}
 	const home = await fs.mkdtemp(path.join(homes, `home-${process.pid}-`));
+	homesInUse.add(home);
 	// Settings pi writes first land in the user's folder too.
 	const entries = new Set([...(await fs.readdir(own)), "settings.json"]);
 	for (const entry of entries) {
 		if (!entry.startsWith("auth.json")) await fs.symlink(path.join(own, entry), path.join(home, entry));
 	}
-	const auth = Object.fromEntries([...tokens].map(([provider, key]) => [provider, { type: "api_key", key }]));
+	const auth = Object.fromEntries(
+		[...tokens].map(([provider, access]) => [
+			provider,
+			{ type: "oauth", access, refresh: "", expires: Number.MAX_SAFE_INTEGER },
+		]),
+	);
 	await fs.writeFile(path.join(home, "auth.json"), JSON.stringify(auth), { mode: 0o600 });
-	return { env: { PI_CODING_AGENT_DIR: home }, close: () => fs.rm(home, { recursive: true, force: true }) };
+	return {
+		env: { PI_CODING_AGENT_DIR: home },
+		close: async () => {
+			// No program runs in it from now on: a cleanup that fails leaves it to the next sweep.
+			homesInUse.delete(home);
+			await fs.rm(home, { recursive: true, force: true });
+		},
+	};
 }
 
 const piSpec = (folders: PiFolders): RpcAgentSpec => ({

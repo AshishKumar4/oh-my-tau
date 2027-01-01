@@ -90,7 +90,7 @@ describe("agy as an agent over ACP", () => {
 		const turn = await run.turn();
 		expect(turn.slice(0, 2)).toEqual([
 			{ type: "turn_start", turn: expect.any(String) },
-			{ type: "input", id: "1" },
+			{ type: "input", id: "1", position: 0 },
 		]);
 		expect(text(turn)).toBe("Working on gemini-standin-flash at high.Done.");
 		expect(turn.find(event => event.type === "tool_start" && event.call === "call-1")).toMatchObject({
@@ -128,8 +128,8 @@ describe("agy as an agent over ACP", () => {
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
 		const steered = await run.turn();
 		expect(steered.filter(event => event.type === "input")).toEqual([
-			{ type: "input", id: "1" },
-			{ type: "input", id: "2" },
+			{ type: "input", id: "1", position: 0 },
+			{ type: "input", id: "2", position: 1 },
 		]);
 		expect(text(steered)).toBe("Waiting.Heard: also this");
 		expect(steered.filter(event => event.type === "turn_end")).toHaveLength(1);

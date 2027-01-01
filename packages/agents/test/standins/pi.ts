@@ -41,6 +41,24 @@ if (omp && resumed && !held) {
 	process.stderr.write(`No session found matching '${resumed}'\n`);
 	process.exit(1);
 }
+/** pi's folder, when it is given one: its sign-ins (`auth.json`) and settings, as pi reads them. */
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+const readJson = (name: string): Record<string, Record<string, unknown>> => {
+	const file = agentDir && path.join(agentDir, name);
+	return file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+};
+const auth = readJson("auth.json");
+const settings: Record<string, unknown> = readJson("settings.json");
+/** As pi has it: its Codex models need a sign-in; a key serves the others. */
+const hasAuth = (provider: string) =>
+	auth[provider]?.type === "oauth" || (auth[provider]?.type === "api_key" && provider !== "openai-codex");
+/** pi's default model from its settings, when it has a sign-in for it; pi's stand-in for none otherwise. */
+const defaultModel = (): { provider: string; id: string } => {
+	const { defaultProvider, defaultModel: id } = settings;
+	if (typeof defaultProvider !== "string" || typeof id !== "string") return { provider: "standin", id: "model-a" };
+	return hasAuth(defaultProvider) ? { provider: defaultProvider, id } : { provider: "unknown", id: "unknown" };
+};
+
 let session: Saved =
 	resumed && held
 		? load(resumed)
@@ -48,7 +66,7 @@ let session: Saved =
 				id: resumed ?? crypto.randomUUID(),
 				users: [],
 				abandoned: [],
-				model: { provider: "standin", id: "model-a" },
+				model: defaultModel(),
 				thinking: "medium",
 			};
 save(session);
@@ -87,13 +105,14 @@ const entries = () => {
 function key(): string {
 	const home = process.env.PI_CODING_AGENT_DIR;
 	if (!home) return "own";
-	const auth = JSON.parse(fs.readFileSync(path.join(home, "auth.json"), "utf8"));
+	const credential = auth[session.model.provider];
 	const links = fs
 		.readdirSync(home)
 		.filter(entry => fs.lstatSync(path.join(home, entry)).isSymbolicLink())
 		.sort();
 	const seen = [...args, ...Object.values(process.env)].some(value => value?.includes("token"));
-	return `${auth[session.model.provider]?.key ?? "none"}, links ${links.join(" ")}${seen ? ", in argv or env" : ""}`;
+	const secret = credential?.type === "oauth" ? credential.access : credential?.key;
+	return `${typeof secret === "string" ? secret : "none"}, links ${links.join(" ")}${seen ? ", in argv or env" : ""}`;
 }
 
 let failStats = false;
@@ -145,8 +164,19 @@ async function runPrompt(text: string, images: number, request: string | undefin
 	let result: { status: string; error?: { message: string; httpStatus?: number } } = { status: "completed" };
 	write({ type: "agent_start" });
 	addUser(text, images);
-	const word = text.trim().split(/\s+/)[0];
+	const credential = auth[session.model.provider];
+	// pi renews a sign-in about to run out first; one it cannot renew fails the run.
+	const expires = typeof credential?.expires === "number" ? credential.expires : Number.POSITIVE_INFINITY;
+	const outOfDate = credential?.type === "oauth" && expires < Date.now() + 5 * 60_000;
+	const word = outOfDate ? "out-of-date" : text.trim().split(/\s+/)[0];
 	switch (word) {
+		case "out-of-date":
+			say(
+				"",
+				"error",
+				`OAuth refresh failed for ${session.model.provider}: OpenAI Codex token refresh failed (401): Could not validate your refresh token. Please try signing in again.`,
+			);
+			break;
 		case "work": {
 			write({
 				type: "message_update",
@@ -299,6 +329,10 @@ process.stdin.on("data", chunk => {
 					models: [
 						{ provider: "standin", id: "model-a", name: "Model A", reasoning: true, input: ["text", "image"] },
 						{ provider: "standin", id: "model-b", name: "Model B", reasoning: false, input: ["text"] },
+						// pi lists the models it has a sign-in or a key for.
+						...(defaultModel().provider === "unknown" || defaultModel().provider === "standin"
+							? []
+							: [{ ...defaultModel(), name: defaultModel().id, reasoning: true, input: ["text"] }]),
 					],
 				});
 				break;
