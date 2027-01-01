@@ -6,7 +6,7 @@ import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { AgentMode } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
 import { claudeSaved } from "../src/saved";
-import { forkConversation } from "../src/session/run";
+import { forkConversation } from "../src/session/serve";
 import { entryOf, home, run, type Running, stops, useHomes } from "./harness";
 import { standinProgram } from "./standins/launch";
 

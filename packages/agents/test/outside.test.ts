@@ -5,7 +5,7 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { AgentEvent } from "../src/agent";
-import { forkConversation } from "../src/session/run";
+import { forkConversation } from "../src/session/serve";
 import { entryOf, type Frame, run, type Running, stops, useHomes } from "./harness";
 import { StandIn, StandInStore, type Step } from "./stand-in";
 
