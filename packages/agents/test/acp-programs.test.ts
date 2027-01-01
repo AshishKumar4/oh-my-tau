@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
+import { type Agent, type AgentEvent, type AgentSettings, Refused } from "../src/agent";
 import { agentName, agentOffers, knownAgent } from "../src/known";
 
 const ASK: AgentSettings = { mode: { approval: "ask", plan: false } };
@@ -212,6 +212,49 @@ describe("agents that speak ACP", () => {
 			expect(unsure.run.events.filter(event => event.type === "input")).toEqual([{ type: "input", id: "3" }]);
 			await unsure.run.agent.close();
 		}
+	});
+
+	it("tells a prompt the agent answers with an error in its words: a failed turn where it kept it, refused where not", async () => {
+		await using dir = await TempDir.create("@acp-programs-");
+		const bin = dir.join("bin");
+		await fs.mkdir(bin);
+		const acpFile = dir.join("agents", "acp.json");
+		const standin = await acpStandin(bin, "agent");
+		await Bun.write(
+			acpFile,
+			JSON.stringify({
+				keeps: { name: "Keeps", command: [standin, "--gemini-dir", dir.join("keeps"), "--keeps-refused"] },
+				drops: { name: "Drops", command: [standin, "--gemini-dir", dir.join("drops")] },
+			}),
+		);
+		const places = { acpFile, env: { PATH: bin } };
+		const inputs = (events: AgentEvent[]) => events.filter(event => event.type === "input");
+
+		// As OpenCode at its free limit: it keeps the message and answers no. The turn the message began failed.
+		const keeps = await started("keeps", dir.path(), places);
+		await keeps.agent.open(undefined, ASK);
+		await keeps.agent.prompt({ id: "1", text: "refuse" });
+		const failed = await keeps.turnEnd();
+		expect(inputs(failed)).toEqual([{ type: "input", id: "1", position: 0 }]);
+		expect(failed.at(-1)).toMatchObject({
+			type: "turn_end",
+			reason: "failed",
+			error: "Internal error: Free usage limit reached.",
+		});
+		await keeps.agent.prompt({ id: "2", text: "two" });
+		expect(inputs(await keeps.turnEnd())).toEqual([{ type: "input", id: "2", position: 1 }]);
+		await keeps.agent.close();
+
+		// One that keeps nothing of it: refused, in its words, and the next message goes in its place.
+		const drops = await started("drops", dir.path(), places);
+		await drops.agent.open(undefined, ASK);
+		const refusal = drops.agent.prompt({ id: "1", text: "refuse" });
+		await expect(refusal).rejects.toBeInstanceOf(Refused);
+		await expect(refusal).rejects.toThrow("Internal error: Free usage limit reached.");
+		expect(drops.events.some(event => event.type === "turn_start" || event.type === "input")).toBe(false);
+		await drops.agent.prompt({ id: "2", text: "two" });
+		expect(inputs(await drops.turnEnd())).toEqual([{ type: "input", id: "2", position: 0 }]);
+		await drops.agent.close();
 	});
 
 	it("keeps a message's chunks together, told again with its id, whatever the agent tells between them", async () => {

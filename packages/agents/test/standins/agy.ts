@@ -2,7 +2,8 @@
  * A stand-in for `agy acp --gemini-dir <home>` speaking ACP, for tests. Conversations are kept in the home, so
  * another process on the same home loads them. Each prompt's first word picks what the turn does: `work` (thinking,
  * text, a command asked for, an edit with its diff, the plan, usage), `ask` (a form), `wait` (holds until cancelled or
- * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), `hush` (ends the turn
+ * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), `refuse` (answers the prompt
+ * with an error, keeping the message with `--keeps-refused`), `hush` (ends the turn
  * saying nothing), anything else (one line of text). As it loads a conversation it tells each message again, a
  * picture or text a chunk, each with its message's id but with `--no-message-ids`, and with `--between` something
  * else after each picture.
@@ -188,6 +189,14 @@ new AgentSideConnection(
 				if (text.trim() === "die") process.exit(1);
 				const saved = load(sessionId);
 				const images = prompt.filter(block => block.type === "image").length;
+				if (text.trim() === "refuse") {
+					// As OpenCode at its free limit: the message is kept (with `--keeps-refused`), the prompt answered no.
+					if (args.includes("--keeps-refused")) {
+						saved.said.push({ role: "user", text });
+						save(sessionId, saved);
+					}
+					throw RequestError.internalError({ errorName: "provider.free-limit" }, "Free usage limit reached.");
+				}
 				saved.said.push({ role: "user", text, ...(images > 0 && { images }) });
 				const { promise, resolve } = Promise.withResolvers<PromptResponse>();
 				const turn = new Running(resolve);

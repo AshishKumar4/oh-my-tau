@@ -53,6 +53,11 @@ interface Pending {
 	reject(error: Error): void;
 }
 
+/** The program answered a command with an error, in its own words: it did not do it. */
+export class CommandRefused extends Error {
+	override readonly name = "CommandRefused";
+}
+
 export class PiClient {
 	readonly #program: AgentProgram;
 	readonly #options: PiStartOptions;
@@ -129,7 +134,7 @@ export class PiClient {
 			if (!pending || response.id === undefined) return;
 			this.#pending.delete(response.id);
 			if (response.success) pending.resolve(response.data);
-			else pending.reject(new Error(response.error ?? `${this.#options.name} refused ${response.command}`));
+			else pending.reject(new CommandRefused(response.error ?? `${this.#options.name} refused ${response.command}`));
 			return;
 		}
 		if (frame.type === "extension_ui_request") {

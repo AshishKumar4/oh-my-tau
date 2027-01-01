@@ -19,11 +19,12 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
+import { Refused } from "../agent";
 import { sessionPath } from "../diff";
 import { imageParts } from "../images";
 import { TurnLife } from "../turn";
 import { frameProblem } from "../wire/process";
-import { type PiClientEvent, PiClient } from "../wire/pi/client";
+import { CommandRefused, type PiClientEvent, PiClient } from "../wire/pi/client";
 import {
 	type PiEvent,
 	type PiUiRequest,
@@ -493,7 +494,8 @@ class RpcAgent implements Agent {
 			);
 		} catch (error) {
 			if (this.#turn === turn) this.#endTurn("failed", error instanceof Error ? error.message : String(error));
-			throw error;
+			// Its answer to the prompt, before it took it: the conversation holds nothing of it.
+			throw error instanceof CommandRefused ? new Refused(error.message) : error;
 		}
 		const local = localPrompt(answer);
 		if (!(local instanceof type.errors) && this.#turn === turn) {
@@ -521,7 +523,7 @@ class RpcAgent implements Agent {
 		} catch (error) {
 			const at = this.#steers.indexOf(steer);
 			if (at >= 0) this.#steers.splice(at, 1);
-			throw error;
+			throw error instanceof CommandRefused ? new Refused(error.message) : error;
 		}
 		return promise;
 	}

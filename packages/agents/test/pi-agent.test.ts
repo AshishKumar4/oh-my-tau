@@ -5,7 +5,14 @@ import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
-import type { Agent, AgentCredentials, AgentEvent, AgentSettings, AgentStart } from "../src/agent";
+import {
+	type Agent,
+	type AgentCredentials,
+	type AgentEvent,
+	type AgentSettings,
+	type AgentStart,
+	Refused,
+} from "../src/agent";
 import { findOmp, ompAgent } from "../src/agents/omp";
 import { type PiFolders, piAgent, piSessionFile } from "../src/agents/pi";
 import { piSaved } from "../src/saved";
@@ -218,6 +225,17 @@ describe("pi as an agent over its RPC", () => {
 		});
 		expect(out.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
 		expect(JSON.stringify(out)).not.toContain('{"error"');
+
+		// A prompt pi answers no to, before it takes it: its words, no turn, and the next one goes.
+		const before = run.events.length;
+		const refusal = run.agent.prompt({ id: "7", text: "refuse" });
+		await expect(refusal).rejects.toBeInstanceOf(Refused);
+		await expect(refusal).rejects.toThrow("No API key found for standin.");
+		expect(run.events.slice(before).some(event => event.type === "turn_start" || event.type === "input")).toBe(false);
+		await run.agent.prompt({ id: "8", text: "hello" });
+		expect((await run.turn()).filter(event => event.type === "input")).toEqual([
+			{ type: "input", id: "8", position: 7 },
+		]);
 		await run.agent.close();
 	});
 

@@ -489,6 +489,17 @@ process.stdin.on("data", chunk => {
 					respond(id, command.type, { agentInvoked: false });
 					break;
 				}
+				// `refuse`: answered no before the run, as pi answers a prompt it has no model or key for.
+				if (command.message.trim() === "refuse") {
+					write({
+						id,
+						type: "response",
+						command: command.type,
+						success: false,
+						error: "No API key found for standin.",
+					});
+					break;
+				}
 				respond(id, command.type);
 				void runPrompt(command.message, command.images?.length ?? 0, id);
 				break;

@@ -4,7 +4,7 @@
  * failed) comes in an {@link AcpAgentSpec}; everything else is here once.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
 	type AvailableCommand,
 	type ContentBlock,
@@ -42,6 +42,7 @@ import type {
 	Question,
 	TurnEndReason,
 } from "../agent";
+import { Refused } from "../agent";
 import { diffTexts, sessionPath } from "../diff";
 import { TurnLife } from "../turn";
 import { AcpClient } from "../wire/acp/client";
@@ -93,6 +94,11 @@ const TURN_UPDATES: Record<string, true> = {
 	tool_call_update: true,
 	plan: true,
 };
+
+/** The agent's answer to a prompt, an error, told before any of a turn. */
+class Answered {
+	constructor(readonly error: RequestError) {}
+}
 
 /**
  * The user's messages of a conversation an ACP agent tells again as it loads it, a chunk (a picture, words, a file)
@@ -229,6 +235,8 @@ class AcpAgent implements Agent {
 	#prompts = 0;
 	/** The user's messages of the conversation loading now, as the agent tells them again. */
 	#replay: Replay | undefined;
+	/** The conversation loads again only to count its inputs. */
+	#recounting = false;
 	readonly #calls = new Map<string, Tracked>();
 	readonly #asks = new Map<string, Ask>();
 	/** Resolves when no question or permission waits for the user. */
@@ -346,9 +354,25 @@ class AcpAgent implements Agent {
 			line: "",
 		};
 		this.#turn = turn;
+		const held = this.#held;
 		const outcome = await this.#send(turn, input);
+		if (outcome === "taken") return;
 		if (outcome === "refused") throw new Error(`${this.#spec.name} did not take the prompt now`);
-		if (outcome !== "taken") throw outcome;
+		if (!(outcome instanceof Answered)) throw outcome;
+		// It answered the prompt with an error, before any of a turn: the conversation holds the prompt or not.
+		const signedOut = this.#spec.isSignedOut(outcome.error);
+		if (signedOut) this.#emit({ type: "signed_out", message: this.#spec.signIn });
+		const words = signedOut ? this.#spec.signIn : outcome.error.message;
+		if ((await this.#kept(held)) && this.#turn === turn) {
+			// It holds it: the turn it began failed, in the agent's words.
+			turn.life.begin(held);
+			this.#endTurn(signedOut ? "signed_out" : "failed", words);
+			return;
+		}
+		this.#endTurn(signedOut ? "signed_out" : "failed", words);
+		// Signed out, the prompt waits for the sign-in; anything else is the agent's answer to it.
+		if (signedOut) throw new Error(words);
+		throw new Refused(words);
 	}
 
 	async steer(input: AgentInput): Promise<boolean> {
@@ -359,7 +383,14 @@ class AcpAgent implements Agent {
 			// The agent refuses a prompt while it waits for the user's answer.
 			await this.#answered.promise;
 			if (this.#turn !== turn) return false;
+			const held = this.#held;
 			const outcome = await this.#send(turn, input);
+			if (outcome instanceof Answered) {
+				// Its answer to the steer, an error: the turn goes on, holding it or not.
+				if (!(await this.#kept(held))) throw new Refused(outcome.error.message);
+				this.#emit({ type: "input", id: input.id, ...(held !== undefined && { position: held }) });
+				return true;
+			}
 			if (outcome !== "refused") return outcome === "taken";
 			// It asks for the prompt again once the answer it waited on reached it.
 			await Bun.sleep(STEER_AGAIN_MS);
@@ -484,9 +515,10 @@ class AcpAgent implements Agent {
 	/**
 	 * Sends `input` as the turn's prompt. Resolves `taken` once the agent took it (`input` told): for the turn's first
 	 * prompt when the turn begins ({@link Turn.life}), for a steer when the prompt it replaced answers. `refused` when
-	 * the agent would not take it now; the error when it will not.
+	 * the agent would not take it now; {@link Answered} when it answered it with an error before any of a turn, which
+	 * leaves the turn to the caller; the error when the prompt went nowhere.
 	 */
-	#send(turn: Turn, input: AgentInput): Promise<"taken" | "refused" | Error> {
+	#send(turn: Turn, input: AgentInput): Promise<"taken" | "refused" | Answered | Error> {
 		const { connection } = this.#open();
 		const prompt = ++this.#prompts;
 		const replaced = turn.prompt;
@@ -495,7 +527,7 @@ class AcpAgent implements Agent {
 			...(input.images ?? []).map(image => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
 			{ type: "text", text: input.text },
 		];
-		const outcome = Promise.withResolvers<"taken" | "refused" | Error>();
+		const outcome = Promise.withResolvers<"taken" | "refused" | Answered | Error>();
 		if (replaced === 0) {
 			turn.life.taken.then(
 				() => outcome.resolve("taken"),
@@ -515,15 +547,21 @@ class AcpAgent implements Agent {
 			error =>
 				this.#queue(() => {
 					const said = error instanceof Error ? error : new Error(`${this.#spec.name} refused the prompt`);
+					const answered = error instanceof RequestError && !this.#spec.isBusy(error);
 					if (replaced !== 0 && this.#replacements.delete(replaced)) {
 						turn.prompt = replaced;
-						outcome.resolve(this.#spec.isBusy(error) ? "refused" : said);
+						outcome.resolve(this.#spec.isBusy(error) ? "refused" : answered ? new Answered(error) : said);
 						return;
 					}
 					if (this.#turn !== turn || turn.prompt !== prompt) return;
+					// Its answer, before any of a turn: the prompt's caller tells what it was.
+					if (answered && !turn.life.running) {
+						outcome.resolve(new Answered(error));
+						return;
+					}
+					// The prompt went nowhere (the agent ended), or the turn it began failed so.
 					const signedOut = this.#spec.isSignedOut(error);
 					if (signedOut) this.#emit({ type: "signed_out", message: this.#spec.signIn });
-					// Refused before the agent took it, no turn began: the prompt's caller hears why.
 					this.#endTurn(signedOut ? "signed_out" : "failed", signedOut ? this.#spec.signIn : said.message);
 				}),
 		);
@@ -595,9 +633,9 @@ class AcpAgent implements Agent {
 
 	async #update({ update }: SessionNotification): Promise<void> {
 		// A conversation loading replays its turns; what it tells of the session itself (its commands, settings, title)
-		// stands as told.
+		// stands as told, but where it is loaded again only to be counted: that is known already.
 		const turns = Object.hasOwn(TURN_UPDATES, update.sessionUpdate);
-		if (this.#replay && turns) {
+		if (this.#replay && (turns || this.#recounting)) {
 			this.#replay.take(update);
 			return;
 		}
@@ -667,6 +705,43 @@ class AcpAgent implements Agent {
 				return;
 			default:
 				return;
+		}
+	}
+
+	/**
+	 * Whether the conversation holds a prompt the agent answered with an error, `held` its inputs before it: counted
+	 * again by loading the conversation anew, which tells its inputs again. False too where that cannot be counted (the
+	 * agent loads no conversation, or tells it without naming its messages): then what it holds is not known after it.
+	 */
+	async #kept(held: number | undefined): Promise<boolean> {
+		const count = await this.#recount();
+		this.#held = count;
+		return count !== undefined && held !== undefined && count > held;
+	}
+
+	/** How many inputs the conversation holds now, as the agent tells it again; undefined where it cannot tell. */
+	async #recount(): Promise<number | undefined> {
+		if (!this.capabilities.resume) return undefined;
+		const { connection } = this.#open();
+		const replay = new Replay();
+		this.#replay = replay;
+		this.#recounting = true;
+		try {
+			await this.#call(() =>
+				connection.loadSession({ cwd: this.#start.cwd, mcpServers: [], sessionId: this.#conversation() }),
+			);
+			// Updates told while loading are queued before the answer.
+			await this.#work;
+			return replay.inputs()?.length;
+		} catch (error) {
+			logger.warn("An ACP agent's conversation could not be counted again", {
+				agent: this.#spec.name,
+				error: String(error),
+			});
+			return undefined;
+		} finally {
+			this.#replay = undefined;
+			this.#recounting = false;
 		}
 	}
 
