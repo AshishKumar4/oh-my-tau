@@ -606,12 +606,18 @@ class RpcAgent implements Agent {
 		}
 	}
 
-	async fork(conversation: string, turn?: string): Promise<string> {
+	async fork(conversation: string, turn?: string, model?: string): Promise<string> {
 		// A fork moves the process it runs in onto the copy: a second one does it, and this one stays as it was. It
 		// runs on the account the session picked for the conversation's model, before anything else: none served,
-		// none runs.
+		// none runs. Its model is the one the program saved, else the session's.
 		const accounts = this.#spec.accounts;
-		const tokens = accounts && (await this.#tokens(await accounts.providerOf(conversation)));
+		const provider = accounts && ((await accounts.providerOf(conversation)) ?? (model && providerOf(model)));
+		if (accounts && this.#start.credentials && !provider) {
+			throw new Error(
+				`${this.#spec.name} cannot tell which account a copy of this conversation runs on: it names no model yet.`,
+			);
+		}
+		const tokens = accounts && (await this.#tokens(provider));
 		const account = accounts && tokens?.size ? await accounts.prepare(tokens) : undefined;
 		const copy = this.#run(this.#spec.resume(conversation), false, account?.env);
 		// The steers this agent saw taken are known of the conversation it has open.

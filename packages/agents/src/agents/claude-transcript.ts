@@ -15,6 +15,8 @@ export const INTERRUPT_MARKERS: Record<string, true> = {
 
 interface Entry {
 	uuid: string;
+	/** The record it is a copy of, in the conversation it was copied from; itself for one that is no copy. */
+	origin: string;
 	parent: string | undefined;
 	/** A message of the user: its text and pictures; undefined for every other entry. */
 	typed: Typed | undefined;
@@ -112,7 +114,7 @@ export async function readConversation(configDir: string, cwd: string, id: strin
 		}
 		if (!isRecord(record) || typeof record.uuid !== "string" || record.isSidechain === true) continue;
 		const parent = typeof record.parentUuid === "string" ? record.parentUuid : undefined;
-		entries.set(record.uuid, { uuid: record.uuid, parent, typed: typedMessage(record) });
+		entries.set(record.uuid, { uuid: record.uuid, origin: originOf(record), parent, typed: typedMessage(record) });
 		last = record.uuid;
 	}
 	const chain: Entry[] = [];
@@ -128,8 +130,19 @@ export async function readConversation(configDir: string, cwd: string, id: strin
 }
 
 /** The messages of the user, with the uuid each was sent with, oldest first; pictures alone count as one. */
-export function typedInputs(chain: readonly Entry[]): ({ uuid: string } & Typed)[] {
-	return chain.flatMap(entry => (entry.typed === undefined ? [] : [{ uuid: entry.uuid, ...entry.typed }]));
+export function typedInputs(chain: readonly Entry[]): ({ uuid: string; origin: string } & Typed)[] {
+	return chain.flatMap(entry =>
+		entry.typed === undefined ? [] : [{ uuid: entry.uuid, origin: entry.origin, ...entry.typed }],
+	);
+}
+
+/**
+ * The record a record of a Claude transcript stands for: itself, or, in a copy of a conversation, the record it was
+ * copied from (`forkedFrom`), which a copy may give a fresh uuid. An input is known by it across copies.
+ */
+export function originOf(record: Record<string, unknown>): string {
+	const from = isRecord(record.forkedFrom) ? record.forkedFrom.messageUuid : undefined;
+	return typeof from === "string" ? from : String(record.uuid);
 }
 
 /**

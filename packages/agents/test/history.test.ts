@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { claudeLink, claudeStep } from "../src/agents/claude-translate";
 import { ends, jsonRecords, standing, WINDOW } from "../src/history";
+import { codexSaved } from "../src/saved";
 
 /** A Claude transcript's lines: typed messages and answers, each answer `size` bytes of words. */
 function transcript(turns: readonly { typed: string; answer: number }[]) {
@@ -68,5 +69,30 @@ describe("a conversation file's end", () => {
 		expect(await standing(file, claudeLink, claudeStep)).toBe(ids[0]?.answer);
 		await fs.appendFile(file, "\n");
 		expect((await Array.fromAsync(jsonRecords(file))).length).toBe(3);
+	});
+
+	it("of Codex is its last turn that ended, though the end holds only later work", async () => {
+		await using dir = await TempDir.create("@history-");
+		const id = crypto.randomUUID();
+		const file = dir.join("codex", "sessions", "2026", "01", "01", `rollout-2026-01-01T00-00-00-${id}.jsonl`);
+		const event = (payload: Record<string, unknown>) => JSON.stringify({ type: "event_msg", payload });
+		const work = (size: number) =>
+			JSON.stringify({
+				type: "response_item",
+				payload: { type: "message", role: "assistant", content: "w".repeat(size) },
+			});
+		await Bun.write(
+			file,
+			`${[
+				JSON.stringify({ type: "session_meta", payload: { id, cwd: "/work" } }),
+				event({ type: "task_complete", turn_id: "a" }),
+				work(3 * WINDOW),
+				event({ type: "task_complete", turn_id: "b" }),
+				// A turn still running, longer than the end read first.
+				event({ type: "task_started", turn_id: "c" }),
+				work(3 * WINDOW),
+			].join("\n")}\n`,
+		);
+		expect(await codexSaved(dir.join("codex")).cursor(id, "/work")).toBe("b");
 	});
 });

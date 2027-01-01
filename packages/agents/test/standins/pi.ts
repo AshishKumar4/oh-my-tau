@@ -566,7 +566,29 @@ process.stdin.on("data", chunk => {
 						: omp
 							? session.users.findIndex(user => `${user.entryId}-r` === command.entryId) + 1
 							: session.users.findIndex(user => user.entryId === command.entryId);
-				session = { ...session, id: crypto.randomUUID(), users: session.users.slice(0, at) };
+				const cut = session.users[at]?.entryId;
+				const from = written() ? session.file : undefined;
+				session = { ...session, id: crypto.randomUUID(), users: session.users.slice(0, at), file: undefined };
+				unwritten = [];
+				if (from && !omp) {
+					// As pi: a file of its own, with the source's entries before the cut under their ids.
+					const lines = fs.readFileSync(from, "utf8").trim().split("\n").slice(1);
+					const end = cut === undefined ? lines.length : lines.findIndex(line => JSON.parse(line).id === cut);
+					const kept = lines.slice(0, end < 0 ? lines.length : end);
+					const header = {
+						type: "session",
+						version: 3,
+						id: session.id,
+						timestamp: new Date().toISOString(),
+						cwd: process.cwd(),
+					};
+					session.file = path.join(
+						path.dirname(from),
+						`${new Date().toISOString().replace(/[:.]/g, "-")}_${session.id}.jsonl`,
+					);
+					fs.writeFileSync(session.file, `${[JSON.stringify(header), ...kept].join("\n")}\n`);
+					session.leaf = kept.length > 0 ? JSON.parse(kept.at(-1) ?? "{}").id : undefined;
+				}
 				save(session);
 				respond(id, command.type, { cancelled: false });
 				break;

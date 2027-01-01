@@ -170,9 +170,10 @@ export interface Agent {
 	/**
 	 * A new conversation holding `conversation` up to `turn`, else all its program finished of it. It need not be
 	 * open here, and a program that has it open elsewhere goes on undisturbed; this agent stays as it was. Only with
-	 * {@link AgentCapabilities.fork}.
+	 * {@link AgentCapabilities.fork}. `model`: the one the session runs the conversation on, as
+	 * {@link AgentSettings.model}: the account the copy is made on is its provider's where the program keeps none yet.
 	 */
-	fork(conversation: string, turn?: string): Promise<string>;
+	fork(conversation: string, turn?: string, model?: string): Promise<string>;
 	/** Drops every turn after `turn`. Only with {@link AgentCapabilities.rewind}. */
 	rewind(turn: string): Promise<void>;
 	/** Stops the program. The conversation stays where the agent keeps it. */

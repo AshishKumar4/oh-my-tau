@@ -5,9 +5,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentEvent } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { inputId } from "../src/agents/claude-transcript";
 import { WentBack } from "../src/history";
-import { lastRead } from "../src/session/line";
+import { LINE_ENTRY, lastRead } from "../src/session/line";
 import {
 	claudeSaved,
 	codexSaved,
@@ -21,6 +22,16 @@ import {
 import { standinProgram } from "./standins/launch";
 
 const YOLO = { mode: { approval: "yolo" as const, plan: false } };
+
+/** Each user message of a transcript's entries with the record beside it of its entry in the program's conversation. */
+function inputsWithEntries(entries: readonly SessionEntry[]): { text: unknown; took: unknown }[] {
+	return entries.flatMap((entry, at) => {
+		if (entry.type !== "message" || entry.message.role !== "user") return [];
+		const next = entries[at + 1];
+		const took = next?.type === "custom" && next.customType === LINE_ENTRY ? next.data : undefined;
+		return [{ text: entry.message.content, took }];
+	});
+}
 
 /** The one project folder of Claude's config folder `home`. */
 async function projectOf(home: string): Promise<string> {
@@ -291,6 +302,10 @@ describe("conversations the programs keep", () => {
 		expect(record?.type === "custom" && record.data).toEqual({ agent: "claude", conversation: row.id });
 		// The session reads on from where the import read to.
 		expect(lastRead(entries, row.id)?.cursor).toBe(worked.cursor);
+		// Each input with its record in Claude's conversation beside it, as the session keeps one typed there.
+		expect(inputsWithEntries(entries)).toEqual([
+			{ text: "work", took: { op: "took", entry: expect.any(String), position: 0, v: expect.any(Number) } },
+		]);
 		const messages = entries.flatMap(entry => (entry.type === "message" ? [entry] : []));
 		// The user's message, its entry too, at the time Claude kept it.
 		const kept = (await Bun.file(path.join(home, "projects", await projectOf(home), `${row.id}.jsonl`)).text())
@@ -462,6 +477,9 @@ describe("conversations the programs keep", () => {
 		const entries = manager.getEntries();
 		await manager.close();
 		expect(lastRead(entries, row.id)?.cursor).toBe("a2");
+		expect(inputsWithEntries(entries).map(input => input.took)).toEqual([
+			{ op: "took", entry: "u1", position: 0, v: expect.any(Number) },
+		]);
 		expect(
 			(await Array.fromAsync(piSaved(sessions).history(id, "/work/app"))).find(
 				({ event }) => event.type === "user_message",

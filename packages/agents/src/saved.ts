@@ -19,7 +19,7 @@ import { piHistory, piLink, piSessionFile, piStep } from "./agents/pi";
 import { ends, jsonRecords, records, standing, type TimedEvent, WentBack } from "./history";
 import { Steps } from "./session/steps";
 import { findCodex } from "./wire/codex/program";
-import { LINE_ENTRY, readRecord } from "./session/line";
+import { LINE_ENTRY, lineData, readRecord } from "./session/line";
 import { AGENT_SESSION_ENTRY, type AgentSessionRecord } from "./session/session";
 import { transcriptFile, typedMessage } from "./agents/claude-transcript";
 import { piSessionsDir } from "./wire/pi/program";
@@ -139,11 +139,15 @@ function codexTurnEnded(record: Record<string, unknown>): string | undefined {
 	return ended && typeof said.turn_id === "string" ? said.turn_id : undefined;
 }
 
-/** Where a Codex rollout stands: its last turn that ended. Read from the file's end; all of it when that tells none. */
+/**
+ * Where a Codex rollout stands: its last turn that ended. Read from the file's end; all of it when that tells none:
+ * the file's start never answers for its end.
+ */
 async function codexStanding(file: string): Promise<string | undefined> {
-	const { head, tail } = await ends(file);
-	const near = [...head, ...tail].findLast(record => codexTurnEnded(record) !== undefined);
+	const { head, tail, whole } = await ends(file);
+	const near = (whole ? head : tail).findLast(record => codexTurnEnded(record) !== undefined);
 	if (near) return codexTurnEnded(near);
+	if (whole) return undefined;
 	let last: string | undefined;
 	for await (const record of jsonRecords(file)) last = codexTurnEnded(record) ?? last;
 	return last;
@@ -638,6 +642,18 @@ export async function importConversation(
 			for (const { at, event } of turn) {
 				time = at;
 				steps.write(event);
+				// Each input with its record in the program's conversation, as the session keeps one typed there: the
+				// same words typed again after going back there are another input.
+				if (event.type === "user_message" && event.entry !== undefined) {
+					manager.appendCustomEntry(
+						LINE_ENTRY,
+						lineData({
+							op: "took",
+							entry: event.entry,
+							...(event.position !== undefined && { position: event.position }),
+						}),
+					);
+				}
 			}
 			turn = [];
 			through = told.cursor ?? through;

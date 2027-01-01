@@ -61,17 +61,30 @@ if (resumed) {
 		process.stderr.write(`No message found with message.uuid of: ${at}\n`);
 		process.exit(1);
 	}
+	last = at;
 	if (args.includes("--fork-session")) {
+		// As Claude's own fork: each record copied under a fresh uuid, naming the one it was copied from.
 		const byId = new Map(entries.map(entry => [entry.uuid, entry]));
+		const chain: typeof entries = [];
 		for (
 			let entry = at ? byId.get(at) : undefined;
 			entry;
 			entry = entry.parentUuid ? byId.get(entry.parentUuid) : undefined
 		) {
-			copied.unshift({ ...entry, sessionId });
+			chain.unshift(entry);
 		}
+		const fresh = new Map(chain.map(entry => [entry.uuid, crypto.randomUUID()]));
+		for (const entry of chain) {
+			copied.push({
+				...entry,
+				sessionId,
+				uuid: fresh.get(entry.uuid),
+				parentUuid: entry.parentUuid ? (fresh.get(entry.parentUuid) ?? null) : null,
+				forkedFrom: { sessionId: resumed, messageUuid: entry.uuid },
+			});
+		}
+		last = at ? (fresh.get(at) ?? null) : null;
 	}
-	last = at;
 }
 function save(entry: { type: string; uuid: string; message?: object; [field: string]: unknown }) {
 	fs.mkdirSync(projectDir, { recursive: true });

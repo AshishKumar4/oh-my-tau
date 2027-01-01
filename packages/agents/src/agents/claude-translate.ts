@@ -11,7 +11,7 @@ import { sessionPath, unifiedDiff } from "../diff";
 import { mcpToolName } from "../mcp";
 import { textBlock, thinkingBlock, toolResultBlock, toolUseBlock } from "../wire/claude/protocol";
 import { branchOf, jsonRecords, type Link, type Step, type TimedEvent, TurnEnds, WentBack } from "../history";
-import { INTERRUPT_MARKERS, inputId, typedMessage } from "./claude-transcript";
+import { INTERRUPT_MARKERS, inputId, originOf, typedMessage } from "./claude-transcript";
 
 // Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
 const bashInput = type({ command: "string" });
@@ -342,8 +342,8 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 					type: "user_message",
 					text: typed?.text ?? "",
 					...(images.length > 0 && { images }),
-					entry: record.uuid,
-					id: inputId(record.uuid),
+					entry: originOf(record),
+					id: inputId(originOf(record)),
 					...(place !== undefined && { position: place }),
 				},
 			});

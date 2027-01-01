@@ -363,6 +363,18 @@ describe("pi as an agent over its RPC", () => {
 		expect((await forking.agent.open(copy, SETTINGS)).inputs?.map(input => input.text)).toEqual(["hello"]);
 		await forking.agent.close();
 
+		// A conversation pi saved nothing of yet: the copy runs on the account of the session's model; with no model
+		// known, there is no copy.
+		const fresh = await start(dir, { credentials, folders });
+		const { id: unsaved } = await fresh.agent.open(undefined, SETTINGS);
+		await fresh.agent.close();
+		asked.length = 0;
+		const early = await start(dir, { credentials, folders });
+		await early.agent.fork(unsaved, undefined, "openai-codex/gpt-6.1-sol");
+		expect(asked).toEqual(["openai-codex"]);
+		await expect(early.agent.fork(unsaved)).rejects.toThrow("cannot tell which account");
+		await early.agent.close();
+
 		serves = false;
 		const refused = await start(dir, { credentials, folders });
 		await expect(refused.agent.fork(id)).rejects.toThrow("Every account is held");
