@@ -149,11 +149,12 @@ export class ReadIn {
 				this.#write(at, event);
 				continue;
 			}
-			const entry = event.entry;
+			const { entry, origin } = event;
 			const input = this.#comparison.next(
 				{
 					...(event.id !== undefined && { id: event.id }),
 					...(entry !== undefined && { entry }),
+					...(origin !== undefined && { origin }),
 					text: event.text,
 					...(event.images?.length && { images: event.images.length }),
 				},
@@ -168,10 +169,15 @@ export class ReadIn {
 				const id =
 					input.id ??
 					(event.id !== undefined && record.ids.has(event.id) ? event.id : undefined) ??
-					(entry === undefined ? undefined : record.byEntry.get(entry));
-				// Its record in the program's conversation is noted where the transcript lacked it.
-				if (entry !== undefined && !record.entries.has(entry) && id !== undefined)
-					this.#note({ op: "took", id, entry });
+					(entry === undefined ? undefined : record.byEntry.get(entry)) ??
+					(origin === undefined ? undefined : record.byEntry.get(origin));
+				// Its record in the program's conversation is noted where the transcript lacked it; in a copy, as the
+				// copy of the record it knew, so a copy of this copy is known too.
+				if (entry !== undefined && !record.entries.has(entry)) {
+					if (origin !== undefined && record.entries.has(origin))
+						this.#note({ op: "took", ...(id !== undefined && { id }), entry, origin });
+					else if (id !== undefined) this.#note({ op: "took", id, entry });
+				}
 				// A turn of its own the session never saw end is completed from what the program holds of it.
 				const cut = whole && id !== undefined ? this.#cut.of(id) : undefined;
 				if (cut) this.#writing = new Front(cut);

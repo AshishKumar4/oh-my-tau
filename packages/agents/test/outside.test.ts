@@ -393,4 +393,29 @@ describe("a conversation that goes on in the program's own window", () => {
 		await second.client.next(entryOf("m1"));
 		expect(store.taken.map(input => input.id)).toEqual(["m1"]);
 	});
+
+	it("knows what a copy of a copy inherited, where each copy names its records anew", async () => {
+		const store = new StandInStore();
+		const first = await run({ store, reads: true });
+		await turn(first, "m1", "Start", "Started");
+		const copyOf = async (file: string): Promise<string> => {
+			const copied = await forkConversation(
+				file,
+				async from =>
+					new StandIn(store, () => {}, { capabilities: { fork: true }, copiesAnew: true }).fork(from.conversation),
+				store.source(),
+			);
+			const copy = copied.getSessionFile();
+			if (!copy) throw new Error("The copy keeps no file");
+			await copied.close();
+			return copy;
+		};
+		const once = await copyOf(await closed(first));
+		const twice = await copyOf(once);
+		const opened = await run({ store, file: twice, reads: true });
+		expect(said(opened)).toEqual([
+			["user", "Start"],
+			["assistant", "Started"],
+		]);
+	});
 });
