@@ -409,4 +409,31 @@ describe("a session process killed while a message is on its way", () => {
 		expect(written(file).map(message => message.submission)).toEqual(["m1", "m2", "m3"]);
 		expect(takenByProgram()).toEqual(["m1", "m2", "m3"]);
 	});
+
+	it("settles a message in doubt from before by the conversation once the program is back, and asks no more", async () => {
+		const first = new SessionProcess();
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await first.tell({ mishap: "hangs" });
+		await client.call({ type: "prompt", message: "Held by the program", submission: "m1" });
+		await first.line(hung("m1"));
+		const file = await first.file();
+		await first.kill();
+
+		// The program does not start: the message is in doubt, noted so.
+		const second = new SessionProcess({ file, standIn: { startFails: true } });
+		const asked = await second.client();
+		await asked.call({ type: "follow" });
+		await asked.next(isSelect);
+		await second.kill();
+
+		// The program is back and holds it: it is written once, and nobody is asked.
+		const third = new SessionProcess({ file });
+		const last = await third.client();
+		await last.call({ type: "follow" });
+		await last.next(brings("m1"));
+		expect(last.indexOf(isSelect)).toBe(-1);
+		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(1);
+		expect(takenByProgram()).toEqual(["m1"]);
+	});
 });
