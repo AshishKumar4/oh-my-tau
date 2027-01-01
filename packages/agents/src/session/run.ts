@@ -78,7 +78,7 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 			const program = await start({ cwd: at, onEvent: () => {}, ...(await accounts.start()) });
 			try {
 				if (!program.capabilities.fork) throw new Error(`${program.name} cannot copy a conversation`);
-				return await program.fork(from.conversation);
+				return await program.fork(from.conversation, undefined, from.model);
 			} finally {
 				await program.close();
 			}
