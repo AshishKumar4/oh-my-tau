@@ -95,7 +95,7 @@ describe("pi as an agent over its RPC", () => {
 		});
 		const file = path.join(dir.path(), "a.txt");
 		expect(turn.find(event => event.type === "tool_end" && event.call === "t2")).toMatchObject({
-			changes: [{ path: file, kind: "update", diff: `--- ${file}\n+++ ${file}\n@@ -1 +1 @@\n-one\n+two\n` }],
+			changes: [{ path: "a.txt", kind: "update", diff: `--- ${file}\n+++ ${file}\n@@ -1 +1 @@\n-one\n+two\n` }],
 		});
 		expect(turn.filter(event => event.type === "usage").at(-1)).toEqual({
 			type: "usage",
@@ -169,8 +169,9 @@ describe("pi as an agent over its RPC", () => {
 		await again.agent.prompt({ id: "4", text: "four" });
 		expect((await again.turn())[0]).toEqual({ type: "turn_start", turn: "4" });
 		expect((await again.agent.open(copy, SETTINGS)).inputs).toEqual([{ text: "one" }, { text: "two" }]);
+		// A conversation pi does not hold yet begins under its id.
+		expect(await again.agent.open("a-new-one", SETTINGS)).toMatchObject({ id: "a-new-one", inputs: [] });
 		await again.agent.close();
-		await expect(again.agent.open("no-such-session", SETTINGS)).rejects.toThrow("No session found");
 	});
 
 	it("is found on PATH and tells when it is too old", async () => {

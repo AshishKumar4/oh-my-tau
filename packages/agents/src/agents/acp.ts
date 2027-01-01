@@ -40,7 +40,7 @@ import type {
 	Question,
 	TurnEndReason,
 } from "../agent";
-import { diffTexts } from "../diff";
+import { diffTexts, sessionPath } from "../diff";
 import { AcpClient } from "../wire/acp/client";
 
 /** How a turn ended, as the agent's own words told it where ACP has no field for it. */
@@ -61,6 +61,8 @@ export interface AcpAgentSpec {
 	isBusy(error: unknown): boolean;
 	/** The error says the agent is signed out. */
 	isSignedOut(error: unknown): boolean;
+	/** What the user does when it is: one sentence. */
+	readonly signIn: string;
 	/** Reads the last line the agent wrote in a turn for how the turn ended. */
 	turnNotice(lastLine: string): AcpTurnNotice | undefined;
 	/** Every account's home sees the same conversations. */
@@ -331,7 +333,7 @@ class AcpAgent implements Agent {
 		try {
 			return await request();
 		} catch (error) {
-			if (this.#spec.isSignedOut(error)) this.#emit({ type: "signed_out", message: String(error) });
+			if (this.#spec.isSignedOut(error)) this.#emit({ type: "signed_out", message: this.#spec.signIn });
 			throw error;
 		}
 	}
@@ -392,8 +394,8 @@ class AcpAgent implements Agent {
 					}
 					if (this.#turn !== turn || turn.prompt !== prompt) return;
 					const signedOut = this.#spec.isSignedOut(error);
-					if (signedOut) this.#emit({ type: "signed_out", message: String(error) });
-					this.#endTurn(signedOut ? "signed_out" : "failed", String(error));
+					if (signedOut) this.#emit({ type: "signed_out", message: this.#spec.signIn });
+					this.#endTurn(signedOut ? "signed_out" : "failed", signedOut ? this.#spec.signIn : String(error));
 				}),
 		);
 		return outcome.promise;
@@ -504,6 +506,9 @@ class AcpAgent implements Agent {
 			case "available_commands_update":
 				this.#commands = update.availableCommands;
 				return;
+			case "session_info_update":
+				if (update.title) this.#emit({ type: "title", title: update.title });
+				return;
 			case "current_mode_update":
 				if (this.#modes) this.#modes = { ...this.#modes, currentModeId: update.currentModeId };
 				return;
@@ -540,10 +545,11 @@ class AcpAgent implements Agent {
 		const changes: FileChange[] = [];
 		for (const item of update.content ?? []) {
 			if (item.type !== "diff") continue;
+			const file = sessionPath(this.#start.cwd, item.path);
 			changes.push({
-				path: item.path,
+				path: file,
 				kind: item.oldText == null ? "add" : "update",
-				diff: await diffTexts(item.path, item.oldText ?? "", item.newText),
+				diff: await diffTexts(file, item.oldText ?? "", item.newText),
 			});
 		}
 		const raw = update.rawOutput;

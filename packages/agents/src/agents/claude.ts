@@ -24,7 +24,7 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
-import { unifiedDiff } from "../diff";
+import { sessionPath, unifiedDiff } from "../diff";
 import { type ClaudeEvent, ClaudeClient, type ClaudeStartOptions } from "../wire/claude/client";
 import { findClaude } from "../wire/claude/program";
 import {
@@ -56,6 +56,9 @@ const CAPABILITIES: AgentCapabilities = {
 	plan: true,
 	approvals: true,
 };
+
+/** The provider of Omoi Agent whose accounts Claude Code runs on. */
+const ANTHROPIC = "anthropic";
 
 const CLAUDE_EFFORTS: Record<string, ClaudeEffort> = {
 	low: "low",
@@ -335,7 +338,7 @@ class ClaudeAgent implements Agent {
 	async prompt(input: AgentInput): Promise<void> {
 		if (this.#turn) throw new Error("Claude Code is in a turn; steer it or wait for its end");
 		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process.
-		const renewed = await this.#start.credentials?.oauthToken();
+		const renewed = await this.#start.credentials?.oauthToken(ANTHROPIC);
 		if (this.#client && renewed !== undefined && renewed !== this.#oauthToken) {
 			const conversation = this.#conversationId();
 			await this.#stopProcess();
@@ -487,7 +490,7 @@ class ClaudeAgent implements Agent {
 		const { model, effort, mode } = this.#settings;
 		const claudeEffort = effort === undefined ? undefined : CLAUDE_EFFORTS[effort];
 		const { credentials } = this.#start;
-		const oauthToken = await credentials?.oauthToken();
+		const oauthToken = await credentials?.oauthToken(ANTHROPIC);
 		const token = {};
 		if (live) {
 			this.#live = token;
@@ -496,7 +499,8 @@ class ClaudeAgent implements Agent {
 		}
 		return ClaudeClient.start({
 			...(oauthToken !== undefined && { oauthToken }),
-			...(credentials && { onTokenRefresh: () => credentials.oauthToken() }),
+			...(oauthToken !== undefined &&
+				credentials && { onTokenRefresh: async () => (await credentials.oauthToken(ANTHROPIC)) ?? null }),
 			binary: this.#binary,
 			cwd: this.#start.cwd,
 			...(this.#start.home && { configDir: this.#start.home }),
@@ -960,10 +964,11 @@ class ClaudeAgent implements Agent {
 			const changes: FileChange[] = [];
 			const patch = patched(message.tool_use_result);
 			if (!(patch instanceof type.errors) && patch.structuredPatch.length > 0) {
+				const file = sessionPath(this.#start.cwd, patch.filePath);
 				changes.push({
-					path: patch.filePath,
+					path: file,
 					kind: patch.type === "create" ? "add" : "update",
-					diff: unifiedDiff(patch.filePath, patch.structuredPatch),
+					diff: unifiedDiff(file, patch.structuredPatch),
 				});
 			}
 			const sources: { title: string; url: string }[] = [];

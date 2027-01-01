@@ -3,7 +3,13 @@
  * account added there is agy's account here too. agy runs its own tools; Omoi adds nothing to its prompt.
  */
 import * as path from "node:path";
-import { agyGeminiDir, agyLaunchEnv, resolveAgyBinary } from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
+import {
+	agyAccountsDir,
+	agyGeminiDir,
+	agyLaunchEnv,
+	agySignInHint,
+	resolveAgyBinary,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { nativeCall } from "@oh-my-pi/pi-ai/providers/antigravity-cli/native-tools";
 import { $which, getAntigravityCliDir } from "@oh-my-pi/pi-utils";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
@@ -71,6 +77,11 @@ export function agyAgent(start: AgentStart, program: string): Promise<Agent> {
 			isSignedOut: error =>
 				error instanceof RequestError &&
 				/not logged in|unauthenticated|authentication required/i.test(error.message),
+			// In Omoi Agent's words: an added account signs in again there, agy's own in agy.
+			signIn:
+				path.dirname(home) === agyAccountsDir()
+					? `Antigravity CLI is not signed in to ${path.basename(home)}. Add that account again with /login antigravity-cli.`
+					: `Antigravity CLI is not signed in. ${agySignInHint(program)}`,
 			turnNotice,
 			// agy's homes share its conversations (Omoi Agent's agy accounts).
 			movesAccounts: true,
