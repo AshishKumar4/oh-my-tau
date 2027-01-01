@@ -97,7 +97,10 @@ export interface ViewLink {
 	send(frame: object): void;
 	/** A step; `sent` is called once it is on its way, unless the connection ends before. */
 	step(frame: object, sent: () => void): void;
-	/** A command of the client runs, a step at most: what it did shows only after the client heard how it went. */
+	/**
+	 * No step goes now: a command of the client runs, a step at most, since what it did shows only after the client heard
+	 * how it went; or the transport takes no more. Once one may go, {@link PaneView.released} is called.
+	 */
 	readonly holding: boolean;
 	/** What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. */
 	input(view: PaneView, input: readonly unknown[], seen: unknown): void;
@@ -374,7 +377,7 @@ export class PaneView {
 		this.#changes();
 	}
 
-	/** The outcome of the client's command was told: a step may go. */
+	/** Nothing holds the client's steps any more. */
 	released(): void {
 		this.#next();
 	}

@@ -118,6 +118,17 @@ describe("a phone's outbox", () => {
 		const shares = out.slice(before).map(text => text.startsWith('{"s"'));
 		expect(shares.filter(isPage => !isPage).length).toBeLessThanOrEqual(21);
 		while (out.length < 440) pong(100);
+		// A list that changes all the time takes no turn of a page's.
+		const change = '{"t":"sessions","changed":[{"pid":1}]}';
+		outbox.send(page(99), "s:9");
+		for (let n = 0; n < 60 && !out.includes(page(99)); n++) {
+			outbox.send(change, "list", { merge: SESSIONS });
+			for (let more = 0; more < 20; more++)
+				outbox.send(screen(n, page(0).length), `v:${more % 4}`, { urgent: true });
+			pong(100);
+		}
+		expect(out).toContain(page(99));
+		while (outbox.send("{}", "main") === false) pong(100);
 		for (let n = 0; n < 40; n++) outbox.send(page(n), "s:8");
 		before = out.length;
 		outbox.send(screen(900, 60), "v:9", { urgent: true });

@@ -261,8 +261,6 @@ export class HubClient {
 	#closed: Promise<void> | undefined;
 	#flowing = true;
 	readonly #ahead: Ahead | undefined;
-	/** Of a transport without an outbox: who waits for a step to go, until it takes more. */
-	#untilDrained: (() => void)[] = [];
 
 	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
@@ -275,7 +273,7 @@ export class HubClient {
 	}
 
 	get holding(): boolean {
-		return this.#holds > 0;
+		return this.#holds > 0 || (!this.#ahead && !this.#flowing);
 	}
 
 	/** Bytes that wait to reach the panes, or to run on them. */
@@ -325,10 +323,8 @@ export class HubClient {
 	step(frame: Record<string, unknown>, sent: () => void): void {
 		const { stream, how } = streamOf(frame);
 		this.#sendText(JSON.stringify(frame), stream, { ...how, sent });
-		// A transport without an outbox says with each frame, or as it drains, whether it takes more.
-		if (this.#ahead) return;
-		if (this.#flowing) queueMicrotask(sent);
-		else this.#untilDrained.push(sent);
+		// A transport without an outbox has each frame at once, and says with it whether it takes more.
+		if (!this.#ahead) queueMicrotask(sent);
 	}
 
 	/**
@@ -395,7 +391,7 @@ export class HubClient {
 	drained(): void {
 		this.#flowing = true;
 		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
-		for (const sent of this.#untilDrained.splice(0)) sent();
+		for (const view of this.#views.values()) view.released();
 	}
 
 	/** The client is gone; settles once the panes it looked at gave back what they changed. */

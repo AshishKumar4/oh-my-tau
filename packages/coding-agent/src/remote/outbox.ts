@@ -65,6 +65,8 @@ interface Waiting {
 	merge?: Merge;
 	urgent?: boolean;
 	sent?: () => void;
+	/** Bytes of urgent frames that went before it while it was next of its kind. */
+	overtaken: number;
 	/** Of a stream followed ahead of need. */
 	later?: boolean;
 	/** Nothing queued behind it goes before it, of any stream: a session's end, which the list after it builds on. */
@@ -134,8 +136,6 @@ export class Outbox {
 
 	/** Streams followed ahead of need. */
 	readonly #later = new Set<string>();
-	/** Bytes of screens that went before the list or the large frame that is next of the others. */
-	#overtaken = 0;
 
 	/** The phone follows `stream` ahead of need, or looks at it now: what of it waits goes as that says. */
 	later(stream: string, later: boolean): void {
@@ -154,7 +154,16 @@ export class Outbox {
 			this.#queued += merged.length - last.text.length;
 			last.text = merged;
 		} else {
-			this.#queue.push({ text, stream, merge, barrier, urgent, sent, later: this.#later.has(stream) || undefined });
+			this.#queue.push({
+				text,
+				stream,
+				merge,
+				barrier,
+				urgent,
+				sent,
+				overtaken: 0,
+				later: this.#later.has(stream) || undefined,
+			});
 			this.#queued += text.length;
 		}
 		if (this.#queued > MOST_WAITING) {
@@ -286,16 +295,13 @@ export class Outbox {
 			blocked.add(waiting.stream);
 			if (waiting.barrier) break;
 		}
-		const other = list >= 0 ? list : large;
-		if (first < 0 || other < 0) {
-			this.#overtaken = 0;
-			return [first, other, later].find(at => at >= 0) ?? 0;
-		}
-		if (this.#overtaken >= this.#queue[other]!.text.length) {
-			this.#overtaken = 0;
-			return other;
-		}
-		if (this.#queue[first]!.urgent) this.#overtaken += this.#queue[first]!.text.length;
+		const next = first >= 0 ? this.#queue[first]! : undefined;
+		if (!next?.urgent) return [first, list, large, later].find(at => at >= 0) ?? 0;
+		// Each by itself: a list that changes all the time takes no turn of a large frame's.
+		const others = [large, list].filter(at => at >= 0);
+		const due = others.find(at => this.#queue[at]!.overtaken >= this.#queue[at]!.text.length);
+		if (due !== undefined) return due;
+		for (const at of others) this.#queue[at]!.overtaken += next.text.length;
 		return first;
 	}
 
