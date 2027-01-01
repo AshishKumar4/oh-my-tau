@@ -1,5 +1,6 @@
 /** The pins of a session have several writers: the session's process, and the service of each app that unpins. */
 import { expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { PinBoard } from "../src/session/pin-board";
@@ -15,6 +16,20 @@ function writer(session: string, change: string, times: number): Bun.Subprocess<
 	`;
 	return Bun.spawn([process.execPath, "-e", code], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
 }
+
+it("writes nothing over pins it cannot read", () => {
+	using dir = TempDir.createSync("@pins-");
+	const session = path.join(dir.path(), "session.jsonl");
+	const board = new PinBoard(session);
+	board.change(() => [{ text: "Never push.", at: 1 }]);
+	expect(board.pins).toHaveLength(1);
+	const file = path.join(dir.path(), "session", ".pins.json");
+	fs.writeFileSync(file, '[{"text":"Never push."');
+	expect(() => board.change(pins => [...pins, { text: "Ask first.", at: 2 }])).toThrow();
+	expect(fs.readFileSync(file, "utf8")).toBe('[{"text":"Never push."');
+	// What was read last still shows.
+	expect(board.pins).toEqual([{ text: "Never push.", at: 1 }]);
+});
 
 it("loses no pin and no unpin while several processes change the board at once", async () => {
 	using dir = TempDir.createSync("@pins-");

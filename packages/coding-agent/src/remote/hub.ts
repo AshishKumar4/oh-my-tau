@@ -761,6 +761,11 @@ export class SessionWatch implements SessionLink {
 		if (repinned && wasReady && this.#ready) this.#tellPins();
 	}
 
+	/** Looks whether somebody else pinned or unpinned: the session tells nothing of what another service did. */
+	lookAtPins(): void {
+		if (this.#repin() && this.#ready) this.#tellPins();
+	}
+
 	#tellPins(): void {
 		this.#tellPhones({ type: "status", status: { pins: this.#status.pins ?? null } });
 	}
@@ -781,7 +786,7 @@ export class SessionWatch implements SessionLink {
 	unpin(at: number): boolean {
 		if (!this.#board) return false;
 		this.#board.board.change(pins => (pins.some(pin => pin.at === at) ? pins.filter(pin => pin.at !== at) : pins));
-		if (this.#repin() && this.#ready) this.#tellPins();
+		this.lookAtPins();
 		return true;
 	}
 
@@ -1423,6 +1428,7 @@ export class Hub {
 	 * their process. A socket a process that ended left behind is not listed.
 	 */
 	#checkProcesses(): void {
+		for (const watch of this.#watches.values()) watch.lookAtPins();
 		this.#read.refresh().then(
 			isNew => {
 				if (isNew) this.#changed();
