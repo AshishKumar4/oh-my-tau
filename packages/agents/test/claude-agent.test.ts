@@ -340,6 +340,9 @@ describe("Claude Code as an agent", () => {
 		const firstTurn = first.events.find(event => event.type === "turn_start");
 		if (firstTurn?.type !== "turn_start") throw new Error("No first turn");
 		const copy = await again.agent.fork(id, firstTurn.turn);
+		// A turn the conversation does not hold is no place to copy or go back to.
+		await expect(again.agent.fork(id, crypto.randomUUID())).rejects.toThrow("holds no turn");
+		await expect(again.agent.rewind(crypto.randomUUID())).rejects.toThrow("holds no turn");
 		await again.agent.rewind(firstTurn.turn);
 		await again.agent.prompt({ id: "4", text: "four" });
 		await again.turn();
@@ -354,8 +357,13 @@ describe("Claude Code as an agent", () => {
 		const forked = await start(dir, { account: "ada@example.com" });
 		const opened = await forked.agent.open(copy, ASK);
 		expect(opened.id).toBe(copy);
-		expect(opened.inputs?.map(input => input.text)).toEqual(["one"]);
+		// Claude copies each record under a fresh uuid: an input of the copy is still known as the one it was.
+		expect(opened.inputs).toEqual([{ id: one, entry: one, text: "one" }]);
 		await forked.agent.close();
+		const copied = await Array.fromAsync(claudeSaved(dir.join("home")).history(copy, dir.path()));
+		expect(copied.flatMap(({ event }) => (event.type === "user_message" ? [[event.id, event.entry]] : []))).toEqual([
+			[one, one],
+		]);
 	});
 
 	it("reads back a message Claude kept before it ended, as a turn that did not end", async () => {

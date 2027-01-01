@@ -526,11 +526,18 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type, entries());
 				break;
 			case "navigate_tree": {
-				// Going to a message of the user leaves the conversation before it.
+				// Going to a message of the user leaves the conversation before it: pi's next entry goes on from there,
+				// on a branch of its own in the file.
 				const at = session.users.findIndex(user => user.entryId === command.entryId);
 				const left = branch().slice(2 * at);
 				session.users = session.users.slice(0, at);
 				session.abandoned.push(...left);
+				const lines = [
+					...(written() && session.file ? fs.readFileSync(session.file, "utf8").trim().split("\n").slice(1) : []),
+					...unwritten,
+				];
+				const target = lines.map(line => JSON.parse(line)).find(entry => entry.id === command.entryId);
+				if (target) session.leaf = target.parentId ?? undefined;
 				save(session);
 				respond(id, command.type, { cancelled: false });
 				break;

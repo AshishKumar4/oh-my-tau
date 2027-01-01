@@ -147,11 +147,11 @@ export function originOf(record: Record<string, unknown>): string {
 
 /**
  * The last entry of the turn the user's message `turn` began: Claude keeps the conversation up to it. The messages
- * in `steered` went into a turn and end none. Undefined when no turn follows it, or the conversation does not hold it.
+ * in `steered` went into a turn and end none. Undefined when no turn follows it.
  */
 export function endOfTurn(chain: readonly Entry[], turn: string, steered: ReadonlySet<string>): string | undefined {
 	const start = chain.findIndex(entry => entry.uuid === turn);
-	if (start < 0) return undefined;
+	if (start < 0) throw new Error(`Claude Code's conversation holds no turn ${turn}`);
 	const next = chain.findIndex(
 		(entry, index) => index > start && entry.typed !== undefined && !steered.has(entry.uuid),
 	);
