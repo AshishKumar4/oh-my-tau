@@ -54,11 +54,15 @@ export class PinBoard {
 		}
 	}
 
-	/** Pins what `next` makes of what is pinned, one change at a time: the session, and each app's service, are processes. */
+	/**
+	 * Pins what `next` makes of what is pinned, one change at a time: the session, and each app's service, are processes.
+	 * Throws when what is pinned cannot be read: nothing is written over it.
+	 */
 	change(next: (pins: readonly Pin[]) => readonly Pin[]): void {
 		fs.mkdirSync(path.dirname(this.#file), { recursive: true });
 		const write = () => {
-			const before = this.pins;
+			const isThere = fs.existsSync(this.#file);
+			const before = isThere ? pinsSchema.assert(JSON.parse(fs.readFileSync(this.#file, "utf8"))) : NO_PINS;
 			const after = next(before);
 			if (after === before) return;
 			const written = `${this.#file}.next`;

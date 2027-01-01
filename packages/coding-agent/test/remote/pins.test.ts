@@ -190,6 +190,12 @@ describe.skipIf(process.platform === "win32")("the pins of a session, through th
 			expect(board.pins).toEqual([{ text: "pin 2", at: 2 }]);
 			expect(link.told().status.pins).toEqual([{ text: "pin 2", at: 2 }]);
 			expect(heard.at(-1)).toEqual({ type: "status", status: { pins: [{ text: "pin 2", at: 2 }] } });
+			// The other service, which looks now and then, tells its app what it did not do itself, once.
+			const there: typeof heard = [];
+			other.listen({ heard: frame => there.push(frame), live: () => {}, down: () => {} });
+			other.lookAtPins();
+			other.lookAtPins();
+			expect(there).toEqual([{ type: "status", status: { pins: [{ text: "pin 2", at: 2 }] } }]);
 			// What the user pins in the terminal meanwhile stays, and what is gone is no longer told.
 			board.change(pins => [...pins, { text: "pin 5", at: 5 }]);
 			const told = heard.length;
