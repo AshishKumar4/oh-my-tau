@@ -312,7 +312,14 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 		await run.agent.stop();
 		expect((await run.turn()).at(-1)).toMatchObject({ type: "turn_end", turn: "3", reason: "stopped" });
 
+		// Its own command runs at once: a turn with no message.
+		await run.agent.prompt({ id: "3b", text: "/session" });
+		const local = await run.turn();
+		expect(local.map(event => event.type)).toEqual(["turn_start", "input", "turn_end"]);
+		expect(local.at(-1)).toMatchObject({ reason: "done" });
+
 		// Turn 1 holds "wait" and its steer; turn 3 the second "wait".
+		const whole = await run.agent.fork(undefined);
 		const copy = await run.agent.fork("1");
 		await run.agent.rewind("1");
 		await run.agent.prompt({ id: "4", text: "four" });
@@ -326,6 +333,11 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 			"four",
 		]);
 		expect((await again.agent.open(copy, SETTINGS)).inputs?.map(input => input.text)).toEqual(["wait", "also this"]);
+		expect((await again.agent.open(whole, SETTINGS)).inputs?.map(input => input.text)).toEqual([
+			"wait",
+			"also this",
+			"wait",
+		]);
 		await again.agent.close();
 	});
 

@@ -294,6 +294,11 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type, { contextUsage: { tokens: 4200, contextWindow: 128000, percent: 3 } });
 				break;
 			case "prompt":
+				// omp runs its own slash commands at once, without the model.
+				if (omp && command.message.startsWith("/")) {
+					respond(id, command.type, { agentInvoked: false });
+					break;
+				}
 				respond(id, command.type);
 				void runPrompt(command.message, id);
 				break;
@@ -355,7 +360,7 @@ process.stdin.on("data", chunk => {
 			case "clone": {
 				// pi's fork copies what comes before the user's message it names; omp's, up to the entry it names.
 				const at =
-					command.type !== "fork"
+					command.type !== "fork" || command.entryId === undefined
 						? session.users.length
 						: omp
 							? session.users.findIndex(user => `${user.entryId}-r` === command.entryId) + 1

@@ -135,6 +135,7 @@ const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	commands: "get_commands",
 	endsAt: "agent_settled",
 	forkCuts: "before",
+	copyWhole: "clone",
 	// pi's Esc: take the queued steers back, then stop.
 	stop: async client => {
 		const cleared = decode(clearedQueue, await client.request({ type: "clear_queue" }), "queue");

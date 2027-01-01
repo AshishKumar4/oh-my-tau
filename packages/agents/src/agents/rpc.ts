@@ -57,6 +57,8 @@ export interface RpcAgentSpec {
 	readonly forkCuts: "before" | "after";
 	/** Stops the run; the steers it had not taken yet come back: how many. */
 	stop(client: PiClient): Promise<number>;
+	/** The command that copies the whole conversation: pi's `clone`, or omp's `fork` without an entry. */
+	readonly copyWhole: "clone" | "fork";
 	/** Takes back the steers it holds and did not take in the turn that ended: the session keeps them. */
 	dropQueue(client: PiClient): Promise<void>;
 	/** Extra framing the agent speaks (omp's protocol 2). */
@@ -102,6 +104,9 @@ function textOf(content: string | readonly unknown[] | undefined): string {
 		})
 		.join("");
 }
+
+/** A prompt's answer when it ran at once without the model, and no run follows. */
+const localPrompt = type({ agentInvoked: "false" });
 
 const providerBody = type({ "error?": type({ message: "string" }).or("string"), "message?": "string" });
 
@@ -296,14 +301,25 @@ class RpcAgent implements Agent {
 			stopping: false,
 		};
 		this.#turn = turn;
+		let answer: unknown;
 		try {
-			await client.request(
+			answer = await client.request(
 				{ type: "prompt", message: input.text, ...(input.images && { images: [...input.images] }) },
 				turn.request,
 			);
 		} catch (error) {
 			if (this.#turn === turn) this.#turn = undefined;
 			throw error;
+		}
+		const local = localPrompt(answer);
+		if (!(local instanceof type.errors) && turn.prompt && this.#turn === turn) {
+			// A command of its own that ran at once (omp's builtin slash commands): a turn without a message.
+			turn.prompt = undefined;
+			turn.id = `local-${turn.request}`;
+			this.#emit({ type: "turn_start", turn: turn.id });
+			this.#emit({ type: "input", id: input.id });
+			this.#endTurn("done", undefined);
+			return;
 		}
 		await turn.prompt?.taken.promise;
 	}
@@ -397,7 +413,7 @@ class RpcAgent implements Agent {
 		const copy = this.#run(this.#spec.resume(conversation), false);
 		try {
 			const next = turn === undefined ? undefined : await this.#nextTurn(copy, turn);
-			if (!next) await copy.request({ type: "clone" });
+			if (!next) await copy.request({ type: this.#spec.copyWhole });
 			else if (this.#spec.forkCuts === "before") await copy.request({ type: "fork", entryId: next.entry });
 			else await copy.request({ type: "fork", entryId: await this.#entryBefore(copy, next.entry) });
 			return decode(piState, await copy.request({ type: "get_state" }), "state").sessionId;
@@ -423,6 +439,7 @@ class RpcAgent implements Agent {
 	 * it went on with, each message before counts as a turn's.
 	 */
 	async #nextTurn(client: PiClient, turn: string): Promise<{ number: number; entry: string } | undefined> {
+		if (!/^\d+$/.test(turn)) throw new Error(`${this.#spec.name}'s conversation holds no message of that turn`);
 		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
 		for (let number = Number(turn) + 1; number <= held.messages.length; number++) {
 			const message = held.messages[number - 1];
