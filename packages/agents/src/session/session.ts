@@ -503,8 +503,7 @@ export class Session implements FollowedSession {
 			// It cannot go on with the conversation it had: the session is there to be read, and takes no message.
 			this.#left.add(program);
 			await program.close();
-			this.#readOnly = `${program.name} cannot go on with a conversation it had before, so this session can be read but takes no more messages.`;
-			throw new Error(this.#readOnly);
+			throw new Error(this.#onlyRead(program));
 		}
 		let opened: AgentConversation;
 		try {
@@ -921,7 +920,18 @@ export class Session implements FollowedSession {
 		clearTimeout(this.#readRetry);
 		this.#unread = false;
 		if (this.#turn) this.#turnEnded("failed", problem);
+		// One that cannot go on with its conversation ends the session's messages with it, before any more is taken.
+		if (this.#conversation !== undefined && !program.capabilities.resume) {
+			this.#fault(`${problem}. ${this.#onlyRead(program)}`);
+			return;
+		}
 		this.#fault(`${problem}. It starts again with the next message.`);
+	}
+
+	/** The session can only be read from now on: `program` cannot go on with the conversation. Tells why. */
+	#onlyRead(program: Agent): string {
+		this.#readOnly = `${program.name} cannot go on with a conversation it had before, so this session can be read but takes no more messages.`;
+		return this.#readOnly;
 	}
 
 	/** Notes the agent's conversation, on disk before anything goes to it: a crash then finds it again. */
