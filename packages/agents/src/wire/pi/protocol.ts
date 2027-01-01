@@ -181,6 +181,8 @@ export type PiUiResponse = { value: string } | { confirmed: boolean } | { cancel
 export const piState = type({
 	sessionId: "string",
 	"sessionFile?": "string",
+	/** The conversation's name: the user's (`/name`), or the one omp gave it. */
+	"sessionName?": "string",
 	"model?": type({ provider: "string", id: "string" }).or("null"),
 	"thinkingLevel?": "string",
 	"isStreaming?": "boolean",

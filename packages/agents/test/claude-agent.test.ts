@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentSettings } from "../src/agent";
 import { claudeAgent } from "../src/agents/claude";
+import { ompTool } from "../src/agents/claude-translate";
 import { findClaude } from "../src/wire/claude/program";
 import { standinProgram } from "./standins/launch";
 
@@ -442,6 +443,13 @@ describe("Claude Code as an agent", () => {
 			found: false,
 			reason: "too_old",
 			version: "2.0.1",
+		});
+	});
+
+	it("names an MCP server's tool as Omoi Agent's card reads it: the server whole, then the tool", () => {
+		expect(ompTool("mcp__github_tools__create_issue", { title: "x" })).toEqual({
+			tool: "mcp__github-tools_create_issue",
+			args: { title: "x" },
 		});
 	});
 });

@@ -473,6 +473,22 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 			tool: "bash",
 			args: { command: "ls" },
 		});
+		// Its to-dos are the plan (a task given up is none of it), its search tells what it found, and the name it gave
+		// the conversation is its title.
+		expect(turn.filter(event => event.type === "plan")).toEqual([
+			{
+				type: "plan",
+				todos: [
+					{ text: "Read the code", status: "completed" },
+					{ text: "Fix the bug", status: "in_progress" },
+					{ text: "Run the tests", status: "pending" },
+				],
+			},
+		]);
+		expect(turn.find(event => event.type === "tool_end" && event.call === "t5")).toMatchObject({
+			sources: [{ title: "Bun", url: "https://bun.sh" }],
+		});
+		expect(turn.filter(event => event.type === "title")).toEqual([{ type: "title", title: "Fix the bug" }]);
 		expect(turn.at(-1)).toEqual({ type: "turn_end", turn: "1", reason: "done" });
 
 		await run.agent.prompt({ id: "2", text: "fail" });
