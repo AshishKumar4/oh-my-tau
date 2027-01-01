@@ -334,6 +334,7 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 		const { message } = record;
 		if (step === "typed") {
 			const typed = typedMessage(record);
+			const origin = originOf(record, record.uuid);
 			const images = pictures(isRecord(message) ? message.content : undefined);
 			// Its record's uuid, the id it went with when it was ours, and its place.
 			told.push({
@@ -342,8 +343,8 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 					type: "user_message",
 					text: typed?.text ?? "",
 					...(images.length > 0 && { images }),
-					entry: originOf(record),
-					id: inputId(originOf(record)),
+					entry: origin,
+					id: inputId(origin),
 					...(place !== undefined && { position: place }),
 				},
 			});

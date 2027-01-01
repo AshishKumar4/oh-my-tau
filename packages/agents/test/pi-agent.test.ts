@@ -373,6 +373,7 @@ describe("pi as an agent over its RPC", () => {
 		await early.agent.fork(unsaved, undefined, "openai-codex/gpt-6.1-sol");
 		expect(asked).toEqual(["openai-codex"]);
 		await expect(early.agent.fork(unsaved)).rejects.toThrow("cannot tell which account");
+		await expect(early.agent.fork(unsaved, undefined, "gpt-6.1-sol")).rejects.toThrow("named provider/model");
 		await early.agent.close();
 
 		serves = false;

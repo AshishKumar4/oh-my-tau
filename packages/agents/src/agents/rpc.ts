@@ -105,9 +105,11 @@ export interface RpcAccountRun {
 	close(): Promise<void>;
 }
 
-/** The provider of a model named `provider/model`. */
+/** The provider of a model named `provider/model`, as the program's list names each. */
 function providerOf(model: string): string {
-	return model.slice(0, model.indexOf("/"));
+	const slash = model.indexOf("/");
+	if (slash <= 0) throw new Error(`No model of this program is named ${model}: its models are named provider/model`);
+	return model.slice(0, slash);
 }
 
 function sameTokens(a: ReadonlyMap<string, string> | undefined, b: ReadonlyMap<string, string> | undefined): boolean {
