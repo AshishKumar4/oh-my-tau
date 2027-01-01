@@ -87,7 +87,8 @@ describe("Claude Code as an agent", () => {
 		const run = await start(dir, { account: "ada@example.com" });
 		const conversation = await run.agent.open(undefined, ASK);
 		// The model Claude runs without one chosen: its default, first of its models.
-		expect(conversation).toMatchObject({ model: "default", inputs: [], inputsFrom: 0 });
+		// Its default, held as the model it stands for: the account store is asked about that one.
+		expect(conversation).toMatchObject({ model: "claude-standin-1", inputs: [], inputsFrom: 0 });
 
 		const prompted = run.agent.prompt({ id: "1", text: "work" });
 		const permission = await run.next(is("permission"));
@@ -139,8 +140,8 @@ describe("Claude Code as an agent", () => {
 		expect(second.some(event => event.type === "permission")).toBe(false);
 		// Named as the apps show them: the default as the model it stands for.
 		expect((await run.agent.models()).map(model => [model.id, model.name, model.efforts, model.isDefault])).toEqual([
-			["default", "Standin 1", ["low", "medium", "high"], true],
-			["standin", "Standin 1", ["low", "medium", "high"], false],
+			// Its default and that model's alias are one model.
+			["claude-standin-1", "Standin 1", ["low", "medium", "high"], true],
 			["claude-standin-2", "Standin 2", [], false],
 		]);
 		expect(run.events.filter(event => event.type === "title")).toEqual([

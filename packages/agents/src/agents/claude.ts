@@ -94,6 +94,14 @@ function modelName(model: ClaudeModelInfo, models: readonly ClaudeModelInfo[]): 
 	return model.resolvedModel !== undefined && same ? described(same) : model.displayName;
 }
 
+/**
+ * The model a choice of Claude Code's stands for now, as Anthropic names it (its default → `claude-opus-5-6`): what the
+ * session holds, the account store is asked about and the transcript names. Its own name where Claude tells none.
+ */
+function modelOf(choice: ClaudeModelInfo): string {
+	return choice.resolvedModel ?? choice.value;
+}
+
 function contextTokens(usage: ClaudeUsage | undefined): number | undefined {
 	if (!usage) return undefined;
 	const filled =
@@ -191,6 +199,8 @@ class ClaudeAgent implements Agent {
 	readonly #steered = new Set<string>();
 	/** The title last told. */
 	#title: string | undefined;
+	/** Claude's choices of models (`default`, `opus`, …), as the last process told them: its command line takes them. */
+	#choices: readonly ClaudeModelInfo[] = [];
 	/** The inputs the conversation holds, as Claude counts them: the next one's position. */
 	#held = 0;
 	/** A prompt being prepared (its account) before it goes to Claude; a stop marks it. */
@@ -242,7 +252,9 @@ class ClaudeAgent implements Agent {
 		this.#held = inputs.length;
 		if (conversation) await this.#tellTitle(conversation);
 		// Its models come default first.
-		const model = settings.model ?? this.#client.info.models?.[0]?.value;
+		this.#choices = this.#client.info.models ?? [];
+		const first = this.#choices[0];
+		const model = settings.model ?? (first && modelOf(first));
 		return {
 			id,
 			...(model && { model }),
@@ -336,13 +348,24 @@ class ClaudeAgent implements Agent {
 		const client = this.#client ?? probe;
 		try {
 			const models = client?.info.models ?? [];
-			return models.map(model => ({
-				id: model.value,
-				name: modelName(model, models),
-				efforts: model.supportedEffortLevels ?? [],
-				images: true,
-				isDefault: model === models[0],
-			}));
+			this.#choices = models;
+			// One row per model Claude runs: its choices that stand for the same one (its default and the alias of
+			// that model) are that one.
+			const listed = new Set<string>();
+			return models.flatMap(model => {
+				const id = modelOf(model);
+				if (listed.has(id)) return [];
+				listed.add(id);
+				return [
+					{
+						id,
+						name: modelName(model, models),
+						efforts: model.supportedEffortLevels ?? [],
+						images: true,
+						isDefault: model === models[0],
+					},
+				];
+			});
 		} finally {
 			await probe?.close();
 		}
@@ -425,8 +448,19 @@ class ClaudeAgent implements Agent {
 	}
 
 	/** Starts Claude Code on this agent's account and settings; `live` processes tell their events. */
+	/**
+	 * What Claude Code's command line takes for the model `id`: the choice of its own that stands for it, none for its
+	 * default; the id itself where no choice told stands for it (Claude takes a model's full name too).
+	 */
+	#selector(id: string): string | undefined {
+		const choice = this.#choices.find(candidate => modelOf(candidate) === id);
+		if (!choice) return id;
+		return choice === this.#choices[0] ? undefined : choice.value;
+	}
+
 	async #run(options: Partial<ClaudeStartOptions>, live = true): Promise<ClaudeClient> {
 		const { model, effort, mode } = this.#settings;
+		const selector = model === undefined ? undefined : this.#selector(model);
 		const claudeEffort = effort === undefined ? undefined : CLAUDE_EFFORTS[effort];
 		const { credentials } = this.#start;
 		// The account picked when the conversation opened or the turn began; no other is asked for.
@@ -450,7 +484,7 @@ class ClaudeAgent implements Agent {
 			binary: this.#binary,
 			cwd: this.#start.cwd,
 			...(this.#start.home && { configDir: this.#start.home }),
-			...(model && model !== "default" && { model }),
+			...(selector && { model: selector }),
 			...(claudeEffort && { effort: claudeEffort }),
 			permissionMode: mode.plan ? "plan" : "default",
 			// Another account's folder may go on with the conversation after a limit.
@@ -469,7 +503,7 @@ class ClaudeAgent implements Agent {
 		const client = this.#client;
 		if (!client) return;
 		if (settings.model !== before.model)
-			await client.setModel(settings.model === "default" ? undefined : settings.model);
+			await client.setModel(settings.model === undefined ? undefined : this.#selector(settings.model));
 		if (settings.effort !== before.effort) {
 			await client.setEffort(settings.effort === undefined ? undefined : CLAUDE_EFFORTS[settings.effort]);
 		}
