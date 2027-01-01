@@ -92,9 +92,17 @@ async function each<T, R>(items: readonly T[], work: (item: T) => Promise<R>): P
 	return done;
 }
 
-async function modifiedAt(file: string): Promise<number | undefined> {
+/** A program's file as a listing finds it: its time and size tell whether it changed since it was read. */
+interface Listed {
+	readonly file: string;
+	readonly modified: number;
+	readonly size: number;
+}
+
+async function listed(file: string): Promise<Listed | undefined> {
 	try {
-		return (await fs.stat(file)).mtimeMs;
+		const { mtimeMs, size } = await fs.stat(file);
+		return { file, modified: mtimeMs, size };
 	} catch (error) {
 		// It went while it was listed.
 		if (isEnoent(error)) return undefined;
@@ -107,29 +115,71 @@ async function newest(
 	files: readonly string[],
 	except: ReadonlySet<string> = new Set(),
 	idOf: (file: string) => string = file => file,
-): Promise<{ file: string; modified: number }[]> {
-	const kept = files.filter(file => !except.has(idOf(file)));
-	const timed = await each(kept, async file => ({ file, modified: await modifiedAt(file) }));
+): Promise<Listed[]> {
+	const timed = await each(
+		files.filter(file => !except.has(idOf(file))),
+		listed,
+	);
 	return timed
-		.flatMap(({ file, modified }) => (modified === undefined ? [] : [{ file, modified }]))
+		.flatMap(file => (file === undefined ? [] : [file]))
 		.sort((left, right) => right.modified - left.modified || left.file.localeCompare(right.file));
 }
 
+/** What a program's file tells of its conversation, for its row. */
+interface Found {
+	readonly id: string;
+	readonly cwd: string;
+	readonly title: string | undefined;
+	readonly first: string | undefined;
+	readonly created?: number;
+}
+
 /**
- * The first `limit` rows of `files`, newest first: each file read as it comes, `AT_ONCE` at a time, until as many were
- * rows (a file of a conversation no person began is none).
+ * What each file was found to be, as a listing read it: it stands while the file's time and size stay, so a listing
+ * again reads only what changed. A listing of a folder forgets the files gone from it.
+ */
+class ByFile<T> {
+	readonly #known = new Map<string, { modified: number; size: number; fact: T }>();
+
+	async of(file: Listed, read: (file: string) => Promise<T>): Promise<T> {
+		const known = this.#known.get(file.file);
+		if (known?.modified === file.modified && known.size === file.size) return known.fact;
+		const fact = await read(file.file);
+		this.#known.set(file.file, { modified: file.modified, size: file.size, fact });
+		return fact;
+	}
+
+	/** `files`: all a listing found in the folder `root`; what it no longer holds is forgotten. */
+	forgetGone(root: string, files: readonly string[]): void {
+		const held = new Set(files);
+		const inside = root + path.sep;
+		for (const file of this.#known.keys()) if (file.startsWith(inside) && !held.has(file)) this.#known.delete(file);
+	}
+}
+
+/** A program's file's conversation, or undefined where no person began it. */
+const foundByFile = new ByFile<Found | undefined>();
+
+/**
+ * The first `limit` rows of `files`, newest first: each file read as it comes (or known from a listing before while
+ * it stayed the same), `AT_ONCE` at a time, until as many were rows (a file of a conversation no person began is none).
  */
 async function rows(
-	files: readonly { file: string; modified: number }[],
+	files: readonly Listed[],
 	limit: number,
-	row: (file: string, modified: number) => Promise<SavedConversation | undefined>,
+	read: (file: string) => Promise<Found | undefined>,
+	rowOf: (found: Found, modified: number) => SavedConversation,
 ): Promise<SavedConversation[]> {
-	const found: SavedConversation[] = [];
-	for (let at = 0; at < files.length && found.length < limit; at += AT_ONCE) {
-		const read = await Promise.all(files.slice(at, at + AT_ONCE).map(({ file, modified }) => row(file, modified)));
-		for (const one of read) if (one && found.length < limit) found.push(one);
+	const kept: SavedConversation[] = [];
+	for (let at = 0; at < files.length && kept.length < limit; at += AT_ONCE) {
+		const batch = files.slice(at, at + AT_ONCE);
+		const found = await Promise.all(batch.map(file => foundByFile.of(file, read)));
+		for (const [index, one] of found.entries()) {
+			const file = batch[index];
+			if (one && file && kept.length < limit) kept.push(rowOf(one, file.modified));
+		}
 	}
-	return found;
+	return kept;
 }
 
 /** The turn a Codex rollout's record tells ended (it finished, or was stopped). */
@@ -158,11 +208,7 @@ function timeOf(value: unknown): number | undefined {
 	return Number.isNaN(time) ? undefined : time;
 }
 
-function row(
-	agent: AgentKind,
-	found: { id: string; cwd: string; title: string | undefined; first: string | undefined; created?: number },
-	modified: number,
-): SavedConversation {
+function row(agent: AgentKind, found: Found, modified: number): SavedConversation {
 	const title = found.title ?? firstLine(found.first);
 	return {
 		agent,
@@ -195,7 +241,7 @@ function claudeByPerson(head: readonly Record<string, unknown>[], tail: readonly
 }
 
 /** What a Claude transcript's ends tell: its id and folder, its first message, the title the user or Claude gave. */
-async function claudeRow(file: string, modified: number): Promise<SavedConversation | undefined> {
+async function claudeFound(file: string): Promise<Found | undefined> {
 	const { head, tail } = await ends(file);
 	if (!claudeByPerson(head, tail)) return undefined;
 	let cwd: string | undefined;
@@ -213,8 +259,10 @@ async function claudeRow(file: string, modified: number): Promise<SavedConversat
 	}
 	if (cwd === undefined) return undefined;
 	const id = path.basename(file, ".jsonl");
-	return row("claude", { id, cwd, title: given ?? own, first, ...(created !== undefined && { created }) }, modified);
+	return { id, cwd, title: given ?? own, first, ...(created !== undefined && { created }) };
 }
+
+const claudeRow = (found: Found, modified: number) => row("claude", found, modified);
 
 /** Claude Code's conversations, in its config folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`): `projects/<folder>/<id>.jsonl`. */
 export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude")): SavedSource {
@@ -228,13 +276,16 @@ export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.hom
 					if (UUID_FILE.test(name)) files.push(path.join(projects, folder, name));
 				}
 			}
-			return rows(await newest(files, except, file => path.basename(file, ".jsonl")), limit, claudeRow);
+			foundByFile.forgetGone(projects, files);
+			const byId = (file: string) => path.basename(file, ".jsonl");
+			return rows(await newest(files, except, byId), limit, claudeFound, claudeRow);
 		},
 		async find(id) {
 			for (const folder of await entries(projects)) {
-				const file = path.join(projects, folder, `${id}.jsonl`);
-				const modified = await modifiedAt(file);
-				if (modified !== undefined) return claudeRow(file, modified);
+				const file = await listed(path.join(projects, folder, `${id}.jsonl`));
+				if (file === undefined) continue;
+				const found = await foundByFile.of(file, claudeFound);
+				return found && claudeRow(found, file.modified);
 			}
 			return undefined;
 		},
@@ -283,12 +334,11 @@ async function codexThread(
 	}
 }
 
-/** What a Codex rollout's start tells: its thread id, folder and time, and the first message the user typed. */
-async function codexRow(
-	file: string,
-	modified: number,
-	names: Map<string, string>,
-): Promise<SavedConversation | undefined> {
+/**
+ * What a Codex rollout's start tells: its thread id, folder and time, and the first message the user typed. Its title
+ * is Codex's name of the thread, kept apart (`codexNames`).
+ */
+async function codexFound(file: string): Promise<Found | undefined> {
 	const records = jsonRecords(file);
 	try {
 		const { value: meta } = await records.next();
@@ -297,20 +347,21 @@ async function codexRow(
 		// A thread another program ran: `codex exec`, Codex as an MCP server, a subagent of another thread.
 		if (payload.source === "exec" || payload.source === "mcp" || isRecord(payload.source)) return undefined;
 		const created = timeOf(payload.timestamp);
-		return row(
-			"codex",
-			{
-				id: payload.id,
-				cwd: payload.cwd,
-				title: names.get(payload.id),
-				first: await codexFirst(records),
-				...(created !== undefined && { created }),
-			},
-			modified,
-		);
+		return {
+			id: payload.id,
+			cwd: payload.cwd,
+			title: undefined,
+			first: await codexFirst(records),
+			...(created !== undefined && { created }),
+		};
 	} finally {
 		await records.return(undefined);
 	}
+}
+
+/** A Codex thread's row, under the name Codex gave it where it gave one. */
+function codexRow(found: Found, modified: number, names: Map<string, string>): SavedConversation {
+	return row("codex", { ...found, title: names.get(found.id) }, modified);
 }
 
 const codexText = type({ type: "'text'", text: "string" });
@@ -366,16 +417,17 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 		agent: "codex",
 		async list(limit, except) {
 			const [rollouts, names] = await Promise.all([codexRollouts(root), codexNames(root)]);
-			return rows(await newest(rollouts, except, rolloutId), limit, (file, modified) =>
-				codexRow(file, modified, names),
+			foundByFile.forgetGone(root, rollouts);
+			return rows(await newest(rollouts, except, rolloutId), limit, codexFound, (found, modified) =>
+				codexRow(found, modified, names),
 			);
 		},
 		async find(id) {
-			const file = (await codexRollouts(root)).find(rollout => rolloutId(rollout) === id);
-			const modified = file === undefined ? undefined : await modifiedAt(file);
-			return file === undefined || modified === undefined
-				? undefined
-				: codexRow(file, modified, await codexNames(root));
+			const rollout = (await codexRollouts(root)).find(candidate => rolloutId(candidate) === id);
+			const file = rollout === undefined ? undefined : await listed(rollout);
+			if (file === undefined) return undefined;
+			const found = await foundByFile.of(file, codexFound);
+			return found && codexRow(found, file.modified, await codexNames(root));
 		},
 		async *history(id, cwd, after) {
 			// Codex writes its rollout at the thread's first message.
@@ -411,7 +463,7 @@ function piText(content: unknown): string {
 }
 
 /** What a pi conversation file's ends tell: its header, its name, its first message of the user. */
-async function piRow(file: string, modified: number): Promise<SavedConversation | undefined> {
+async function piFound(file: string): Promise<Found | undefined> {
 	const { head, tail } = await ends(file);
 	const header = head[0];
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") return undefined;
@@ -430,12 +482,10 @@ async function piRow(file: string, modified: number): Promise<SavedConversation 
 		}
 	}
 	const created = timeOf(header.timestamp);
-	return row(
-		"pi",
-		{ id: header.id, cwd: header.cwd, title: name, first, ...(created !== undefined && { created }) },
-		modified,
-	);
+	return { id: header.id, cwd: header.cwd, title: name, first, ...(created !== undefined && { created }) };
 }
+
+const piRow = (found: Found, modified: number) => row("pi", found, modified);
 
 /** The id a pi conversation file's name ends with. */
 function piId(file: string): string {
@@ -457,11 +507,14 @@ export function piSaved(sessions = piSessionsDir()): SavedSource {
 	return {
 		agent: "pi",
 		async list(limit, except) {
-			return rows(await newest(await files(() => true), except, piId), limit, piRow);
+			const all = await files(() => true);
+			foundByFile.forgetGone(sessions, all);
+			return rows(await newest(all, except, piId), limit, piFound, piRow);
 		},
 		async find(id) {
 			const [file] = await newest(await files(name => piId(name) === id));
-			return file && piRow(file.file, file.modified);
+			const found = file && (await foundByFile.of(file, piFound));
+			return file && found && piRow(found, file.modified);
 		},
 		async *history(id, cwd, after) {
 			// pi writes its file once the first answer came.
@@ -482,8 +535,8 @@ export function savedSource(kind: AgentKind): SavedSource | undefined {
 	return SOURCES().find(source => source.agent === kind);
 }
 
-/** What a transcript of ours told of the conversations it went on with, while the file stays the same. */
-const oursByFile = new Map<string, { modified: number; conversations: readonly string[] }>();
+/** What a transcript of ours told of the conversations it went on with. */
+const oursByFile = new ByFile<readonly string[]>();
 
 /**
  * The conversations of `agent`'s program that sessions of ours went on with: the ones their records name, and the
@@ -497,26 +550,25 @@ export async function conversationsOfOurs(agent: AgentKind, root = agentTranscri
 			if (name.endsWith(".jsonl")) files.push(path.join(root, folder, name));
 		}
 	}
+	oursByFile.forgetGone(root, files);
 	const found = new Set<string>();
-	await each(files, async file => {
-		const modified = await modifiedAt(file);
-		if (modified === undefined) return;
-		let known = oursByFile.get(file);
-		if (known?.modified !== modified) {
-			const { head, tail } = await ends(file);
-			const conversations: string[] = [];
+	await each(files, async name => {
+		const file = await listed(name);
+		if (file === undefined) return;
+		const conversations = await oursByFile.of(file, async () => {
+			const { head, tail } = await ends(name);
+			const named: string[] = [];
 			for (const record of [...head, ...tail]) {
-				if (record.type === "session" && typeof record.id === "string") conversations.push(record.id);
+				if (record.type === "session" && typeof record.id === "string") named.push(record.id);
 				const data =
 					record.type === "custom" && record.customType === AGENT_SESSION_ENTRY ? record.data : undefined;
 				if (isRecord(data) && data.agent === agent && typeof data.conversation === "string") {
-					conversations.push(data.conversation);
+					named.push(data.conversation);
 				}
 			}
-			known = { modified, conversations };
-			oursByFile.set(file, known);
-		}
-		for (const conversation of known.conversations) found.add(conversation);
+			return named;
+		});
+		for (const conversation of conversations) found.add(conversation);
 	});
 	return found;
 }

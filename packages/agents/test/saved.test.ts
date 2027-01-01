@@ -272,6 +272,58 @@ describe("conversations the programs keep", () => {
 		).toEqual([]);
 	});
 
+	it("reads a file again only once it changed: of a thousand newer scripted runs and seven a person began", async () => {
+		await using dir = await TempDir.create("@saved-");
+		const codex = dir.join("codex-home");
+		const day = path.join(codex, "sessions", "2026", "01", "01");
+		await fs.mkdir(day, { recursive: true });
+		const rollout = async (id: string, source: string, first: string, at: number) => {
+			const file = path.join(day, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
+			await Bun.write(
+				file,
+				`${[
+					JSON.stringify({ type: "session_meta", payload: { id, cwd: "/work/api", source } }),
+					JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: first } }),
+				].join("\n")}\n`,
+			);
+			await fs.utimes(file, new Date(at), new Date(at));
+			return file;
+		};
+		const people = await Promise.all(
+			Array.from({ length: 7 }, (_, index) =>
+				rollout(crypto.randomUUID(), "cli", `Person ${index + 1}`, 1000 + index),
+			),
+		);
+		for (let at = 0; at < 1000; at += 100) {
+			await Promise.all(
+				Array.from({ length: 100 }, (_, index) =>
+					rollout(crypto.randomUUID(), "exec", "A scripted run", 10_000 + at + index),
+				),
+			);
+		}
+		const titles = async () => (await codexSaved(codex).list(40)).map(saved => saved.title);
+		const listed = ["Person 7", "Person 6", "Person 5", "Person 4", "Person 3", "Person 2", "Person 1"];
+		expect(await titles()).toEqual(listed);
+
+		// What a file was found to be stands while its time and size stay: words of the same length, at the same time,
+		// are not read again.
+		const [, second] = people;
+		if (!second) throw new Error("No second person's file");
+		const id = path.basename(second, ".jsonl").slice(-36);
+		await rollout(id, "cli", "Altered!", 1001);
+		expect(await titles()).toEqual(listed);
+		// A file that changed is read again; Codex's name of a thread is read with each listing.
+		await rollout(id, "cli", "Changed words", 1001);
+		await Bun.write(
+			path.join(codex, "session_index.jsonl"),
+			`${JSON.stringify({ id: path.basename(people[0] ?? "", ".jsonl").slice(-36), thread_name: "Named" })}\n`,
+		);
+		expect(await titles()).toEqual([...listed.slice(0, 5), "Changed words", "Named"]);
+		// One gone is gone from the list.
+		await fs.rm(second);
+		expect(await titles()).toEqual([...listed.slice(0, 5), "Named"]);
+	});
+
 	it("makes a Claude conversation a session of ours with its whole turns as the session writes them, and reads on after them", async () => {
 		await using dir = await TempDir.create("@saved-");
 		const home = dir.join("claude-home");
