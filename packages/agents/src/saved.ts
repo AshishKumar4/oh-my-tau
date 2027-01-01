@@ -56,7 +56,10 @@ export interface SavedSource {
 	 * no longer on the conversation's branch.
 	 */
 	history(id: string, cwd: string, after?: string): AsyncIterable<TimedEvent>;
-	/** Where the conversation of the program's id `id` stands now: the cursor a reading of all of it would end at. */
+	/**
+	 * Where the conversation of the program's id `id` stands now: the cursor a reading of all of it would end at. A
+	 * conversation the program keeps no file of yet has nothing in it: no cursor, and its history is empty.
+	 */
 	cursor(id: string, cwd: string): Promise<string | undefined>;
 }
 
@@ -221,14 +224,13 @@ export function claudeSaved(root = Bun.env.CLAUDE_CONFIG_DIR ?? path.join(os.hom
 			return undefined;
 		},
 		async *history(id, cwd, after) {
+			// Claude writes its transcript at the conversation's first message.
 			const file = await transcriptFile(root, cwd, id);
-			if (!file) throw new Error(`Claude Code keeps no conversation ${id}`);
-			yield* claudeHistory(file, cwd, after);
+			if (file) yield* claudeHistory(file, cwd, after);
 		},
 		async cursor(id, cwd) {
 			const file = await transcriptFile(root, cwd, id);
-			if (!file) throw new Error(`Claude Code keeps no conversation ${id}`);
-			return standing(file, claudeLink, claudeStep);
+			return file && standing(file, claudeLink, claudeStep);
 		},
 	};
 }
@@ -361,6 +363,8 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 				: codexRow(file, modified, await codexNames(root));
 		},
 		async *history(id, cwd, after) {
+			// Codex writes its rollout at the thread's first message.
+			if (!(await codexRollouts(root)).some(rollout => rolloutId(rollout) === id)) return;
 			const told = await codexThread(root, id, cwd);
 			const ended = new Set(told.flatMap(({ event }) => (event.type === "turn_end" ? [event.turn] : [])));
 			if (after !== undefined && !ended.has(after)) throw new WentBack("Codex");
@@ -378,8 +382,7 @@ export function codexSaved(root = Bun.env.CODEX_HOME || path.join(os.homedir(), 
 		},
 		async cursor(id) {
 			const file = (await codexRollouts(root)).find(rollout => rolloutId(rollout) === id);
-			if (!file) throw new Error(`Codex keeps no thread ${id}`);
-			return codexStanding(file);
+			return file && codexStanding(file);
 		},
 	};
 }
@@ -446,14 +449,13 @@ export function piSaved(sessions = piSessionsDir()): SavedSource {
 			return file && piRow(file.file, file.modified);
 		},
 		async *history(id, cwd, after) {
+			// pi writes its file once the first answer came.
 			const [file] = await files(name => piId(name) === id);
-			if (!file) throw new Error(`pi keeps no conversation ${id}`);
-			yield* piHistory(file, cwd, after);
+			if (file) yield* piHistory(file, cwd, after);
 		},
 		async cursor(id) {
 			const [file] = await files(name => piId(name) === id);
-			if (!file) throw new Error(`pi keeps no conversation ${id}`);
-			return standing(file, piLink, piStep);
+			return file && standing(file, piLink, piStep);
 		},
 	};
 }

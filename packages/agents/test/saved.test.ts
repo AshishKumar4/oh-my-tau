@@ -415,6 +415,12 @@ describe("conversations the programs keep", () => {
 		const [row] = await piSaved(sessions).list(10);
 		if (!row) throw new Error("No conversation listed");
 		expect(await piSaved(sessions).cursor(id, "/work/app")).toBe("a2");
+		// A conversation with no file yet has nothing in it, with each program.
+		const unwritten = crypto.randomUUID();
+		for (const source of [piSaved(sessions), claudeSaved(dir.join("claude")), codexSaved(dir.join("codex"))]) {
+			expect(await source.cursor(unwritten, "/work/app")).toBeUndefined();
+			expect(await Array.fromAsync(source.history(unwritten, "/work/app"))).toEqual([]);
+		}
 		const root = dir.join("ours");
 		await importConversation(row, { root, sources: [piSaved(sessions)] });
 		const [file] = await Array.fromAsync(new Bun.Glob(`*/*_${id}.jsonl`).scan(root));
