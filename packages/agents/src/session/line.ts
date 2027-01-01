@@ -184,87 +184,85 @@ export type Settled = { readonly position?: number } &
 		| { readonly typed: HeldInput }
 	);
 
-/** How the reopened conversation stands to what the record knows was sent. */
-export interface Settlement {
-	/** One for each input compared, in its order. */
-	readonly inputs: readonly Settled[];
-	/** What was on its way and the conversation is told to lack. */
-	readonly lacking: readonly string[];
-	/** What was on its way and nothing tells of. */
-	readonly unknown: readonly string[];
-}
-
 /**
- * The one comparison of the record with a conversation as it opened again. `read`: the conversation's inputs after
- * what both know, undefined when nothing places them. An input the program keeps a record of (`entry`) is the
+ * The one comparison of the record with a conversation as it opened again, one input after another, as a reading
+ * tells the conversation's inputs after what both know. An input the program keeps a record of (`entry`) is the
  * record's where the record knows that entry or the id it was sent with, and new otherwise, whatever its words: so
  * one typed again after the user went back is new. Only an input the record knows no entry of (`ours`: those the
  * transcript holds without one, in order; see {@link since}), and an input of a program that names none, is known
  * by its words: one of ours in order, one the user said arrived, and one that was on its way only where it was the
  * single one and the program keeps no ids.
  */
-export function settle(
-	read: readonly ReadInput[] | undefined,
-	record: Agreed,
-	onWay: readonly Words[],
-	options: { keepsNumbers: boolean; ours?: readonly HeldInput[] },
-): Settlement {
-	if (!read) return { inputs: [], lacking: [], unknown: onWay.map(item => item.id) };
-	const { keepsNumbers } = options;
-	const ours = options.ours ?? [];
-	let next = 0;
-	const waiting = new Map(onWay.map(item => [item.id, item]));
-	let byWords = !keepsNumbers && onWay.length === 1 ? onWay[0] : undefined;
-	const unplaced = [...record.unplaced];
-	const inputs: Settled[] = [];
-	for (const { input, position } of read) {
+export class Comparison {
+	readonly #record: Agreed;
+	readonly #ours: readonly HeldInput[];
+	#next = 0;
+	readonly #onWay: number;
+	#keepsNumbers: boolean;
+	readonly #waiting: Map<string, Words>;
+	#byWords: Words | undefined;
+	readonly #unplaced: Words[];
+
+	constructor(
+		record: Agreed,
+		onWay: readonly Words[],
+		options: { keepsNumbers: boolean; ours?: readonly HeldInput[] },
+	) {
+		this.#record = record;
+		this.#ours = options.ours ?? [];
+		this.#onWay = onWay.length;
+		this.#keepsNumbers = options.keepsNumbers;
+		this.#waiting = new Map(onWay.map(item => [item.id, item]));
+		this.#byWords = !options.keepsNumbers && onWay.length === 1 ? onWay[0] : undefined;
+		this.#unplaced = [...record.unplaced];
+	}
+
+	/** Where the next input of the conversation, at `position` where the program counts, stands to the record. */
+	next(input: HeldInput, position?: number): Settled {
 		const at = { ...(position !== undefined && { position }) };
+		const record = this.#record;
+		if (input.id !== undefined) this.#keepsNumbers = true;
 		// One the transcript holds without its turn, known by its record or id.
-		const waited = unplaced.findIndex(item =>
+		const waited = this.#unplaced.findIndex(item =>
 			item.entry !== undefined && input.entry !== undefined ? item.entry === input.entry : item.id === input.id,
 		);
-		const placed = waited >= 0 ? unplaced.splice(waited, 1)[0] : undefined;
-		if (placed) {
-			inputs.push({ placed: placed.id, ...at });
-			continue;
-		}
+		const placed = waited >= 0 ? this.#unplaced.splice(waited, 1)[0] : undefined;
+		if (placed) return { placed: placed.id, ...at };
 		const known =
 			(input.entry !== undefined && record.entries.has(input.entry)) ||
 			(input.id !== undefined && record.ids.has(input.id));
-		if (known) {
-			inputs.push({ known: true, ...at });
-			continue;
-		}
+		if (known) return { known: true, ...at };
 		// Two ids that differ are two inputs; else only the words can tell.
-		const ourNext = ours[next];
+		const ourNext = this.#ours[this.#next];
 		if (ourNext !== undefined && (input.id === undefined || ourNext.id === undefined) && sameWords(input, ourNext)) {
-			next++;
-			inputs.push({ known: true, ...(ourNext.id !== undefined && { id: ourNext.id }), ...at });
-			continue;
+			this.#next++;
+			return { known: true, ...(ourNext.id !== undefined && { id: ourNext.id }), ...at };
 		}
-		if (input.id !== undefined && waiting.has(input.id)) {
-			waiting.delete(input.id);
-			inputs.push({ arrived: input.id, ...at });
-			continue;
+		if (input.id !== undefined && this.#waiting.has(input.id)) {
+			this.#waiting.delete(input.id);
+			return { arrived: input.id, ...at };
 		}
 		const found =
-			input.id === undefined ? unplaced.findIndex(item => item.entry === undefined && sameWords(input, item)) : -1;
-		const item = found >= 0 ? unplaced.splice(found, 1)[0] : undefined;
-		if (item) {
-			inputs.push({ placed: item.id, ...at });
-			continue;
-		}
+			input.id === undefined
+				? this.#unplaced.findIndex(item => item.entry === undefined && sameWords(input, item))
+				: -1;
+		const item = found >= 0 ? this.#unplaced.splice(found, 1)[0] : undefined;
+		if (item) return { placed: item.id, ...at };
+		const byWords = this.#byWords;
 		if (byWords && input.id === undefined && sameWords(input, byWords)) {
-			waiting.delete(byWords.id);
-			inputs.push({ arrived: byWords.id, ...at });
-			byWords = undefined;
-			continue;
+			this.#waiting.delete(byWords.id);
+			this.#byWords = undefined;
+			return { arrived: byWords.id, ...at };
 		}
-		inputs.push({ typed: input, ...at });
+		return { typed: input, ...at };
 	}
-	const lacks = keepsNumbers || onWay.length === 1;
-	const left = [...waiting.keys()];
-	return { inputs, lacking: lacks ? left : [], unknown: lacks ? [] : left };
+
+	/** What was on its way and none of the inputs was: told to be lacking, or unknown. */
+	finish(): { lacking: string[]; unknown: string[] } {
+		const lacks = this.#keepsNumbers || this.#onWay === 1;
+		const left = [...this.#waiting.keys()];
+		return { lacking: lacks ? left : [], unknown: lacks ? [] : left };
+	}
 }
 
 /**
@@ -330,17 +328,39 @@ function tookOf(entry: SessionEntry): Extract<LineRecord, { op: "took" }> | unde
 }
 
 /**
- * The turn the session's own input `id` began, where the transcript never saw it end (no reading of `conversation`
- * after it): what the transcript holds of it, up to the next input. Undefined where it saw the end.
+ * The turns of the session's own inputs a crash cut: where the transcript never saw a turn end, no reading of
+ * `conversation` follows its input. Read from the branch once.
  */
-export function cutTurn(branch: readonly SessionEntry[], conversation: string, id: string): SessionEntry[] | undefined {
-	const at = branch.findLastIndex(
-		entry => entry.type === "message" && entry.message.role === "user" && entry.message.submission === id,
-	);
-	if (at < 0 || branch.slice(at + 1).some(entry => readOf(entry)?.conversation === conversation)) return undefined;
-	const rest = branch.slice(at + 1);
-	const next = rest.findIndex(entry => entry.type === "message" && entry.message.role === "user");
-	return next < 0 ? rest : rest.slice(0, next);
+export class CutTurns {
+	readonly #branch: readonly SessionEntry[];
+	/** Where each of the session's inputs is in the branch, the last where it is there twice. */
+	readonly #inputs = new Map<string, number>();
+	/** Where the last reading of the conversation is. */
+	readonly #read: number;
+
+	constructor(branch: readonly SessionEntry[], conversation: string) {
+		this.#branch = branch;
+		let read = -1;
+		for (const [index, entry] of branch.entries()) {
+			if (entry.type === "message" && entry.message.role === "user" && entry.message.submission !== undefined)
+				this.#inputs.set(entry.message.submission, index);
+			else if (readOf(entry)?.conversation === conversation) read = index;
+		}
+		this.#read = read;
+	}
+
+	/** What the transcript holds of the turn the input `id` began, up to the next input, where it never saw it end. */
+	of(id: string): SessionEntry[] | undefined {
+		const at = this.#inputs.get(id);
+		if (at === undefined || at < this.#read) return undefined;
+		const held: SessionEntry[] = [];
+		for (let index = at + 1; index < this.#branch.length; index++) {
+			const entry = this.#branch[index];
+			if (!entry || (entry.type === "message" && entry.message.role === "user")) break;
+			held.push(entry);
+		}
+		return held;
+	}
 }
 
 /**
