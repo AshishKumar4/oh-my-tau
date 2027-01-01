@@ -374,9 +374,11 @@ class ClaudeAgent implements Agent {
 
 	async prompt(input: AgentInput): Promise<void> {
 		if (this.#turn) throw new Error("Claude Code is in a turn; steer it or wait for its end");
-		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process.
-		const renewed = await this.#start.credentials?.oauthToken(ANTHROPIC);
-		if (this.#client && renewed !== undefined && renewed !== this.#oauthToken) {
+		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process, and
+		// so does an account Omoi Agent no longer gives (held): Claude Code goes on on its own sign-in.
+		const credentials = this.#start.credentials;
+		const renewed = credentials && (await credentials.oauthToken(ANTHROPIC));
+		if (this.#client && credentials && renewed !== this.#oauthToken) {
 			const conversation = this.#conversationId();
 			await this.#stopProcess();
 			this.#client = await this.#run(this.#saved ? { resume: conversation } : { sessionId: conversation });

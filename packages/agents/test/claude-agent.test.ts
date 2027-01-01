@@ -19,7 +19,7 @@ interface Run {
 
 async function start(
 	dir: TempDir,
-	options: { account?: string; home?: string; token?: () => Promise<string> } = {},
+	options: { account?: string; home?: string; token?: () => Promise<string | undefined> } = {},
 ): Promise<Run> {
 	const home = options.home ?? dir.join("home");
 	await Bun.write(path.join(home, ".keep"), "");
@@ -341,7 +341,9 @@ describe("Claude Code as an agent", () => {
 	it("runs on the session's account token, renewed between turns and when Claude asks, and never in its environment", async () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		let token = "token-1";
-		const run = await start(dir, { token: async () => token });
+		let held = false;
+		// Claude Code's own sign-in is there too: it serves when Omoi Agent gives no account.
+		const run = await start(dir, { account: "ada@example.com", token: async () => (held ? undefined : token) });
 		const { id } = await run.agent.open(undefined, ASK);
 		await run.agent.prompt({ id: "1", text: "token" });
 		expect(text(await run.turn())).toBe("Token 1");
@@ -357,10 +359,16 @@ describe("Claude Code as an agent", () => {
 		token = "token-3";
 		await run.agent.prompt({ id: "3", text: "refresh" });
 		expect(text(await run.turn())).toBe("Token 3");
+
+		// An account Omoi Agent no longer gives (held) does not serve the next turn: Claude's own sign-in does.
+		held = true;
+		await run.agent.prompt({ id: "4", text: "token" });
+		expect(text(await run.turn())).toBe("Token none");
+		held = false;
 		await run.agent.close();
 
-		const again = await start(dir, { token: async () => token });
-		expect((await again.agent.open(id, ASK)).inputs?.map(input => input.id)).toEqual(["1", "2", "3"]);
+		const again = await start(dir, { account: "ada@example.com", token: async () => token });
+		expect((await again.agent.open(id, ASK)).inputs?.map(input => input.id)).toEqual(["1", "2", "3", "4"]);
 		await again.agent.close();
 	});
 
