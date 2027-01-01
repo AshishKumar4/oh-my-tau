@@ -1178,13 +1178,17 @@ function toolCommandPromptDelivery(
 	return { catalog, routes: catalog && later.every(kept) };
 }
 
+/** True for transcript messages that ran eval: a Python execution, an eval result. */
+function isEvalRun(message: AgentMessage): boolean {
+	return message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval");
+}
+
 /** True for transcript messages that create, use, or report on eval runtime state. */
 function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
 	return (
-		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "eval")
+		isEvalRun(message) ||
+		(message.role === "assistant" &&
+			message.content.some(block => block.type === "toolCall" && block.name === "eval"))
 	);
 }
 
@@ -9496,9 +9500,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
+		// Every eval call in history has its result there: the calls' messages, long ones left on disk, are not read.
 		const historyHasEval = this.sessionManager
 			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
+			.some(entry => entry.type === "message" && isEvalRun(entry.message));
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {

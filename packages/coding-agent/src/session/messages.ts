@@ -1037,9 +1037,6 @@ export function pythonExecutionToText(msg: PythonExecutionMessage): string {
 }
 
 export function sanitizeRehydratedOpenAIResponsesAssistantMessage(message: AssistantMessage): AssistantMessage {
-	if (message.providerPayload?.type !== "openaiResponsesHistory") {
-		return message;
-	}
 	// Only GitHub Copilot rejects replayed assistant-side native history on a
 	// warmed (resumed) session with HTTP 401 — that is the sole reason this strip
 	// exists. For every other Responses-family provider (OpenAI, OpenAI-Codex,
@@ -1048,8 +1045,12 @@ export function sanitizeRehydratedOpenAIResponsesAssistantMessage(message: Assis
 	// faithful native history (user + assistant turns + encrypted reasoning), and
 	// same-model live turns reuse them for prompt-cache continuity. Stripping them
 	// for all providers is what left resumed sessions compacting tool-call-only
-	// history with no reasoning and no assistant prose.
+	// history with no reasoning and no assistant prose. The provider is checked
+	// first: the payload of long history stays on disk unless it is Copilot's.
 	if (message.provider !== "github-copilot") {
+		return message;
+	}
+	if (message.providerPayload?.type !== "openaiResponsesHistory") {
 		return message;
 	}
 
