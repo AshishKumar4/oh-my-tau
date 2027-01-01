@@ -458,7 +458,7 @@ impl ConversationView {
 			self.fresh.remove(&child);
 		}
 		let conversation = self.chat.conversation.borrow();
-		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none();
+		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none() && waiting_elsewhere(&conversation).next().is_none();
 		self.fresh.set_visible(is_empty);
 		if !is_empty {
 			return;
@@ -585,6 +585,20 @@ impl ConversationView {
 			let key = format!("out {} {} {waits} {:?} {} {} {:?} {}", message.id, message.images.len(), message.problem, ours.editable, ours.can_take_back, message.editing.as_ref().map(|edit| &edit.text), message.text);
 			let context = &context;
 			pieces.push((key, Box::new(move || self.pending(ours, &waits, context))));
+		}
+		// What waits there from another device, or from the terminal.
+		for (text, kind) in waiting_elsewhere(&conversation) {
+			let waits = place_named(kind);
+			let context = &context;
+			pieces.push((
+				format!("elsewhere {waits} {text}"),
+				Box::new(move || {
+					let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+					column.append(&rows::prompt_view(text, 0, &[], true, context));
+					column.append(&line_label(waits, &["faint", "small"]));
+					column.upcast()
+				}),
+			));
 		}
 		// What is the same at the start and at the end stays, with what is selected or written in it.
 		let mut keys = self.tail_keys.borrow_mut();
@@ -1198,6 +1212,20 @@ impl Changing {
 	}
 }
 
+fn place_named(kind: FollowWaitingKind) -> &'static str {
+	match kind {
+		FollowWaitingKind::FollowUp => "After this, waits for the agent",
+		_ => "Next, waits for the agent",
+	}
+}
+
+/// The messages in the computer's line that are not of this app, by their first lines.
+fn waiting_elsewhere(conversation: &Conversation) -> impl Iterator<Item = (&str, FollowWaitingKind)> {
+	let is_ours = |id: &str| conversation.outbox().iter().any(|message| message.id == id);
+	let elsewhere = conversation.status().waiting.iter().flatten().filter(move |item| !item.submission.as_deref().is_some_and(is_ours));
+	elsewhere.map(|item| (item.text.as_str(), item.kind))
+}
+
 /// Where a message that the computer took stands now, in a few words; none for one that is still here.
 fn place_in_line(conversation: &Conversation, message: &Pending) -> Option<String> {
 	if message.editing.is_some() {
@@ -1206,8 +1234,7 @@ fn place_in_line(conversation: &Conversation, message: &Pending) -> Option<Strin
 	let place = conversation.status().waiting.iter().flatten().find(|item| item.submission.as_deref() == Some(&message.id)).map(|item| item.kind);
 	let state = conversation.state();
 	match place {
-		Some(FollowWaitingKind::FollowUp) => Some("After this, waits for the agent".to_owned()),
-		Some(_) => Some("Next, waits for the agent".to_owned()),
+		Some(kind) => Some(place_named(kind).to_owned()),
 		// The computer tells its line by number, and it is not in it, though not written down yet: the agent has it.
 		None if message.taken && (state.can_edit_waiting || state.can_remove_waiting) => Some("The agent has it".to_owned()),
 		None => message.taken.then(|| "On your PC, waits for the agent".to_owned()),
