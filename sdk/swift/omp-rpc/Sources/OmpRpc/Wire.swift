@@ -3695,8 +3695,10 @@ extension Wire {
 		/// Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
 		public var can: [String]?
 		public var mode: Wire.AgentMode?
+		/// Of another agent's session: why its program does not run now, nor take a message; absent while it does.
+		public var problem: String?
 
-		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, jobs: Double? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil, can: [String]? = nil, mode: Wire.AgentMode? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, jobs: Double? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil, can: [String]? = nil, mode: Wire.AgentMode? = nil, problem: String? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.cwd = cwd
@@ -3724,6 +3726,7 @@ extension Wire {
 			self.asking = asking
 			self.can = can
 			self.mode = mode
+			self.problem = problem
 		}
 
 		public init(from decoder: any Decoder) throws {
@@ -3755,6 +3758,7 @@ extension Wire {
 			self.asking = try object.decodeIfPresent(Bool.self, forKey: "asking")
 			self.can = try object.decodeIfPresent([String].self, forKey: "can")
 			self.mode = try object.decodeIfPresent(Wire.AgentMode.self, forKey: "mode")
+			self.problem = try object.decodeIfPresent(String.self, forKey: "problem")
 		}
 
 		public func encode(to encoder: any Encoder) throws {
@@ -3786,6 +3790,7 @@ extension Wire {
 			try object.encodeIfPresent(asking, forKey: "asking")
 			try object.encodeIfPresent(can, forKey: "can")
 			try object.encodeIfPresent(mode, forKey: "mode")
+			try object.encodeIfPresent(problem, forKey: "problem")
 		}
 	}
 }

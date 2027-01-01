@@ -103,6 +103,12 @@ export interface AgentCredentials {
 	 * renewed one or another account's, never it.
 	 */
 	oauthToken(provider: string, refused?: string): Promise<string | undefined>;
+	/**
+	 * The key of Omoi Agent's `provider` (`opencode-go`, `google`) the session picked for this turn and its model, as
+	 * {@link oauthToken} picks a sign-in: undefined where Omoi Agent keeps no account of it, throwing where it keeps
+	 * some and serves none now.
+	 */
+	apiKey(provider: string): Promise<string | undefined>;
 }
 
 /** One message of the user, or of whoever speaks in the user's place (a supervisor, `/reground`). */

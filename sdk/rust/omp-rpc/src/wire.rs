@@ -3722,6 +3722,9 @@ pub struct FollowStatus {
 	pub can: Option<Vec<String>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mode: Option<AgentMode>,
+	/// Of another agent's session: why its program does not run now, nor take a message; absent while it does.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub problem: Option<String>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.

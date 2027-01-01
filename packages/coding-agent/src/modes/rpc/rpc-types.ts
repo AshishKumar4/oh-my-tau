@@ -336,6 +336,8 @@ export interface RpcFollowStatus {
 	 */
 	can?: string[];
 	mode?: RpcAgentMode;
+	/** Of another agent's session: why its program does not run now, nor take a message; absent while it does. */
+	problem?: string;
 }
 
 /** How a session of another agent than Omoi Agent lets it work. */

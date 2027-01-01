@@ -86,9 +86,12 @@ abstract class AccountHandover implements Handover {
 		return renewal;
 	}
 
-	/** The program gets `account`'s token: from now on it is a secret of the session's. */
-	protected hand(account: Account): void {
-		if (isSignIn(account)) this.#secrets.add(account.secret);
+	/**
+	 * The program gets `account`'s token, or its key where `key`: from now on it is a secret of the session's. A key of
+	 * agy's names its home, no secret.
+	 */
+	protected hand(account: Account, key = false): void {
+		if (key || isSignIn(account)) this.#secrets.add(account.secret);
 	}
 
 	/** How `served` stands to the account the program runs on. */
@@ -185,10 +188,15 @@ const TOKEN_PROVIDERS: Partial<Record<AgentKind, string>> = { claude: "anthropic
  * A program that asks for the token of a provider: it gets the account the session picked for the turn, never one
  * picked again by its asking. A provider it switches to gets its own pick, and the old one is forgotten.
  */
+/** What a program asks of an account: its sign-in's token, or its key. */
+type Secret = "sign-in" | "key";
+
 class TokenHandover extends AccountHandover {
 	readonly #of: (provider: string) => SessionAccounts;
 	#provider: string | undefined;
-	#pick: (Picked & { readonly provider: string }) | undefined;
+	/** What the program asked for last: the turn's pick is of that. */
+	#secret: Secret = "sign-in";
+	#pick: (Picked & { readonly provider: string; readonly secret: Secret }) | undefined;
 
 	constructor(of: (provider: string) => SessionAccounts, provider: string | undefined) {
 		super();
@@ -204,11 +212,17 @@ class TokenHandover extends AccountHandover {
 		return this.#of(account.provider);
 	}
 
-	async #pickFor(provider: string, model: string | undefined, renewal?: Renewal): Promise<Account | undefined> {
+	async #pickFor(
+		provider: string,
+		model: string | undefined,
+		renewal?: Renewal,
+		secret: Secret = this.#secret,
+	): Promise<Account | undefined> {
 		const account = await this.#of(provider).pick(renewal, model);
-		const picked = account && isSignIn(account) ? account : undefined;
+		const picked = account && isSignIn(account) === (secret === "sign-in") ? account : undefined;
 		this.#provider = provider;
-		this.#pick = { provider, model, account: picked };
+		this.#secret = secret;
+		this.#pick = { provider, secret, model, account: picked };
 		return picked;
 	}
 
@@ -222,40 +236,48 @@ class TokenHandover extends AccountHandover {
 		const move = await super.reached(message, until);
 		// The next token is the store's next pick, for the same model.
 		const picked = this.#pick;
-		if (picked) await this.#pickFor(picked.provider, picked.model);
+		if (picked) await this.#pickFor(picked.provider, picked.model, undefined, picked.secret);
 		return move;
 	}
 
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
 		return {
 			credentials: {
-				oauthToken: async (provider, refused) => {
-					const renewal: Renewal | undefined =
-						refused !== undefined
-							? { refused }
-							: this.account?.provider === provider
-								? this.takeRenewal()
-								: undefined;
-					const picked = this.#pick;
-					// The turn's pick, where it found an account; a pick that found none is made anew.
-					const account =
-						picked?.provider === provider && picked.account && !renewal
-							? picked.account
-							: await this.#pickFor(provider, picked?.model, renewal);
-					if (account && account.secret === refused)
-						throw new Error(`The token of ${account.label} could not be renewed`);
-					if (!account) {
-						// The store keeps accounts of the provider and serves none: the program does not run on its own.
-						if (this.#of(provider).keeps()) throw new Error(`No account of Omoi Agent serves ${provider} now`);
-						this.account = undefined;
-						return undefined;
-					}
-					this.account = account;
-					this.hand(account);
-					return account.secret;
-				},
+				oauthToken: (provider, refused) => this.#handed(provider, "sign-in", refused),
+				apiKey: provider => this.#handed(provider, "key"),
 			},
 		};
+	}
+
+	/**
+	 * The turn's account of `provider`, its token or key as `secret` says: the turn's pick where it found one, else a
+	 * pick made now. `refused`: the token the provider refused; the answer is then a renewed one or another account's.
+	 */
+	async #handed(provider: string, secret: Secret, refused?: string): Promise<string | undefined> {
+		const renewal: Renewal | undefined =
+			secret === "key"
+				? undefined
+				: refused !== undefined
+					? { refused }
+					: this.account?.provider === provider
+						? this.takeRenewal()
+						: undefined;
+		const picked = this.#pick;
+		// The turn's pick, where it found an account; a pick that found none is made anew.
+		const account =
+			picked?.provider === provider && picked.secret === secret && picked.account && !renewal
+				? picked.account
+				: await this.#pickFor(provider, picked?.model, renewal, secret);
+		if (account && account.secret === refused) throw new Error(`The token of ${account.label} could not be renewed`);
+		if (!account) {
+			// The store keeps accounts of the provider and serves none: the program does not run on its own.
+			if (this.#of(provider).keeps()) throw new Error(`No account of Omoi Agent serves ${provider} now`);
+			this.account = undefined;
+			return undefined;
+		}
+		this.account = account;
+		this.hand(account, secret === "key");
+		return account.secret;
 	}
 }
 

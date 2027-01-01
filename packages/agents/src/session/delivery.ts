@@ -164,14 +164,18 @@ export class Delivery {
 		];
 	}
 
-	/** What waits as omp's session tells it. */
+	/**
+	 * What waits as omp's session tells it. Only while a turn runs does a message steer into it; while none runs every
+	 * one is the next turn's: it waits, whatever keeps the program from taking it now.
+	 */
 	waitingMessages(): { message: AgentMessage; kind: "steering" | "followUp" }[] {
-		return this.ordered().map(({ message, kind }) => ({ message, kind }));
+		const steers = this.#host.turn() !== undefined;
+		return this.ordered().map(({ message, kind }) => ({ message, kind: steers ? kind : "followUp" }));
 	}
 
 	/** The labels of what waits of `kind`, in the order it goes. */
 	labels(kind: Waiting["kind"]): string[] {
-		return this.#line.filter(item => item.kind === kind).map(item => queueChipText(item.message));
+		return this.waitingMessages().flatMap(item => (item.kind === kind ? [queueChipText(item.message)] : []));
 	}
 
 	/** Takes up what the transcript's record left outstanding: the line as it was, what was on its way, the doubts. */

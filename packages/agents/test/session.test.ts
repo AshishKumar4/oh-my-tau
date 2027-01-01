@@ -602,17 +602,43 @@ describe("an agent's session", () => {
 		expect(running.agents).toHaveLength(1);
 	});
 
+	it("tells a message as waiting for the next turn, not on its way, while its program cannot start", async () => {
+		const running = await run({ failures: ["It ended as it started", "It ended as it started"] });
+		const { client } = running;
+		const from = client.frames.length;
+		await client.call({ type: "prompt", message: "Go", submission: "m1" });
+		const status = await client.next(
+			frame =>
+				frame.type === "status" &&
+				isRecord(frame.status) &&
+				Array.isArray(frame.status.followUp) &&
+				frame.status.followUp.length === 1,
+			from,
+		);
+		expect(isRecord(status.status) && status.status.steering).toBeUndefined();
+		await running.state(state => state.problem !== undefined);
+		expect(running.agents).toHaveLength(0);
+	});
+
 	it("stays readable with the reason when its program cannot start, and starts it with the next message", async () => {
 		const running = await run({ failures: ["Stand-in is not installed"] });
 		const { client } = running;
 		const followed = client.frames.find(frame => frame.type === "response" && frame.command === "follow");
+		// A client that follows it reads why, as the list does.
 		expect(isRecord(followed?.data) && followed.data.status).toMatchObject({
 			can: [],
 			mode: { approval: "ask", plan: false },
+			problem: "Stand-in is not installed",
 		});
 		await running.state(state => state.problem === "Stand-in is not installed");
+		const from = client.frames.length;
 		await client.call({ type: "prompt", message: "Now start", submission: "m1" });
 		await client.next(entryOf("m1"));
+		// Its program runs: the reason is gone.
+		await client.next(
+			frame => frame.type === "status" && isRecord(frame.status) && frame.status.problem === null,
+			from,
+		);
 		await running.state(state => state.problem === undefined && state.status === "idle");
 		expect(running.agents).toHaveLength(1);
 		// What the program can do now, as the apps offer it.
