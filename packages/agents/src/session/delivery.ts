@@ -119,10 +119,6 @@ export class Delivery {
 		return this.#ready.promise;
 	}
 
-	get recovered(): boolean {
-		return this.#recovered;
-	}
-
 	/** Whether the user's stop holds the line. */
 	get held(): boolean {
 		return this.#held;
