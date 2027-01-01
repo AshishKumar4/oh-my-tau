@@ -19,7 +19,7 @@ class SessionProcess {
 	readonly #child: Bun.Subprocess<"pipe", "pipe", "inherit">;
 	#wake = Promise.withResolvers<void>();
 
-	constructor(options: { file?: string; standIn?: StandInOptions & { slowOpen?: boolean } } = {}) {
+	constructor(options: { file?: string; standIn?: StandInOptions & { slowOpen?: boolean; startFails?: boolean } } = {}) {
 		const config = {
 			cwd: home.join("project"),
 			sessionDir: home.join("sessions"),
@@ -208,6 +208,79 @@ describe("a session process killed while a message is on its way", () => {
 		await last.next(entryOf("m1"));
 		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(1);
 		expect(takenByProgram()).toEqual(["m1"]);
+	});
+
+	it("asks again at once a question put away unanswered, and asks when the program cannot start", async () => {
+		const standIn = { tellsNoInputs: true };
+		const first = new SessionProcess({ standIn });
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await first.tell({ mishap: "hangs" });
+		await client.call({ type: "prompt", message: "Maybe arrived", submission: "m1" });
+		await first.line(hung("m1"));
+		const file = await first.file();
+		await first.kill();
+
+		// The program does not start: the user is asked all the same.
+		const second = new SessionProcess({ file, standIn: { ...standIn, startFails: true } });
+		const asked = await second.client();
+		await asked.call({ type: "follow" });
+		const question = await asked.next(isSelect);
+		asked.send({ type: "extension_ui_response", id: question.id, cancelled: true });
+		const again = await asked.next(frame => isSelect(frame) && frame.id !== question.id);
+		const [sendAgain] = Array.isArray(again.options) ? again.options : [];
+		asked.send({ type: "extension_ui_response", id: again.id, value: sendAgain });
+		await asked.next(frame => isRecord(frame.status) && Array.isArray(frame.status.waiting) && frame.status.waiting.length === 1);
+		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(0);
+	});
+
+	it("gives each waiting message its own place, whatever left the line before it", async () => {
+		const first = new SessionProcess();
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "Long job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		for (const submission of ["a", "b", "c", "d"]) await client.call({ type: "follow_up", message: submission, submission });
+		await client.call({ type: "remove_waiting_message", submission: "a" });
+		await client.call({ type: "remove_waiting_message", submission: "b" });
+		await client.call({ type: "follow_up", message: "e", submission: "e" });
+		const file = await first.file();
+		await first.kill();
+
+		const second = new SessionProcess({ file });
+		const again = await second.client();
+		await again.call({ type: "follow" });
+		for (const submission of ["c", "d", "e"]) {
+			await again.next(brings(submission));
+			await second.tell({ end: true });
+		}
+		expect(takenByProgram()).toEqual(["m1", "c", "d", "e"]);
+	});
+
+	it("counts no command among the inputs the program holds", async () => {
+		const standIn = { keepsNoIds: true };
+		const first = new SessionProcess({ standIn });
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "first", submission: "m1" });
+		await client.next(entryOf("m1"));
+		await first.tell({ end: true });
+		await client.call({ type: "prompt", message: "/status" });
+		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("/status"));
+		await first.tell({ end: true });
+		await first.tell({ mishap: "hangs" });
+		await client.call({ type: "prompt", message: "real", submission: "m3" });
+		await first.line(hung("m3"));
+		const file = await first.file();
+		await first.kill();
+
+		// The program holds "first" and "real": the command left nothing there, so "real" arrived and goes not again.
+		const second = new SessionProcess({ file, standIn });
+		const again = await second.client();
+		await again.call({ type: "follow" });
+		await again.next(brings("m3"));
+		expect(takenByProgram()).toEqual(["m1", "m3"]);
+		expect(written(file).filter(message => message.submission === "m3")).toHaveLength(1);
 	});
 
 	it("takes a message two clients send at once only once, and keeps the change told last", async () => {

@@ -94,9 +94,10 @@ export interface AgentStart {
 
 export interface AgentCredentials {
 	/**
-	 * The access token of the session's account of Omoi Agent's `provider` (`anthropic`, `openai-codex`) as it stands
-	 * now, renewed first when it runs out soon; undefined when Omoi Agent has no account of it, and the program runs on
-	 * its own sign-in.
+	 * The access token of the account of Omoi Agent's `provider` (`anthropic`, `openai-codex`) the session picked for
+	 * this turn and its model; asking again does not pick anew. Undefined when Omoi Agent keeps no account of it, and
+	 * the program runs on its own sign-in; it throws when Omoi Agent keeps some and serves none now (all held or set
+	 * aside): then the program sends nothing.
 	 */
 	oauthToken(provider: string): Promise<string | undefined>;
 }
@@ -142,7 +143,11 @@ export interface Agent {
 	 * or the turn ends first, and then the input was not taken. Only with {@link AgentCapabilities.steer}.
 	 */
 	steer(input: AgentInput): Promise<boolean>;
-	/** Stops the running turn; its `turn_end` with `stopped` follows. Nothing when no turn runs. */
+	/**
+	 * Stops the running turn; its `turn_end` with `stopped` follows. A prompt still being prepared (its token asked
+	 * for, the program started again) goes nowhere: its {@link prompt} rejects, and nothing reached the program.
+	 * Nothing when neither runs.
+	 */
 	stop(): Promise<void>;
 	/** The user's answer to a `question` or a `permission` it asked. */
 	answer(request: string, reply: AgentReply): void;
@@ -263,12 +268,23 @@ export type TurnEndReason =
 export type AgentEvent =
 	/** A turn began, the agent's id of it; a turn started in the agent's own window too. */
 	| { readonly type: "turn_start"; readonly turn: string }
-	/** The agent took the input of {@link Agent.prompt} or {@link Agent.steer} with this id: what follows comes after it. */
-	| { readonly type: "input"; readonly id: string }
+	/**
+	 * The agent took the input of {@link Agent.prompt} or {@link Agent.steer} with this id: what follows comes after it.
+	 * `position`: its place among the conversation's inputs as the program counts them (0-based, as
+	 * {@link AgentConversation.inputsFrom} counts), where it counts them; absent for a command that leaves no input
+	 * in the conversation, and where the program keeps the id instead.
+	 */
+	| { readonly type: "input"; readonly id: string; readonly position?: number }
 	/** The conversation's title as the agent names it; a name the user gave stays. */
 	| { readonly type: "title"; readonly title: string }
 	/** Input the session did not send: typed in the agent's own window. */
-	| { readonly type: "user_message"; readonly text: string; readonly images?: readonly ImageContent[] }
+	| {
+			readonly type: "user_message";
+			readonly text: string;
+			readonly images?: readonly ImageContent[];
+			/** Its place among the conversation's inputs, as `input` tells it. */
+			readonly position?: number;
+	  }
 	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
 	| ({ readonly type: "thinking"; readonly delta: string } & OfSubagent)
 	/** A call begins; `call` is the agent's id of it. */

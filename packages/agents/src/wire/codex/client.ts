@@ -132,9 +132,10 @@ export class CodexClient {
 		}
 		const code = await this.#program.exited;
 		this.#ended = new Error(`Codex ended (exit code ${code})`);
+		// Its end is told before anything that waited on it hears so.
+		this.#options.onExit(code);
 		for (const pending of this.#pending.values()) pending.reject(this.#ended);
 		this.#pending.clear();
-		this.#options.onExit(code);
 	}
 
 	#dispatch(frame: Record<string, unknown>): void {

@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CodexAgent } from "../src/agents/codex";
+import { Steps } from "../src/session/steps";
 import type { AgentMode } from "../src/agent";
 import { entryOf, home, run, stops, useHomes } from "./harness";
 import { standinLog, standinProgram } from "./standins/launch";
@@ -202,6 +203,47 @@ describe("a Codex session", () => {
 		expect(names).not.toContain("CODEX_API_KEY");
 		expect(names).not.toContain("OPENAI_API_KEY");
 		expect(names).toContain("CODEX_SQLITE_HOME");
+	});
+
+	it("tells a thread it saved as it told it live, so that it is written the same way", async () => {
+		const live = await codexSession({ mode: { approval: "yolo", plan: false } });
+		for (const [message, submission] of [["hello", "m1"], ["run ls", "m2"], ["edit a.txt", "m3"]]) {
+			const from = live.client.frames.length;
+			await live.client.call({ type: "prompt", message, submission });
+			await live.client.next(liveEnd, from);
+		}
+		const thread = live.session.conversation;
+		if (thread === undefined) throw new Error("No thread");
+		const shown = live.messages().map(({ role, text }) => ({ role, text }));
+		for (const stop of stops.splice(0)) await stop();
+
+		const binary = await standinProgram(home.path(), "codex");
+		const codex = await CodexAgent.start(binary, { cwd: home.join("project"), home: home.join("codex-home"), onEvent: () => {} });
+		const told = await codex.history(thread);
+		await codex.close();
+		const written: { role: string; text: string }[] = [];
+		let now = 0;
+		const steps = new Steps(
+			{
+				append: message => {
+					const { content } = message;
+					const text =
+						typeof content === "string"
+							? content
+							: content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
+					written.push({ role: message.role, text });
+				},
+				emit: () => {},
+				streaming: () => {},
+			},
+			() => ({ provider: "codex", model: "gpt-5.5" }),
+			() => now,
+		);
+		for (const { at, event } of told) {
+			now = at;
+			steps.write(event);
+		}
+		expect(written).toEqual(shown);
 	});
 
 	it("offers Codex's models and skills, compacts, and shows a file change with its diff", async () => {

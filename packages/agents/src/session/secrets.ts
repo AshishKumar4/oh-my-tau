@@ -1,6 +1,7 @@
 /**
- * The tokens the session handed a program go into nothing the session writes or tells: not an entry, not its
- * problem, not a notice, not a log. Each is cut out by its value wherever it stands, whoever printed it.
+ * The tokens the session handed a program go into nothing the session keeps: not an entry, not its problem, not a
+ * title, not a log. Each is cut out by its value wherever it stands, whoever printed it. What only goes by live is
+ * left as it is.
  */
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -21,11 +22,6 @@ function cutDeep(value: unknown, secrets: readonly string[]): unknown {
 	if (Array.isArray(value)) return value.map(item => cutDeep(item, secrets));
 	if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cutDeep(item, secrets)]));
 	return value;
-}
-
-/** A call's arguments without the secrets. */
-export function cutArgs(value: Readonly<Record<string, unknown>>, secrets: readonly string[]): Record<string, unknown> {
-	return cutRecord(value, secrets);
 }
 
 function cutRecord(value: Readonly<Record<string, unknown>>, secrets: readonly string[]): Record<string, unknown> {
