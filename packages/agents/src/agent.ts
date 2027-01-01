@@ -120,6 +120,11 @@ export interface AgentInput {
 export interface HeldInput {
 	/** The number it was sent with, where the program keeps it. */
 	readonly id?: string;
+	/**
+	 * The program's own record of it in its saved conversation: Claude's record uuid, pi's entry id, Codex's item id.
+	 * Stable across readings: one typed again after the user went back is another entry.
+	 */
+	readonly entry?: string;
 	/** Its words; empty for pictures alone. */
 	readonly text: string;
 	/** How many pictures it carries, where it carries any. */
@@ -278,7 +283,15 @@ export type AgentEvent =
 	 * {@link AgentConversation.inputsFrom} counts), where it counts them; absent for a command that leaves no input
 	 * in the conversation, and where the program keeps the id instead.
 	 */
-	| { readonly type: "input"; readonly id: string; readonly position?: number }
+	| {
+			readonly type: "input";
+			readonly id: string;
+			readonly position?: number;
+			/** Its record in the program's saved conversation (see {@link HeldInput.entry}), where the agent knows it now. */
+			readonly entry?: string;
+	  }
+	/** The record in the program's saved conversation of the input `id` it took, learned after it told `input`. */
+	| { readonly type: "input_entry"; readonly id: string; readonly entry: string }
 	/** The agent's own commands changed: {@link Agent.commands} tells them anew. */
 	| { readonly type: "commands" }
 	/** The conversation's title as the agent names it; a name the user gave stays. */
@@ -292,6 +305,8 @@ export type AgentEvent =
 			readonly position?: number;
 			/** Read back: the id it was sent with, where the program keeps it. */
 			readonly id?: string;
+			/** Read back: its record in the program's saved conversation (see {@link HeldInput.entry}). */
+			readonly entry?: string;
 	  }
 	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
 	| ({ readonly type: "thinking"; readonly delta: string } & OfSubagent)
