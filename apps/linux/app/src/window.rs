@@ -611,7 +611,9 @@ impl Window {
 			if window.starts.get() != this || part.key() != showed || std::time::Instant::now() > until {
 				return ControlFlow::Break;
 			}
-			match window.sidebar.entries().into_iter().find(|entry| entry.key() == key) {
+			// Listed a moment before it takes messages: opened then, the keys would go elsewhere.
+			let started = window.sidebar.entries().into_iter().find(|entry| entry.key() == key);
+			match started.filter(|entry| entry.row.session.as_ref().is_some_and(|session| session.controllable)) {
 				Some(entry) => {
 					window.deck.open_in(&part, &entry);
 					ControlFlow::Break
