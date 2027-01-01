@@ -283,13 +283,15 @@ export type AgentEvent =
 	| { readonly type: "commands" }
 	/** The conversation's title as the agent names it; a name the user gave stays. */
 	| { readonly type: "title"; readonly title: string }
-	/** Input the session did not send: typed in the agent's own window. */
+	/** Input the session did not send: typed in the agent's own window; read back, any input of the conversation. */
 	| {
 			readonly type: "user_message";
 			readonly text: string;
 			readonly images?: readonly ImageContent[];
 			/** Its place among the conversation's inputs, as `input` tells it. */
 			readonly position?: number;
+			/** Read back: the id it was sent with, where the program keeps it. */
+			readonly id?: string;
 	  }
 	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
 	| ({ readonly type: "thinking"; readonly delta: string } & OfSubagent)
@@ -382,7 +384,17 @@ export type AgentEvent =
 	| { readonly type: "retry"; readonly attempt: number; readonly of?: number; readonly message: string }
 	/** Something the user should know that is none of the above: a warning. */
 	| { readonly type: "notice"; readonly level: "info" | "warning" | "error"; readonly message: string }
-	| { readonly type: "turn_end"; readonly turn: string; readonly reason: TurnEndReason; readonly error?: string }
+	| {
+			readonly type: "turn_end";
+			readonly turn: string;
+			readonly reason: TurnEndReason;
+			readonly error?: string;
+			/**
+			 * Where the program's saved conversation stands once this turn ended, as its history's `after` takes it (see
+			 * `SavedSource.history`); absent where the program keeps none or cannot tell.
+			 */
+			readonly cursor?: string;
+	  }
 	/** The program ended by itself. Nothing follows. */
 	| { readonly type: "exit"; readonly error?: string };
 

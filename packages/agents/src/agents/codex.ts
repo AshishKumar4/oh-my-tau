@@ -243,7 +243,8 @@ export class CodexAgent implements Agent {
 
 	/**
 	 * The thread as Codex saved it, as the events this agent tells of a turn while it runs, each at the time Codex
-	 * gave it, oldest first: so a conversation made outside Omoi is written as the session writes one.
+	 * gave it, oldest first: so a conversation made outside Omoi is written as the session writes one. Whole turns
+	 * only: one still running comes with a later reading.
 	 */
 	async history(thread: string): Promise<{ at: number; event: AgentEvent }[]> {
 		const told: { at: number; event: AgentEvent }[] = [];
@@ -255,6 +256,7 @@ export class CodexAgent implements Agent {
 				turnsHistoryResult,
 			);
 			for (const turn of page.data) {
+				if (turn.status === "inProgress") continue;
 				const began = (turn.startedAt ?? 0) * 1000;
 				let at = began;
 				const tell = (event: AgentEvent, when?: number | null) => {
@@ -818,7 +820,8 @@ export class CodexAgent implements Agent {
 		this.#turn = undefined;
 		this.#ended = turn.id;
 		this.#retry = 0;
-		this.#emit({ type: "turn_end", turn: turn.id, reason, error: error?.message });
+		// Codex's history reads whole turns: the turn's id is where it stands once the turn ended.
+		this.#emit({ type: "turn_end", turn: turn.id, reason, error: error?.message, cursor: turn.id });
 	}
 
 	#exited(code: number): void {
@@ -1008,7 +1011,9 @@ function wholeText(text: string, sign: "+" | "-"): Hunk {
 function historyEvents(item: CodexItem, cwd: string): AgentEvent[] {
 	switch (item.type) {
 		case "userMessage":
-			return [{ type: "user_message", text: inputText(item.content ?? []) }];
+			return [
+				{ type: "user_message", text: inputText(item.content ?? []), ...(item.clientId && { id: item.clientId }) },
+			];
 		case "agentMessage":
 			return item.text ? [{ type: "text", delta: item.text }] : [];
 		case "reasoning":

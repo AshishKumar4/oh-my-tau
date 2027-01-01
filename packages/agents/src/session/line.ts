@@ -37,6 +37,11 @@ export type LineRecord =
 	| { readonly op: "remove" | "send" | "back" | "doubt" | "again"; readonly id: string }
 	| { readonly op: "hold" }
 	/**
+	 * The transcript holds the program's saved conversation through `cursor`, as its history tells it: a later
+	 * reading goes on after it.
+	 */
+	| { readonly op: "read"; readonly cursor: string }
+	/**
 	 * The program has an input in its conversation: one the session sent (`id`), or one typed in its own window; at
 	 * `position` where the program counts its inputs. `text` and `images`: its words and pictures, where the user told
 	 * it arrived and its place is not known yet: the next comparison places it by them.
@@ -48,6 +53,25 @@ export type LineRecord =
 			readonly text?: string;
 			readonly images?: number;
 	  };
+
+/**
+ * The data of the record that the transcript holds the program's saved conversation through `cursor`, for an entry
+ * of {@link LINE_ENTRY}: what one that makes a transcript of a conversation writes at its end.
+ */
+export function readRecord(cursor: string): LineRecord & { readonly v: number } {
+	return { op: "read", cursor, v: LINE_VERSION };
+}
+
+/** Where the branch's record last read the program's saved conversation to; undefined when it never did. */
+export function lastRead(branch: readonly SessionEntry[]): string | undefined {
+	let cursor: string | undefined;
+	for (const entry of branch) {
+		if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) continue;
+		const record = lineRecord(entry.data);
+		if (record?.op === "read") cursor = record.cursor;
+	}
+	return cursor;
+}
 
 /** Where the record and the program's conversation are known to agree: the inputs it took, by id and by place. */
 export interface Agreed {
@@ -222,7 +246,7 @@ export function outstanding(branch: readonly SessionEntry[]): { items: Outstandi
 			held = false;
 			continue;
 		}
-		if (record.op === "took") continue;
+		if (record.op === "took" || record.op === "read") continue;
 		const item = open.get(record.id);
 		if (!item) continue;
 		switch (record.op) {
@@ -284,6 +308,7 @@ function lineRecord(data: unknown): LineRecord | undefined {
 		};
 	}
 	if (data.op === "hold") return { op: "hold" };
+	if (data.op === "read") return typeof data.cursor === "string" ? { op: "read", cursor: data.cursor } : undefined;
 	if (typeof data.id !== "string") return undefined;
 	if (data.op === "edit") {
 		if (typeof data.text !== "string") return undefined;
