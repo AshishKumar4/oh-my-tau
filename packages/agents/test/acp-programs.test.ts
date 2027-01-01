@@ -140,4 +140,51 @@ describe("agents that speak ACP", () => {
 		await expect(once.agent.open(id, ASK)).rejects.toThrow("cannot go on with a conversation it had before");
 		await once.agent.close();
 	});
+
+	it("counts a message it tells again without ids as the one it was, and none where it cannot tell", async () => {
+		await using dir = await TempDir.create("@acp-programs-");
+		const bin = dir.join("bin");
+		await fs.mkdir(bin);
+		const acpFile = dir.join("agents", "acp.json");
+		const home = dir.join("home");
+		const command = [await acpStandin(bin, "plain"), "--gemini-dir", home, "--no-message-ids"];
+		await Bun.write(acpFile, JSON.stringify({ plain: { name: "Plain", command } }));
+		const places = { acpFile, env: { PATH: bin } };
+		const positions = (events: AgentEvent[]) =>
+			events.flatMap(event => (event.type === "input" ? [event.position] : []));
+
+		// A picture with its caption is one message, live and told again alike.
+		const first = await started("plain", dir.path(), places);
+		const { id } = await first.agent.open(undefined, ASK);
+		await first.agent.prompt({
+			id: "1",
+			text: "look",
+			images: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
+		});
+		await first.turnEnd();
+		await first.agent.prompt({ id: "2", text: "two" });
+		await first.turnEnd();
+		expect(positions(first.events)).toEqual([0, 1]);
+		await first.agent.close();
+		const second = await started("plain", dir.path(), places);
+		const reopened = await second.agent.open(id, ASK);
+		expect(reopened).toMatchObject({ inputs: [{ text: "look", images: 1 }, { text: "two" }], inputsFrom: 0 });
+		// A turn it ends saying nothing: the next message follows the last with nothing between.
+		await second.agent.prompt({ id: "3", text: "hush" });
+		await second.turnEnd();
+		await second.agent.prompt({ id: "4", text: "four" });
+		await second.turnEnd();
+		expect(positions(second.events)).toEqual([2, 3]);
+		await second.agent.close();
+
+		// Told again, the two might be one message or two: its inputs are not known, nor the places of new ones.
+		const third = await started("plain", dir.path(), places);
+		const unsure = await third.agent.open(id, ASK);
+		expect(unsure.inputs).toBeUndefined();
+		expect(unsure.inputsFrom).toBeUndefined();
+		await third.agent.prompt({ id: "5", text: "five" });
+		await third.turnEnd();
+		expect(third.events.filter(event => event.type === "input")).toEqual([{ type: "input", id: "5" }]);
+		await third.agent.close();
+	});
 });
