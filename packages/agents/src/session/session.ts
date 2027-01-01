@@ -47,6 +47,9 @@ export const AGENT_SESSION_ENTRY = "agent-session";
 /** The line in the chat that tells the session moved the turn to another account, or stopped at the last one's limit. */
 export const AGENT_ACCOUNT_ENTRY = "agent-account";
 
+/** The line in the chat under a message the agent's program did not take: its words of why. */
+export const AGENT_REFUSED_ENTRY = "agent-refused";
+
 export interface AgentSessionRecord {
 	agent: AgentKind;
 	conversation: string;
@@ -193,6 +196,18 @@ export class Session implements FollowedSession {
 			changed: () => this.#lineChanged(),
 			refused: problem => {
 				this.#problem = this.#redact(problem);
+			},
+			refusedWith: words => {
+				this.#steps.close();
+				this.sessionManager.appendCustomMessageEntry(
+					AGENT_REFUSED_ENTRY,
+					this.#redact(words),
+					true,
+					undefined,
+					"agent",
+					undefined,
+					true,
+				);
 			},
 			written: () => this.#titleFromFirst(),
 			closed: () => this.#closed,

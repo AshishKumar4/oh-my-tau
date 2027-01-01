@@ -23,6 +23,7 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
+import { Refused } from "../agent";
 import { codexLaunch } from "../accounts/codex";
 import { type Hunk, sessionPath, unifiedDiff } from "../diff";
 import { imageFile, imageParts } from "../images";
@@ -342,7 +343,8 @@ export class CodexAgent implements Agent {
 			)
 			.catch(error => {
 				this.#sent.delete(input.id);
-				throw error;
+				// Codex answered that it starts no turn with it: its thread holds nothing of it.
+				throw error instanceof CodexError ? new Refused(error.said) : error;
 			});
 		if (changed) this.#policy = policy;
 		this.#plan = plan;

@@ -6,6 +6,7 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { AgentEvent } from "../src/agent";
 import { forkConversation } from "../src/session/serve";
+import { AGENT_REFUSED_ENTRY } from "../src/session/session";
 import { entryOf, type Frame, run, type Running, stops, useHomes } from "./harness";
 import { StandIn, StandInStore, type Step } from "./stand-in";
 
@@ -417,5 +418,33 @@ describe("a conversation that goes on in the program's own window", () => {
 			["user", "Start"],
 			["assistant", "Started"],
 		]);
+	});
+
+	it("shows a message the program answered it does not take, with its words, and goes on with the next", async () => {
+		const store = new StandInStore();
+		const first = await run({ store, reads: true });
+		await turn(first, "m1", "One", "First answer");
+		first.agent().mishaps.push("declines");
+		await first.client.call({ type: "prompt", message: "Too much", submission: "m2" });
+		await first.client.next(entryOf("m2"));
+		// Nothing holds the line: the next message goes, as the user sends it.
+		await turn(first, "m3", "Three", "Third answer");
+		expect(store.taken.map(input => input.id)).toEqual(["m1", "m3"]);
+		expect(first.session.problem).toBeUndefined();
+		const words = first.session.sessionManager
+			.getBranch()
+			.flatMap(entry =>
+				entry.type === "custom_message" && entry.customType === AGENT_REFUSED_ENTRY ? [entry.content] : [],
+			);
+		expect(words).toEqual(["Free usage limit reached"]);
+
+		// The program's conversation lacks it, and no reading expects it there: each message once, nothing asked.
+		const again = await run({ store, file: await closed(first), reads: true });
+		expect(said(again).filter(([role]) => role === "user")).toEqual([
+			["user", "One"],
+			["user", "Too much"],
+			["user", "Three"],
+		]);
+		expect(again.client.frames.some(frame => frame.type === "extension_ui_request")).toBe(false);
 	});
 });

@@ -133,6 +133,17 @@ export interface HeldInput {
 	readonly images?: number;
 }
 
+/**
+ * The program answered that it does not take an input, in these words (`message`), and its conversation holds
+ * nothing of it: a limit, a message too long. Not for a program that ended: that one may hold the input.
+ */
+export class Refused extends Error {
+	constructor(words: string) {
+		super(words);
+		this.name = "Refused";
+	}
+}
+
 export interface Agent {
 	readonly kind: AgentKind;
 	/** The name people know it by: "Codex", "Claude Code". */
@@ -145,12 +156,13 @@ export interface Agent {
 	open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation>;
 	/**
 	 * Starts a turn with `input`. Resolves once the agent took it: `turn_start` and `input` came before. Rejects when it
-	 * did not take it.
+	 * did not take it: with {@link Refused} where the program answered so, its conversation holding nothing of it.
 	 */
 	prompt(input: AgentInput): Promise<void>;
 	/**
 	 * Puts `input` into the running turn. True once the agent took it (`input` came before); false when no turn runs
-	 * or the turn ends first, and then the input was not taken. Only with {@link AgentCapabilities.steer}.
+	 * or the turn ends first, and then the input was not taken; rejects with {@link Refused} where the program answered
+	 * that it does not take it. Only with {@link AgentCapabilities.steer}.
 	 */
 	steer(input: AgentInput): Promise<boolean>;
 	/**

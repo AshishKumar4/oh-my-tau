@@ -34,10 +34,13 @@ export interface CodexStartOptions {
 /** An error Codex answered a request with. */
 export class CodexError extends Error {
 	readonly code: number;
+	/** Codex's own words. */
+	readonly said: string;
 	constructor(method: string, code: number, message: string) {
 		super(`Codex refused ${method}: ${message}`);
 		this.name = "CodexError";
 		this.code = code;
+		this.said = message;
 	}
 }
 

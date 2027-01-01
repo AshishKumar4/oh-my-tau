@@ -506,6 +506,9 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 			const thread = threads.get(threadId);
 			if (!thread) throw new Error("no such thread");
 			if (typeof params.approvalPolicy === "string") thread.approvalPolicy = params.approvalPolicy;
+			// `refuse`: Codex answers that it starts no turn with it, and keeps nothing of it.
+			if (words(params.input).startsWith("refuse"))
+				throw Object.assign(new Error("Free usage limit reached"), { code: -32603 });
 			const turn = `turn-${crypto.randomUUID().slice(0, 8)}`;
 			const input = userItem(params.input, params.clientUserMessageId);
 			thread.turns.push({ id: turn, items: [input] });

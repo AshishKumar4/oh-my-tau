@@ -218,6 +218,23 @@ describe("a Codex session", () => {
 		expect(names).toContain("CODEX_SQLITE_HOME");
 	});
 
+	it("shows a message Codex answers it starts no turn with, and goes on with the next", async () => {
+		const { client, session, messages } = await codexSession({ mode: { approval: "yolo", plan: false } });
+		await client.call({ type: "prompt", message: "refuse this", submission: "m1" });
+		await client.next(
+			frame => frame.type === "entry" && isRecord(frame.entry) && frame.entry.type === "custom_message",
+		);
+		const from = client.frames.length;
+		await client.call({ type: "prompt", message: "hello", submission: "m2" });
+		await client.next(liveEnd, from);
+		expect(session.problem).toBeUndefined();
+		expect(
+			messages()
+				.filter(message => message.role === "user")
+				.map(message => message.text),
+		).toEqual(["refuse this", "hello"]);
+	});
+
 	it("tells a thread it saved as it told it live, so that it is written the same way", async () => {
 		const live = await codexSession({ mode: { approval: "yolo", plan: false } });
 		for (const [message, submission] of [

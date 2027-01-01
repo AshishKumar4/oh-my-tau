@@ -9,7 +9,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TakenMessages } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
-import type { Agent, AgentConversation, AgentInput } from "../agent";
+import { type Agent, type AgentConversation, type AgentInput, Refused } from "../agent";
 import { LINE_ENTRY, type LineMessage, type LineRecord, lineData, outstanding, type Words } from "./line";
 import { type Reading, readIn } from "./reading";
 import type { Steps } from "./steps";
@@ -58,6 +58,8 @@ export interface DeliveryHost {
 	readonly sessionManager: SessionManager;
 	readonly taken: TakenMessages;
 	readonly steps: Steps;
+	/** Shows the program's words of why it did not take a message, under it in the chat. */
+	refusedWith(words: string): void;
 	/**
 	 * A writer of what is read back from the program's conversation, each step at the time `now` tells: it only
 	 * appends, and no client hears it as live.
@@ -447,10 +449,20 @@ export class Delivery {
 				this.#inDoubt.push(unsent);
 				return;
 			}
+			if (!steers && this.#host.turn()?.id === undefined) this.#host.setTurn(undefined);
+			if (error instanceof Refused) {
+				// The program answered that it takes it not: it leaves the line, shown with the program's words under it,
+				// and what waits after it goes on.
+				this.#write(waiting);
+				await this.#note({ op: "refused", id });
+				this.#host.refusedWith(error.message);
+				unsent.release();
+				this.#host.changed();
+				return;
+			}
 			await this.#note({ op: "back", id });
 			this.#line.unshift(waiting);
 			unsent.release();
-			if (!steers && this.#host.turn()?.id === undefined) this.#host.setTurn(undefined);
 			if (error !== undefined && !this.#held) {
 				this.#host.refused(
 					`${program.name} did not take the message: ${error instanceof Error ? error.message : String(error)}`,

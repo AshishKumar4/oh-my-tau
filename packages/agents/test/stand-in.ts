@@ -19,6 +19,7 @@ import type {
 	HeldInput,
 	TurnEndReason,
 } from "../src/agent";
+import { Refused } from "../src/agent";
 
 /**
  * What the stand-in program keeps: its conversations and the inputs each holds; in a file too, where it is given one,
@@ -288,6 +289,8 @@ export type Mishap =
 	| "hangsBefore"
 	/** Refuses it, and takes nothing. */
 	| "refuses"
+	/** Answers that it does not take it, in words, and takes nothing. */
+	| "declines"
 	/** Prepares it (a token to fetch) until it is stopped, then refuses it: nothing went to the program. */
 	| "prepares";
 
@@ -405,6 +408,7 @@ export class StandIn implements Agent {
 		const mishap = this.mishaps.shift();
 		if (mishap === undefined) return undefined;
 		if (mishap === "refuses") return Promise.reject(new Error("The stand-in refuses this input"));
+		if (mishap === "declines") return Promise.reject(new Refused("Free usage limit reached"));
 		if (mishap === "prepares") {
 			const { promise, reject } = Promise.withResolvers<never>();
 			this.#preparing = () => reject(new Error("Stopped before it went to the stand-in"));

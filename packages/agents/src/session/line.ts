@@ -35,6 +35,11 @@ export type LineRecord =
 	| { readonly op: "take"; readonly message: LineMessage }
 	| { readonly op: "edit"; readonly id: string; readonly text: string; readonly images?: readonly ImageContent[] }
 	| { readonly op: "remove" | "send" | "back" | "doubt" | "again"; readonly id: string }
+	/**
+	 * The program answered that it does not take the message: its entry stands with the program's words, and the
+	 * program's conversation holds nothing of it.
+	 */
+	| { readonly op: "refused"; readonly id: string }
 	| { readonly op: "hold" }
 	/**
 	 * The input `id` arrived, as the user told or the conversation showed while its turn ran, and the transcript holds
@@ -294,6 +299,14 @@ export function freshInputs(opened: AgentConversation, record: Agreed): ReadInpu
  */
 export function since(branch: readonly SessionEntry[], conversation: string, record: Agreed, all = false): HeldInput[] {
 	const unplaced = new Set(record.unplaced.map(item => item.id));
+	// What the program refused is not in its conversation: no reading finds it there.
+	const refused = new Set(
+		branch.flatMap(entry => {
+			if (entry.type !== "custom" || entry.customType !== LINE_ENTRY) return [];
+			const line = lineRecord(entry.data);
+			return line?.op === "refused" ? [line.id] : [];
+		}),
+	);
 	let held: (HeldInput & { named?: true })[] = [];
 	for (const entry of branch) {
 		const read = readOf(entry);
@@ -316,7 +329,7 @@ export function since(branch: readonly SessionEntry[], conversation: string, rec
 		}
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		const { content, submission } = entry.message;
-		if (submission !== undefined && unplaced.has(submission)) continue;
+		if (submission !== undefined && (unplaced.has(submission) || refused.has(submission))) continue;
 		const parts = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
 		held.push({
 			...(submission !== undefined && { id: submission }),
@@ -514,7 +527,14 @@ function lineRecord(data: unknown): LineRecord | undefined {
 			...(Array.isArray(data.images) && { images: data.images.filter(isImage) }),
 		};
 	}
-	if (data.op === "remove" || data.op === "send" || data.op === "back" || data.op === "doubt" || data.op === "again") {
+	if (
+		data.op === "remove" ||
+		data.op === "send" ||
+		data.op === "back" ||
+		data.op === "doubt" ||
+		data.op === "again" ||
+		data.op === "refused"
+	) {
 		return { op: data.op, id: data.id };
 	}
 	return undefined;
