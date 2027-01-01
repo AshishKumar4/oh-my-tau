@@ -616,6 +616,11 @@ button.option:hover {
   border-radius: 8px;
   padding: 4px 10px;
 }
+/* A text that shows only the first bytes of its file. */
+.files-cut {
+  padding: 4px 12px;
+  background-color: var(--card);
+}
 /* What the agents keep word for word: quiet, above the message field, each whole on a click. */
 .pins-button {
   padding: 2px 8px;

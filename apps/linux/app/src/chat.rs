@@ -159,14 +159,12 @@ impl Chat {
 		self.deliver();
 	}
 
-	/// Unpins the pin at `index` by its place; none other until that is done (`is_unpinning`).
-	pub fn unpin(self: &Rc<Self>, index: usize) {
-		self.conversation.borrow_mut().unpin(glib::uuid_string_random().into(), index);
-		self.deliver();
-	}
-
-	pub fn is_unpinning(&self) -> bool {
-		self.conversation.borrow().state().is_unpinning
+	/// Drops a pin through the computer, by when it was pinned: two devices that drop the same one drop that one. Where
+	/// the computer has the feature `pins`; the next pins tell it went.
+	pub fn unpin(self: &Rc<Self>, pin: &FollowPin) -> Option<impl Future<Output = Result<(), String>> + use<>> {
+		let computer = self.computer().filter(|computer| computer.has("pins"))?;
+		let asked = computer.unpin(self.pid(), pin.at);
+		Some(async move { asked.await.map(|_| ()).map_err(|failure| failure.to_string()) })
 	}
 
 	pub(crate) fn save(self: &Rc<Self>) {

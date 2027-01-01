@@ -271,6 +271,10 @@ impl Window {
 			.collect();
 		for gone in old.iter().filter(|known| !next.iter().any(|kept| Rc::ptr_eq(kept, known))) {
 			self.deck.forget(gone);
+			// Taken away, not only changed: what was kept of its files goes too.
+			if !configs.iter().any(|config| config.id == gone.config.id) {
+				crate::kept::Kept::remove(&gone.config.id);
+			}
 		}
 		*self.computers.borrow_mut() = next.clone();
 		self.sidebar.set_computers(&next);

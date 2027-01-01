@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::copy::LocalCopy;
+use crate::kept::Kept;
 use crate::chat::Chat;
 use crate::link::{Link, LinkEvent};
 use crate::observers::{Listening, Observers};
@@ -157,15 +158,23 @@ pub struct Computer {
 	/// Files on their way, and folders' lists, by the id of their request, with who hears of each piece.
 	reads: RefCell<HashMap<String, Reading>>,
 	lists: RefCell<HashMap<String, Reading<Listing, Listed>>>,
-	/// What the app shows of the files, by the path the computer resolved: who hears when it changes. Each is watched
-	/// again on every new connection.
-	watches: RefCell<HashMap<String, Watchers>>,
+	/// Who watches the files and folders shown, each by its token: watched again on every new connection.
+	watches: RefCell<HashMap<u64, Watcher>>,
 	watchers: Cell<u64>,
+	/// Where the files read of it are kept: by the machine it says it is, else for this connection alone.
+	kept: RefCell<Kept>,
 	changed: Observers<Change>,
 }
 
-/// Who hears when a file or folder changes, each by its token.
-type Watchers = Vec<(u64, Rc<dyn Fn(&Changed)>)>;
+/// Who hears of a file or folder: what the computer answered when it was watched (true), and each change it told.
+type Hears = Rc<dyn Fn(&Changed, bool)>;
+
+/// One that watches a file or folder: by the path asked, and the one the computer answered, which its changes name.
+struct Watcher {
+	asked: String,
+	answered: Option<String>,
+	heard: Hears,
+}
 
 /// A file or a folder's list on its way, as it is put together, and who hears of each piece.
 type Reading<Put = Fetch, Stand = Fetched> = (Put, Box<dyn FnMut(Stand)>);
@@ -192,6 +201,8 @@ fn now_ms() -> f64 {
 impl Computer {
 	pub fn new(config: ComputerConfig) -> Rc<Computer> {
 		let copy = LocalCopy::new(glib::user_data_dir().join(crate::settings::NAME).join(&config.id));
+		Kept::remove_once(&config.id);
+		let kept = RefCell::new(Kept::of(&config.id, None));
 		let sessions = copy.sessions().into_iter().map(|session| (session.pid, session)).collect();
 		let seen = copy.seen();
 		let pending = copy.pending();
@@ -240,6 +251,7 @@ impl Computer {
 			lists: RefCell::default(),
 			watches: RefCell::default(),
 			watchers: Cell::new(0),
+			kept,
 			changed: Observers::default(),
 		});
 		// The messages written and not confirmed are found on the writer; they go out once their session is listed.
@@ -672,37 +684,56 @@ impl Computer {
 		async move { asked.await.map(|stats| stats.files) }
 	}
 
-	/// `changed` hears whenever the file or folder at `path`, as the computer resolved it, changes, as long as what
-	/// this answers lives.
-	pub fn watch(&self, path: &str, changed: impl Fn(&Changed) + 'static) -> Watching {
+	/// Where the files read of it are kept now.
+	pub(crate) fn kept(&self) -> Kept {
+		self.kept.borrow().clone()
+	}
+
+	/// `heard` hears of the file or folder at `path` as long as what this answers lives: what the computer answers each
+	/// time it is watched, on every connection (true), and each change it tells (false). Each watch is the computer's
+	/// own, as is its end.
+	pub fn watch(&self, path: &str, heard: impl Fn(&Changed, bool) + 'static) -> Watching {
 		let token = self.watchers.get() + 1;
 		self.watchers.set(token);
-		let first = {
-			let mut watches = self.watches.borrow_mut();
-			let listeners = watches.entry(path.to_owned()).or_default();
-			listeners.push((token, Rc::new(changed)));
-			listeners.len() == 1
-		};
-		if first && self.state() == State::Live {
-			self.ask_in_order::<Value>(&Request::Watch { path: path.to_owned() }, |_| {});
+		self.watches.borrow_mut().insert(token, Watcher { asked: path.to_owned(), answered: None, heard: Rc::new(heard) });
+		if self.state() == State::Live {
+			self.ask_watch(token);
 		}
 		Watching { computer: self.me.clone(), path: path.to_owned(), token }
 	}
 
+	/// Asks the computer to watch it, and tells what it answered: what is there now, or that nothing is.
+	fn ask_watch(&self, token: u64) {
+		let Some(asked) = self.watches.borrow().get(&token).map(|watcher| watcher.asked.clone()) else { return };
+		let me = self.me.clone();
+		self.ask_in_order::<Found>(&Request::Watch { path: asked.clone() }, move |answer| {
+			let Some(computer) = me.upgrade() else { return };
+			let changed = match answer {
+				Ok(found) => Changed { path: found.path, kind: Some(found.kind), size: Some(found.size), mtime: Some(found.mtime) },
+				Err(Failure::Refused(_)) => Changed { path: asked, kind: None, size: None, mtime: None },
+				// The link went: the next one asks again.
+				Err(_) => return,
+			};
+			let heard = {
+				let mut watches = computer.watches.borrow_mut();
+				let Some(watcher) = watches.get_mut(&token) else { return };
+				watcher.answered = Some(changed.path.clone());
+				watcher.heard.clone()
+			};
+			heard(&changed, true);
+		});
+	}
+
 	fn unwatch(&self, path: &str, token: u64) {
-		let last = {
-			let mut watches = self.watches.borrow_mut();
-			let Some(listeners) = watches.get_mut(path) else { return };
-			listeners.retain(|(each, _)| *each != token);
-			let last = listeners.is_empty();
-			if last {
-				watches.remove(path);
-			}
-			last
-		};
-		if last && self.state() == State::Live {
+		if self.watches.borrow_mut().remove(&token).is_some() && self.state() == State::Live {
 			self.ask_in_order::<Value>(&Request::Unwatch { path: path.to_owned() }, |_| {});
 		}
+	}
+
+	/// Drops what the user pinned for the agents of the session of `pid`, by when it was pinned: a pin another device
+	/// dropped already is dropped once. Where the computer has the feature `pins`.
+	pub fn unpin(&self, pid: i64, at: f64) -> impl Future<Output = Result<Value, Failure>> + use<> {
+		self.ask::<Value>(&Request::Unpin { pid, at })
 	}
 
 	// MARK: Terminals
@@ -866,13 +897,15 @@ impl Computer {
 				*self.name.borrow_mut() = Some(ready.name);
 				*self.home.borrow_mut() = ready.home;
 				*self.features.borrow_mut() = ready.features;
+				// Another machine may answer to the same name: what was kept of one is never shown as the other's.
+				*self.kept.borrow_mut() = Kept::of(&self.config.id, ready.machine.as_deref());
 				self.failures.set(0);
 				self.heard.borrow_mut().clear();
 				// The computer paces what it sends by the app's pongs: a word never waits behind a file or a page.
 				self.send(wire::pong(0));
-				let watched: Vec<String> = self.watches.borrow().keys().cloned().collect();
-				for path in watched {
-					self.ask_in_order::<Value>(&Request::Watch { path }, |_| {});
+				let watched: Vec<u64> = self.watches.borrow().keys().copied().collect();
+				for token in watched {
+					self.ask_watch(token);
 				}
 				self.set_state(State::Live);
 				for chat in self.open_chats() {
@@ -939,7 +972,7 @@ impl Computer {
 					self.reads.borrow_mut().insert(id, (fetch, each));
 					return;
 				};
-				let goes_on = matches!(fetched, Fetched::Coming { .. });
+				let goes_on = matches!(fetched, Fetched::Bytes { whole: None, .. });
 				each(fetched);
 				if goes_on {
 					self.reads.borrow_mut().insert(id, (fetch, each));
@@ -959,9 +992,15 @@ impl Computer {
 				}
 			}
 			Incoming::Changed(changed) => {
-				let listeners: Watchers = self.watches.borrow().get(&changed.path).cloned().unwrap_or_default();
-				for (_, listener) in listeners {
-					listener(&changed);
+				let listeners: Vec<Hears> = self
+					.watches
+					.borrow()
+					.values()
+					.filter(|watcher| watcher.answered.as_deref() == Some(changed.path.as_str()) || watcher.asked == changed.path)
+					.map(|watcher| watcher.heard.clone())
+					.collect();
+				for listener in listeners {
+					listener(&changed, false);
 				}
 			}
 		}
