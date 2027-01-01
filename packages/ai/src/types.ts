@@ -1466,20 +1466,18 @@ export interface AntigravityCliPayload {
 	/** agy conversation (ACP session) the step ran in. */
 	conversationId: string;
 	/**
-	 * Text blocks the conversation had received when the step ended. A later process resumes the conversation when
-	 * agy's saved copy holds the newest input of them, and any block after it is input the transcript records after
-	 * the step, or what OMP wrote beside it.
+	 * Text blocks the conversation had been sent when the step ended, without a steer agy had not taken yet. A later
+	 * process resumes the conversation when agy's saved copy holds them, but for those it lost at the end, and any
+	 * block after them is input the transcript records after the step, or what OMP wrote beside it.
 	 */
 	textBlocks?: number;
-	/** Digest of the last of them, as it was sent: a saved copy of as many blocks that ends otherwise is another's. */
-	lastBlock?: string;
+	/**
+	 * Digests of the newest of them, oldest first, as they were sent: input, and what OMP wrote beside or between it.
+	 * Older builds record none, and the transcript's input tells what the copy holds.
+	 */
+	newestBlocks?: string[];
 	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */
 	steered?: string[];
-	/**
-	 * Digests of input sent when the step ended and not yet taken or refused: `textBlocks` counts it, and the saved copy
-	 * tells whether agy has it.
-	 */
-	inFlight?: string[];
 	/** Digests of restated words the step held back, agy having ended its turn with nothing else to take. */
 	withheld?: string[];
 	/**

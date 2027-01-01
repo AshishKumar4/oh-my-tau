@@ -22,11 +22,15 @@ import {
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
 import {
-	blockDigest,
 	lateToolResultPrompt,
+	messageDigest,
 	PROMPT_BUDGET_BYTES,
+	promptTexts,
+	sentAfter,
+	updatePrompt,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import { assistantMessage } from "./helpers/uai2";
 import type {
 	AssistantMessage,
 	Context,
@@ -364,6 +368,43 @@ async function fixture(options: AgyHostOptions = {}, roster?: readonly string[],
 		await rm(dir, { recursive: true, force: true });
 	});
 	return { host, started, instances, dir, clock };
+}
+
+/** What the session queues for a running turn. */
+class Steering implements LiveSteering {
+	readonly #queued: LiveSteerClaim["messages"][number][] = [];
+	readonly #wakers = new Set<() => void>();
+	readonly settled: string[] = [];
+	/** What the session restates once agy lost part of the conversation; queued at once. */
+	restated: string | undefined;
+	contextLost(): void {
+		if (this.restated !== undefined) this.queue(this.restated);
+	}
+	/** Queue user input, or developer input such as an advisor note. */
+	queue(text: string, role: "user" | "developer" = "user"): void {
+		this.#queued.push({ role, content: text, timestamp: 0 });
+		for (const wake of this.#wakers) wake();
+	}
+	wait(signal: AbortSignal): Promise<void> {
+		if (this.#queued.length > 0 || signal.aborted) return Promise.resolve();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const wake = () => {
+			this.#wakers.delete(wake);
+			resolve();
+		};
+		this.#wakers.add(wake);
+		signal.addEventListener("abort", wake, { once: true });
+		return promise;
+	}
+	async claim(): Promise<LiveSteerClaim | undefined> {
+		if (this.#queued.length === 0) return undefined;
+		const messages = this.#queued.splice(0);
+		return {
+			messages,
+			accept: () => this.settled.push("accepted"),
+			reject: () => this.settled.push("rejected"),
+		};
+	}
 }
 
 /** A new OMP process whose agy replays `replayed` from each saved conversation it loads. */
@@ -2160,6 +2201,43 @@ describe("several agy accounts", () => {
 		expect(run.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
 	});
 
+	it.each(["ack", "reject"] as const)(
+		"sends a steer on its way when the quota runs out once (%s)",
+		async cancelMode => {
+			const state = await pool(["/accounts/alice", "/accounts/bob"]);
+			const steering = new Steering();
+			const run = step(state.host, [user("check the runs")], {}, undefined, {
+				...state.options,
+				liveSteering: steering,
+			});
+			const alice = await state.started.next();
+			await alice.prompts.next();
+			alice.autoSteer = false;
+			alice.cancelMode = cancelMode;
+			alice.text("Checking. ");
+			alice.usage();
+			steering.queue("job 7 finished");
+			await alice.prompts.next();
+			// The quota runs out before agy takes it, and the saved copy lacks it.
+			savedConversations.set(alice.currentId, [["check the runs"]]);
+			alice.text(
+				`⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 127h.\n`,
+			);
+			const bob = await state.started.next();
+			const resumed = await bob.prompts.next();
+			expect(bob.loads).toEqual([alice.created[0]]);
+			bob.text("Noted.");
+			bob.usage();
+			await Bun.sleep(5);
+			resumed.response.resolve({ stopReason: "end_turn" });
+			await run.done;
+			// The host sends it again, or its queue does: a refused steer stays queued and goes with the next request.
+			const sent = bob.promptHistory.map(({ request }) => textOf(request.prompt)).join("\n");
+			const again = sent.split("job 7 finished").length - 1;
+			expect(again + steering.settled.filter(settled => settled === "rejected").length).toBe(1);
+		},
+	);
+
 	it("does not continue on the next account when a fork's continue prompt stands where its own last words were lost", async () => {
 		const state = await pool(["/accounts/alice", "/accounts/bob"]);
 		const first = step(state.host, [user("check the runs")], {}, undefined, state.options);
@@ -2734,42 +2812,6 @@ describe("agy as its own agent", () => {
 // turn can last hours while agy waits on its own background tasks and timers, so the user's queued input goes to
 // agy between two model replies instead of waiting for the turn to end.
 describe("steering a running agy turn", () => {
-	class Steering implements LiveSteering {
-		readonly #queued: LiveSteerClaim["messages"][number][] = [];
-		readonly #wakers = new Set<() => void>();
-		readonly settled: string[] = [];
-		/** What the session restates once agy lost part of the conversation; queued at once. */
-		restated: string | undefined;
-		contextLost(): void {
-			if (this.restated !== undefined) this.queue(this.restated);
-		}
-		/** Queue user input, or developer input such as an advisor note. */
-		queue(text: string, role: "user" | "developer" = "user"): void {
-			this.#queued.push({ role, content: text, timestamp: 0 });
-			for (const wake of this.#wakers) wake();
-		}
-		wait(signal: AbortSignal): Promise<void> {
-			if (this.#queued.length > 0 || signal.aborted) return Promise.resolve();
-			const { promise, resolve } = Promise.withResolvers<void>();
-			const wake = () => {
-				this.#wakers.delete(wake);
-				resolve();
-			};
-			this.#wakers.add(wake);
-			signal.addEventListener("abort", wake, { once: true });
-			return promise;
-		}
-		async claim(): Promise<LiveSteerClaim | undefined> {
-			if (this.#queued.length === 0) return undefined;
-			const messages = this.#queued.splice(0);
-			return {
-				messages,
-				accept: () => this.settled.push("accepted"),
-				reject: () => this.settled.push("rejected"),
-			};
-		}
-	}
-
 	it("steers the turn between two replies, ends the step there, and continues the turn in the next request", async () => {
 		const state = await fixture();
 		const steering = new Steering();
@@ -2873,73 +2915,35 @@ describe("steering a running agy turn", () => {
 		expect(fresh.writer.output.providerPayload).toMatchObject({ compacted: true });
 	});
 
-	const lateResult = lateToolResultPrompt({
+	const RESULT: ToolResultMessage = {
 		role: "toolResult",
 		toolCallId: "call_1",
 		toolName: "wait",
 		content: [{ type: "text", text: "job 7 finished" }],
 		isError: false,
 		timestamp: 1,
-	}).flatMap(block => (block.type === "text" ? [block.text] : []));
+	};
+	const lateResult = promptTexts(lateToolResultPrompt(RESULT));
 
-	it.each<[string, string[], string[][], string[] | undefined, number?]>([
-		["its last words twice, the second lost", ["continue", "continue"], [["continue"]], ["continue", "and then?"]],
-		[
-			"its last words again after another fork's question",
-			["hello"],
-			[["hello"], ["foreign question"], ["hello"]],
-			undefined,
-		],
-		[
-			"another fork's question where its own last words were lost",
-			["set it up", "hello"],
-			[["set it up"], ["foreign question"], ["hello"], ["foreign again"]],
-			undefined,
-		],
-		[
-			"its last words once of twice, then a fork's question that is this session's next too",
-			["set it up", "continue", "continue"],
-			[["set it up"], ["continue"], ["and then?"]],
-			undefined,
-		],
-		[
-			"another fork's continue prompt where its own last words were lost",
-			["set it up", "hello"],
-			[["set it up"], ["Continue."]],
-			undefined,
-		],
-		[
-			"a late tool result of another fork's where its own last words were lost",
-			["set it up", "hello"],
-			[["set it up"], lateResult],
-			undefined,
-		],
-		[
-			"a late tool result of another fork's with the words of its own last message, which was lost",
-			["set it up", "job 7 finished"],
-			[["set it up"], lateResult],
-			undefined,
-		],
-		[
-			"a late tool result it was sent itself, and not the last words sent after it",
-			["set it up", "hello"],
-			[["set it up"], lateResult],
-			["hello", "and then?"],
-			lateResult.length,
-		],
-		[
-			"a message OMP has rewritten since, and one block fewer than counted",
-			["an early message", "what OMP shortened later", "go on", "and on"],
-			[["a message as it was sent"], ["go on"], ["and on"]],
-			["and then?"],
-		],
-		[
-			"input the transcript never recorded, farther back, and one block more than counted",
-			["set it up", "go on", "and on", "once more"],
-			[["set it up"], ["a peer's note agy took"], ["go on"], ["and on"], ["once more"]],
-			["and then?"],
-		],
-	])("after a restart, judges a copy that holds %s", async (_, sent, replayed, expected, besideLast = 0) => {
+	/** A conversation whose record is read after a restart. */
+	interface Restart {
+		/** Messages it was sent, each answered by a reply; one of several text blocks as a list. */
+		sent: (string | string[])[];
+		/** Every text block agy was sent, where OMP wrote more than the messages. */
+		blocks?: string[];
+		/** What its saved copy holds. */
+		held: string[];
+		/** What the next request adds, a question unless given. */
+		asks?: Message[];
+		/** What agy gets then; without it the conversation starts over. */
+		gets?: string[];
+		/** An older build's record: how many blocks, not which. */
+		counted?: number;
+		/** Its last reply waits for the result of this call. */
+		parked?: ToolResultMessage;
+	}
+
+	async function restarted({ sent, blocks, held, asks = [user("and then?")], gets, counted, parked }: Restart) {
 		const first = await fixture();
 		const run = step(first.host, [user("x")]);
 		const fake = await first.started.next();
@@ -2948,27 +2952,35 @@ describe("steering a running agy turn", () => {
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await run.done;
 		const id = crypto.randomUUID();
-		const history = sent.flatMap((text, index): Message[] => [
-			user(text),
+		const all = sentAfter({ count: 0, newest: [] }, blocks ?? sent.flat());
+		const history = sent.flatMap((content, index): Message[] => [
+			typeof content === "string"
+				? user(content)
+				: { role: "user", content: content.map(text => ({ type: "text", text })), timestamp: 0 },
 			{
 				...run.writer.output,
+				...(parked &&
+					index === sent.length - 1 && {
+						stopReason: "toolUse" as const,
+						content: [{ type: "toolCall" as const, id: parked.toolCallId, name: parked.toolName, arguments: {} }],
+					}),
 				timestamp: index + 1,
 				providerPayload: {
 					type: "antigravityCli",
 					conversationId: id,
-					textBlocks: index + 1 + (index === sent.length - 1 ? besideLast : 0),
-					lastBlock: blockDigest(text),
+					textBlocks: counted ?? all.count,
+					...(counted === undefined && { newestBlocks: [...(all.newest ?? [])] }),
 				},
 			},
 		]);
-		const restarted = await restartWith(replayed);
-		const resumed = step(restarted.host, [...history, user("and then?")]);
-		const agy = await restarted.started.next();
+		const state = await restartWith(held.map(text => [text]));
+		const resumed = step(state.host, [...history, ...asks]);
+		const agy = await state.started.next();
 		const next = await agy.prompts.next();
 		expect(agy.loads).toEqual([id]);
-		if (expected) {
+		if (gets) {
 			expect(agy.created).toEqual([]);
-			expect(next.request.prompt).toEqual(expected.map(text => ({ type: "text", text })));
+			expect(next.request.prompt).toEqual(gets.map(text => ({ type: "text", text })));
 		} else {
 			expect(agy.created).toHaveLength(1);
 			expect(textOf(next.request.prompt)).toContain("<handoff>");
@@ -2976,6 +2988,238 @@ describe("steering a running agy turn", () => {
 		agy.text("Going on.");
 		next.response.resolve({ stopReason: "end_turn" });
 		await resumed.done;
+	}
+
+	const otherModel = assistantMessage([{ type: "text", text: "Another model moved the files." }], { timestamp: 50 });
+	const update = (input: string) => promptTexts(updatePrompt([otherModel], [{ type: "text", text: input }]).blocks);
+
+	it.each<[string, Restart]>([
+		[
+			"its last words twice, the second lost",
+			{ sent: ["continue", "continue"], held: ["continue"], gets: ["continue", "and then?"] },
+		],
+		[
+			"all it was sent, and this session's next words an exit cut off",
+			{ sent: ["hello"], held: ["hello", "and then?"], gets: ["Continue."] },
+		],
+		[
+			"a late tool result it was sent, and not the last words sent after it",
+			{
+				sent: ["set it up", "hello"],
+				blocks: ["set it up", ...lateResult, "hello"],
+				held: ["set it up", ...lateResult],
+				gets: ["hello", "and then?"],
+			},
+		],
+		[
+			"a continue prompt it was sent, and not the last words sent after it",
+			{
+				sent: ["set it up", "hello"],
+				blocks: ["set it up", "Continue.", "hello"],
+				held: ["set it up", "Continue."],
+				gets: ["hello", "and then?"],
+			},
+		],
+		[
+			"another model's work and the next words, sent before an exit",
+			{
+				sent: ["hello"],
+				held: ["hello", ...update("and then?"), "and then?"],
+				asks: [otherModel, user("and then?")],
+				gets: update("and then?"),
+			},
+		],
+		[
+			"the late result of the call its last reply waits for, and the next words, sent before an exit",
+			{
+				sent: ["hello"],
+				held: ["hello", ...lateResult, "and then?"],
+				parked: RESULT,
+				asks: [RESULT, user("and then?")],
+				gets: lateResult,
+			},
+		],
+		[
+			"not the user's last word, the same as OMP's own prompt",
+			{ sent: ["hello", "Continue."], held: ["hello"], gets: ["Continue.", "and then?"] },
+		],
+	])("after a restart, goes on with a copy that holds %s", (_, restart) => restarted(restart));
+
+	it.each<[string, Restart]>([
+		[
+			"its last words again after another fork's question",
+			{ sent: ["hello"], held: ["hello", "foreign question", "hello"] },
+		],
+		[
+			"another fork's question where its own last words were lost",
+			{ sent: ["set it up", "hello"], held: ["set it up", "foreign question", "hello", "foreign again"] },
+		],
+		[
+			"another fork's words before the last ones they share",
+			{ sent: ["set it up", "hello", "PINNED"], held: ["set it up", "foreign question", "PINNED"] },
+		],
+		[
+			"its last words once of twice, then a fork's question that is this session's next too",
+			{ sent: ["set it up", "continue", "continue"], held: ["set it up", "continue", "and then?"] },
+		],
+		[
+			"a fork's continue prompt for its lost words",
+			{ sent: ["set it up", "hello"], held: ["set it up", "Continue."] },
+		],
+		[
+			"a fork's question before a continue prompt both were sent",
+			{
+				sent: ["set it up"],
+				blocks: ["set it up", "Continue."],
+				held: ["set it up", "foreign question", "Continue."],
+			},
+		],
+		[
+			"a fork's late tool result for its lost words",
+			{ sent: ["set it up", "hello"], held: ["set it up", ...lateResult] },
+		],
+		[
+			"a fork's late tool result that says its lost words",
+			{ sent: ["set it up", "job 7 finished"], held: ["set it up", ...lateResult] },
+		],
+		[
+			"the first part of its last message",
+			{ sent: ["set it up", ["look at this", "and that"]], held: ["set it up", "look at this"] },
+		],
+		[
+			"another model's work this session lacks, and its next words",
+			{ sent: ["hello"], held: ["hello", ...update("and then?"), "and then?"] },
+		],
+		[
+			"its next words without the other model's work they go with",
+			{ sent: ["hello"], held: ["hello", "and then?"], asks: [otherModel, user("and then?")] },
+		],
+		[
+			"a late result of a fork's call instead of the one its last reply waits for",
+			{
+				sent: ["hello"],
+				held: ["hello", ...lateResult, "and then?"],
+				parked: { ...RESULT, toolCallId: "call_2" },
+				asks: [{ ...RESULT, toolCallId: "call_2" }, user("and then?")],
+			},
+		],
+	])("after a restart, starts over on a copy that holds %s", (_, restart) => restarted(restart));
+
+	// Builds before this one recorded how many blocks agy was sent, not which.
+	it.each<[string, Restart]>([
+		[
+			"as many blocks as counted",
+			{ counted: 2, sent: ["set it up", "hello"], held: ["set it up", "hello"], gets: ["and then?"] },
+		],
+		[
+			"not its last words",
+			{ counted: 2, sent: ["set it up", "hello"], held: ["set it up"], gets: ["hello", "and then?"] },
+		],
+		[
+			"a message OMP has rewritten since, and one block fewer than counted",
+			{
+				counted: 4,
+				sent: ["an early message", "what OMP shortened later", "go on", "and on"],
+				held: ["a message as it was sent", "go on", "and on"],
+				gets: ["and then?"],
+			},
+		],
+		[
+			"input the transcript never recorded, farther back, and one block more than counted",
+			{
+				counted: 4,
+				sent: ["set it up", "go on", "and on", "once more"],
+				held: ["set it up", "a peer's note agy took", "go on", "and on", "once more"],
+				gets: ["and then?"],
+			},
+		],
+		[
+			"a late tool result it was sent last, and a peer's note the transcript records after it",
+			{
+				counted: 1 + lateResult.length,
+				sent: ["set it up"],
+				held: ["set it up", ...lateResult, "a peer's note"],
+				asks: [user("a peer's note"), user("and then?")],
+				gets: ["and then?"],
+			},
+		],
+		[
+			"another fork's question after its last words",
+			{ counted: 1, sent: ["hello"], held: ["hello", "foreign question", "hello"] },
+		],
+		[
+			"the first part of its last message",
+			{ counted: 3, sent: ["set it up", ["look at this", "and that"]], held: ["set it up", "look at this"] },
+		],
+	])("after a restart, judges what an older build counted by its input: a copy that holds %s", (_, restart) =>
+		restarted(restart),
+	);
+
+	it("starts over after a rewind past input agy took in the reply that stays", async () => {
+		const state = await restartWith([["watch the runs"], ["and delete the old ones"]]);
+		const steering = new Steering();
+		const asked = user("watch the runs");
+		const run = step(state.host, [asked], {}, undefined, { liveSteering: steering });
+		const fake = await state.started.next();
+		await fake.prompts.next();
+		fake.text("Checking. ");
+		fake.usage();
+		steering.queue("and delete the old ones");
+		await fake.prompts.next();
+		await run.done;
+		fake.close();
+		// The transcript keeps the reply that took it, and not the message.
+		const after = step(state.host, [asked, run.writer.output, user("keep the old ones")]);
+		const agy = await state.started.next();
+		const brief = await agy.prompts.next();
+		expect(agy.created).toHaveLength(1);
+		const text = textOf(brief.request.prompt);
+		expect(text).toContain("<handoff>");
+		expect(text).not.toContain("and delete the old ones");
+		agy.text("Kept.");
+		brief.response.resolve({ stopReason: "end_turn" });
+		await after.done;
+	});
+
+	it.each([
+		["by this build's record", true],
+		["by an older build's count", false],
+	])("owes words a step held back once after the input beside them was lost, %s", async (_, exact) => {
+		const restated = restatement("PINNED: never touch production");
+		const first = await fixture();
+		const big = "u".repeat(PROMPT_BUDGET_BYTES - 10);
+		const asked = user("set it up");
+		const one = step(first.host, [asked]);
+		const fake = await first.started.next();
+		const opened = await fake.prompts.next();
+		fake.text("Done.");
+		opened.response.resolve({ stopReason: "end_turn" });
+		await one.done;
+		const history = [asked, one.writer.output, restated, user(big)];
+		const two = step(first.host, history);
+		const second = await fake.prompts.next();
+		expect(textOf(second.request.prompt)).toBe(big);
+		fake.text("Read it.");
+		second.response.resolve({ stopReason: "end_turn" });
+		await two.done;
+		expect(two.writer.output.providerPayload).toMatchObject({ withheld: [messageDigest(restated)] });
+
+		const state = await restartWith([["set it up"]]);
+		const record = two.writer.output.providerPayload;
+		if (record?.type !== "antigravityCli") throw new Error("Expected an agy step record");
+		const { newestBlocks: _newest, ...counted } = record;
+		const reply = { ...two.writer.output, providerPayload: exact ? record : counted };
+		const after = step(state.host, [...history, reply, user("and then?")]);
+		const agy = await state.started.next();
+		const opening = await agy.prompts.next();
+		expect(agy.created).toEqual([]);
+		agy.text("Going on.");
+		opening.response.resolve({ stopReason: "end_turn" });
+		await after.done;
+		const sent = agy.promptHistory.map(({ request }) => textOf(request.prompt)).join("\n");
+		expect(sent.split(big).length - 1).toBe(1);
+		// There is no room for them beside it: they are owed still, and once.
+		expect(after.writer.output.providerPayload).toMatchObject({ withheld: [messageDigest(restated)] });
 	});
 
 	it.each(["a question of the fork", "now"])(
@@ -3104,7 +3348,7 @@ describe("steering a running agy turn", () => {
 		const payload = run.writer.output.providerPayload;
 		if (payload?.type !== "antigravityCli") throw new Error("Expected an agy step record");
 		expect(payload.textBlocks).toBe(1);
-		expect(payload.inFlight).toBeUndefined();
+		expect(payload.newestBlocks).toHaveLength(1);
 		fake.close();
 		const history = [asked, run.writer.output, result(run.writer.output), user("job 7 finished")];
 		const after = step(state.host, history);

@@ -25,6 +25,7 @@ import { attach, create, Flag } from "../../error/flags";
 import { ProviderResponseError } from "../../error/provider";
 import { isProviderDisabled, onDisabledProvidersChange } from "../../registry/oauth";
 import type {
+	AntigravityCliPayload,
 	Context,
 	LiveSteering,
 	Message,
@@ -65,8 +66,11 @@ import {
 	type ReceivedInput,
 	lateToolResultPrompt,
 	CONTINUE_PROMPT,
-	blockDigest,
+	besideInputOf,
+	partitionTaken,
+	promptTexts,
 	type SentBlocks,
+	sentAfter,
 	ledgerDrift,
 	ledgerEntries,
 	planTurn,
@@ -345,8 +349,10 @@ export class AgyHost implements ProviderSessionState {
 	readonly #steerWakers = new Set<() => void>();
 	/** A load in progress, collecting the text blocks agy replays from the saved conversation. */
 	#loading: string[] | undefined;
-	/** Input a steer has on its way to agy. */
-	#sending: readonly InputMessage[] = [];
+	/** What the conversation was sent before the steer that is on its way, which agy may still refuse. */
+	#sentBeforeSteer: SentBlocks | undefined;
+	/** A steer whose turn ended before agy took it: it goes again with a later request. */
+	#unconfirmed: readonly InputMessage[] = [];
 	/** Input agy took between two steps, which the transcript may not show yet. */
 	#tookLate: InputMessage[] = [];
 	/** An in-place cancellation still settling; the next step waits for it. Never rejects. */
@@ -538,7 +544,7 @@ export class AgyHost implements ProviderSessionState {
 				this.#conversation = {
 					id: created.sessionId,
 					loaded: true,
-					sent: { count: 0, last: undefined },
+					sent: NOTHING_SENT,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
@@ -650,17 +656,11 @@ export class AgyHost implements ProviderSessionState {
 				}
 				if (turn) {
 					this.#releaseHeld(step.writer);
-					const taken = await this.#steerInto(
-						turn,
-						blocks,
-						deliverable,
-						signal,
-						undefined,
-						claim.messages,
-					).finally(() => {
-						this.#sending = [];
+					const taken = await this.#steerInto(turn, blocks, deliverable, signal, undefined, true).finally(() => {
+						this.#sentBeforeSteer = undefined;
 					});
 					if (!taken) {
+						this.#unconfirmed = claim.messages;
 						claim.reject();
 						return;
 					}
@@ -972,7 +972,7 @@ export class AgyHost implements ProviderSessionState {
 	 */
 	async #loadConversation(id: string, cwd: string): Promise<string[]> {
 		const agy = this.#requireProcess();
-		const sent = this.#conversation?.id === id ? this.#conversation.sent : { count: 0, last: undefined };
+		const sent = this.#conversation?.id === id ? this.#conversation.sent : NOTHING_SENT;
 		await this.#unloadConversation();
 		const loading: string[] = [];
 		this.#loading = loading;
@@ -1034,13 +1034,20 @@ export class AgyHost implements ProviderSessionState {
 			entries: ledgerEntries(messages.slice(0, index + 1)),
 			pendingToolCallId,
 			nativeToolCallIds: [...replyCalls, ...calls],
-			steered: [...(payload.steered ?? []), ...(payload.inFlight ?? [])],
+			steered: payload.steered,
 			withheld: payload.withheld,
 		};
 		const conversationId = payload.conversationId;
 		const plan = planTurn(messages, ledger);
 		if (plan.kind !== "resume") {
 			logger.warn("Antigravity CLI cannot resume its saved conversation", { conversationId, reason: plan.reason });
+			return undefined;
+		}
+		if (partitionTaken(messages.slice(index + 1), payload.steered).dropped) {
+			logger.warn("Antigravity CLI cannot resume its saved conversation", {
+				conversationId,
+				reason: "the transcript dropped input agy took",
+			});
 			return undefined;
 		}
 		let replayed: string[];
@@ -1057,9 +1064,10 @@ export class AgyHost implements ProviderSessionState {
 				? undefined
 				: savedCopy(() => ledgerInput(messages, ledger, conversationId), replayed, {
 						count: recorded,
-						last: payload.lastBlock,
+						newest: payload.newestBlocks,
 					});
-		const owed = recorded === undefined || copy ? owedInput(plan.input, replayed, copy?.received) : undefined;
+		const beside = payload.newestBlocks && besideInputOf(plan);
+		const owed = recorded === undefined || copy ? owedInput(plan.input, replayed, copy?.received, beside) : undefined;
 		// An aborted reply to input agy never got ran in another conversation (a handoff): agy lacks that work.
 		// Restated words agy lacks start no reply.
 		const lacking = new Set<Message>(owed?.filter(message => !isRestated(message)));
@@ -1082,15 +1090,15 @@ export class AgyHost implements ProviderSessionState {
 			this.#conversation = undefined;
 			return undefined;
 		}
-		conversation.sent = sentBlocks(replayed);
+		conversation.sent = sentAfter(NOTHING_SENT, replayed);
 		this.#ledger = ledger;
 		return { ...plan, input: [...this.#again(conversationId, copy?.unsaved ?? []), ...owed] };
 	}
 
 	/**
 	 * What agy lacks of the input it `received` here, its attached conversation reloaded as `replayed`; undefined when
-	 * the saved copy went on without this lane. Unloaded, it is any reader's, and another fork may have moved it on:
-	 * past the newest input of this lane's, a copy holds only what the lane sent itself and counted (`#prompt`).
+	 * the saved copy went on without this lane. Unloaded, it is any reader's, and another fork may have moved it on: the
+	 * lane counted all it sent itself (`#prompt`), so nothing may follow.
 	 */
 	#unsaved(
 		received: () => ReceivedInput,
@@ -1099,13 +1107,18 @@ export class AgyHost implements ProviderSessionState {
 	): InputMessage[] | undefined {
 		const conversation = this.#conversation;
 		if (!conversation || !sent) return undefined;
-		const copy = savedCopy(received, replayed, sent);
-		if (!copy || !owedInput([], replayed, copy.received)) return undefined;
-		if (copy.received < replayed.length && (copy.unsaved.length === 0 || replayed.length > sent.count)) {
-			return undefined;
-		}
-		conversation.sent = sentBlocks(replayed);
-		return this.#again(conversation.id, copy.unsaved);
+		const unconfirmed = this.#unconfirmed;
+		const all = () => {
+			const { input, before } = received();
+			return { input: [...input, ...(this.#step?.steered ?? []), ...unconfirmed], before };
+		};
+		const copy = savedCopy(all, replayed, sent);
+		if (!copy || copy.received < replayed.length) return undefined;
+		conversation.sent = sentAfter(NOTHING_SENT, replayed);
+		return this.#again(
+			conversation.id,
+			copy.unsaved.filter(message => !unconfirmed.includes(message)),
+		);
 	}
 
 	/** Input agy took and lost: it gets it again. */
@@ -1160,12 +1173,8 @@ export class AgyHost implements ProviderSessionState {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const before = conversation.sent;
-		const texts = blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
-		const last = texts.at(-1);
-		conversation.sent = {
-			count: before.count + texts.length,
-			last: last === undefined ? before.last : blockDigest(last),
-		};
+		conversation.sent = sentAfter(before, promptTexts(blocks));
+		this.#unconfirmed = [];
 		const turn: Turn = {
 			conversationId: conversation.id,
 			response: Promise.withResolvers<PromptResponse>(),
@@ -1193,7 +1202,7 @@ export class AgyHost implements ProviderSessionState {
 					if (steer && this.#turns.has(steer.running) && isBusyRefusal(error)) {
 						this.#turn = steer.running;
 						conversation.sent = before;
-						this.#sending = [];
+						this.#sentBeforeSteer = undefined;
 						if (this.#replyEpoch === reply.epoch) this.#replyOpen = reply.open;
 						this.#watchLog(steer.running);
 						steer.refused.resolve();
@@ -1255,12 +1264,12 @@ export class AgyHost implements ProviderSessionState {
 		deliverable: () => boolean,
 		signal: AbortSignal,
 		acceptTimeoutMs?: number,
-		claimed: readonly InputMessage[] = [],
+		refusable = false,
 	): Promise<boolean> {
 		for (;;) {
 			if (signal.aborted || !deliverable() || this.#turn !== running || running.cancelling) return false;
 			const refused = Promise.withResolvers<void>();
-			this.#sending = claimed;
+			if (refusable) this.#sentBeforeSteer = this.#conversation?.sent;
 			this.#prompt(blocks, { running, refused });
 			const answered = Promise.race([
 				running.response.promise.then(
@@ -1347,21 +1356,16 @@ export class AgyHost implements ProviderSessionState {
 		}
 		step.cancelledInPlace = true;
 		this.#settleNative(step, "interrupted");
+		// The aborted message names the conversation and its text blocks, so an OMP restart resumes it too.
+		const record = this.#record(step, turn.conversationId, step.briefed || this.#callUsage?.takeCompacted() === true);
+		step.writer.output.providerPayload = record;
 		// agy keeps the cancelled reply, its own tool calls and what it took meanwhile; restated words the step held back
 		// stay owed.
-		const withheld = step.withheld.map(messageDigest);
-		const steered = step.steered.map(messageDigest);
-		this.#ledger = { entries: ledgerEntries(step.messages), nativeToolCallIds: nativeIds(step), steered, withheld };
-		// The aborted message names the conversation and its text blocks, so an OMP restart resumes it too.
-		step.writer.output.providerPayload = {
-			type: "antigravityCli",
-			conversationId: turn.conversationId,
-			textBlocks: this.#conversation?.sent.count,
-			lastBlock: this.#conversation?.sent.last,
-			...(steered.length > 0 && { steered }),
-			...(this.#sending.length > 0 && { inFlight: this.#sending.map(messageDigest) }),
-			...(withheld.length > 0 && { withheld }),
-			...((step.briefed || this.#callUsage?.takeCompacted()) && { compacted: true }),
+		this.#ledger = {
+			entries: ledgerEntries(step.messages),
+			nativeToolCallIds: nativeIds(step),
+			steered: record.steered,
+			withheld: record.withheld,
 		};
 		const settled = this.#cancelTurn()
 			.catch(() => {
@@ -1643,10 +1647,7 @@ export class AgyHost implements ProviderSessionState {
 				const replayed = await this.#setup(this.#loadConversation(conversation.id, agy.cwd));
 				// A continuation of a copy another fork moved on would answer that fork's turns.
 				unsaved = this.#unsaved(
-					() => {
-						const received = receivedInput(step.messages, step.messages.length, conversation.id);
-						return { ...received, input: [...received.input, ...step.steered] };
-					},
+					() => receivedInput(step.messages, step.messages.length, conversation.id),
 					replayed,
 					sent,
 				);
@@ -1797,27 +1798,32 @@ export class AgyHost implements ProviderSessionState {
 		const reading = this.#callUsage?.take();
 		step.writer.usage(this.#contextTokens, reading?.usage ?? turnUsage);
 		const compacted = step.briefed || reading?.compacted === true;
-		const withheld = step.withheld.map(messageDigest);
-		const steered = step.steered.map(messageDigest);
+		const record = this.#record(step, conversationId, compacted);
 		const transcript = [...step.messages, step.writer.output];
-		step.writer.finish(reason, {
-			type: "antigravityCli",
-			conversationId,
-			textBlocks: this.#conversation?.sent.count,
-			lastBlock: this.#conversation?.sent.last,
-			steered: steered.length > 0 ? steered : undefined,
-			...(this.#sending.length > 0 && { inFlight: this.#sending.map(messageDigest) }),
-			...(withheld.length > 0 && { withheld }),
-			...(compacted && { compacted: true }),
-		});
+		step.writer.finish(reason, record);
 		this.#ledger = {
 			entries: ledgerEntries(transcript),
 			pendingToolCallId,
 			nativeToolCallIds: nativeIds(step),
-			steered,
-			withheld,
+			steered: record.steered,
+			withheld: record.withheld,
 		};
 		step.done.resolve();
+	}
+
+	/** What a step's message records of the conversation it ran in: a later process resumes it from this. */
+	#record(step: ActiveStep, conversationId: string, compacted: boolean): AntigravityCliPayload {
+		// A steer agy has not taken yet is not counted: the transcript records it after the step once it is.
+		const sent = this.#sentBeforeSteer ?? this.#conversation?.sent;
+		return {
+			type: "antigravityCli",
+			conversationId,
+			textBlocks: sent?.count,
+			...(sent?.newest && { newestBlocks: [...sent.newest] }),
+			...(step.steered.length > 0 && { steered: step.steered.map(messageDigest) }),
+			...(step.withheld.length > 0 && { withheld: step.withheld.map(messageDigest) }),
+			...(compacted && { compacted: true }),
+		};
 	}
 
 	/**
@@ -1827,7 +1833,7 @@ export class AgyHost implements ProviderSessionState {
 	#fail(error: unknown): void {
 		this.#ledger = undefined;
 		this.#conversation = undefined;
-		// The record of the step that sent it names it: the saved copy tells what agy has of it.
+		// No record counts it, and the transcript records it after the step: the saved copy tells whether agy has it.
 		this.#tookLate = [];
 		this.#closeReply();
 		const step = this.#step;
@@ -1841,16 +1847,12 @@ export class AgyHost implements ProviderSessionState {
 	}
 }
 
+const NOTHING_SENT: SentBlocks = { count: 0, newest: [] };
+
 /** Back-off when the steering source woke but had nothing deliverable yet (input still being prepared). */
 const STEER_CLAIM_BACKOFF_MS = 25;
 /** Back-off before sending a refused steer again; OMP has answered the permission that crossed it by then. */
 const STEER_REFUSED_BACKOFF_MS = 50;
-
-/** What a conversation was sent, as its saved copy replays it. */
-function sentBlocks(replayed: readonly string[]): SentBlocks {
-	const last = replayed.at(-1);
-	return { count: replayed.length, last: last === undefined ? undefined : blockDigest(last) };
-}
 
 function nativeIds(step: ActiveStep): string[] {
 	return [...step.native.values()].map(native => native.call.id);
