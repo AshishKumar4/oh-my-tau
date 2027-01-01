@@ -19,10 +19,18 @@ const record = (value: unknown) => {
 	if (log) fs.appendFileSync(log, `${JSON.stringify(value)}\n`);
 };
 record({ args, configDir: process.env.CLAUDE_CONFIG_DIR ?? null });
+/** Whether a credential reached the stand-in through its environment. */
+const credentialInEnvironment = Object.keys(process.env).some(name => /OAUTH_TOKEN$|API_KEY$|AUTH_TOKEN$/.test(name));
 
 const configDir = process.env.CLAUDE_CONFIG_DIR ?? path.join(process.env.HOME ?? "/", ".claude");
 const accountFile = path.join(configDir, "standin-account");
-const email = fs.existsSync(accountFile) ? fs.readFileSync(accountFile, "utf8").trim() : undefined;
+// A token from the host comes on file descriptor 3, as Claude Code reads it; the stand-in keeps it in memory only.
+let oauthToken = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ? fs.readFileSync(3, "utf8") : undefined;
+const email = oauthToken
+	? "oauth@example.com"
+	: fs.existsSync(accountFile)
+		? fs.readFileSync(accountFile, "utf8").trim()
+		: undefined;
 const resumed = flag("--resume");
 const sessionId = flag("--session-id") ?? (resumed && !args.includes("--fork-session") ? resumed : crypto.randomUUID());
 if (args.includes("--version")) {
@@ -421,6 +429,20 @@ async function runTurn(text: string, uuid: string | undefined) {
 				...common(),
 			});
 			result({ isError: true, text: "You've hit your limit · resets 5am", terminal: "blocking_limit" });
+			return;
+		}
+		case "token": {
+			// Says which token it runs on by its last character, never the token.
+			const where = credentialInEnvironment ? " (and one in the environment)" : "";
+			block(0, { type: "text", text: `Token ${oauthToken?.at(-1) ?? "none"}${where}` });
+			result({ text: "" });
+			return;
+		}
+		case "refresh": {
+			const answer = await ask({ subtype: "oauth_token_refresh", token_state: "refused", refused_call: "model" });
+			if (typeof answer.accessToken === "string") oauthToken = answer.accessToken;
+			block(0, { type: "text", text: `Token ${oauthToken?.at(-1) ?? "none"}` });
+			result({ text: "" });
 			return;
 		}
 		case "compact": {

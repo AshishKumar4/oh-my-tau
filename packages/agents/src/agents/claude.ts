@@ -272,6 +272,10 @@ class ClaudeAgent implements Agent {
 	/** Names the process whose events count; one that is being closed on purpose no longer does. */
 	#live: object | undefined;
 	#conversation: string | undefined;
+	/** The access token the running process started on, when the session gave one. */
+	#oauthToken: string | undefined;
+	/** Claude has saved the conversation: a new process resumes it. */
+	#saved = false;
 	#settings: AgentSettings = { mode: { approval: "ask", plan: false } };
 	/** Settings that wait for the running turn's end. */
 	#nextSettings: AgentSettings | undefined;
@@ -312,6 +316,7 @@ class ClaudeAgent implements Agent {
 		this.#settings = settings;
 		const id = conversation ?? crypto.randomUUID();
 		this.#conversation = id;
+		this.#saved = conversation !== undefined;
 		this.#client = await this.#run(conversation ? { resume: conversation } : { sessionId: id });
 		const chain = conversation ? await readConversation(this.#configDir, this.#start.cwd, conversation) : [];
 		return {
@@ -328,8 +333,15 @@ class ClaudeAgent implements Agent {
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
-		const client = this.#open();
 		if (this.#turn) throw new Error("Claude Code is in a turn; steer it or wait for its end");
+		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process.
+		const renewed = await this.#start.credentials?.oauthToken();
+		if (this.#client && renewed !== undefined && renewed !== this.#oauthToken) {
+			const conversation = this.#conversationId();
+			await this.#stopProcess();
+			this.#client = await this.#run(this.#saved ? { resume: conversation } : { sessionId: conversation });
+		}
+		const client = this.#open();
 		if (!(await this.#send(client, input, undefined)))
 			throw new Error("Claude Code ended before it took the message");
 	}
@@ -471,15 +483,20 @@ class ClaudeAgent implements Agent {
 	}
 
 	/** Starts Claude Code on this agent's account and settings; `live` processes tell their events. */
-	#run(options: Partial<ClaudeStartOptions>, live = true): Promise<ClaudeClient> {
+	async #run(options: Partial<ClaudeStartOptions>, live = true): Promise<ClaudeClient> {
 		const { model, effort, mode } = this.#settings;
 		const claudeEffort = effort === undefined ? undefined : CLAUDE_EFFORTS[effort];
+		const { credentials } = this.#start;
+		const oauthToken = await credentials?.oauthToken();
 		const token = {};
 		if (live) {
 			this.#live = token;
 			this.#costSoFar = 0;
+			this.#oauthToken = oauthToken;
 		}
 		return ClaudeClient.start({
+			...(oauthToken !== undefined && { oauthToken }),
+			...(credentials && { onTokenRefresh: () => credentials.oauthToken() }),
 			binary: this.#binary,
 			cwd: this.#start.cwd,
 			...(this.#start.home && { configDir: this.#start.home }),
@@ -769,6 +786,7 @@ class ClaudeAgent implements Agent {
 		switch (message.subtype) {
 			case "init": {
 				this.#model = message.model;
+				this.#saved = true;
 				if (this.#conversation !== message.session_id) this.#conversation = message.session_id;
 				if (!this.#turn && this.#quiet.length > 0 && this.#pending.size === 0) {
 					this.#turn = { id: this.#quiet.shift() ?? crypto.randomUUID(), quiet: true };

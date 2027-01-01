@@ -2,6 +2,7 @@
  * A program started for one conversation, spoken to over its stdin and stdout. Its stderr is kept, the last part of
  * it, to say why it failed.
  */
+import * as fs from "node:fs";
 import { isRecord, logger, readLines } from "@oh-my-pi/pi-utils";
 
 const STDERR_KEPT = 16 * 1024;
@@ -12,10 +13,18 @@ export interface ProgramOptions {
 	command: readonly string[];
 	cwd: string;
 	env: Record<string, string | undefined>;
+	/**
+	 * Written to the program's file descriptor 3, which is then closed: a secret it reads there stays out of its
+	 * environment, its arguments and every file.
+	 */
+	secret?: string;
 }
 
 export class AgentProgram {
-	readonly #child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+	readonly #child: Bun.Subprocess;
+	readonly #stdin: Bun.FileSink;
+	readonly #stdout: ReadableStream<Uint8Array>;
+	readonly #stderrStream: ReadableStream<Uint8Array>;
 	readonly #decoder = new TextDecoder();
 	#stderr = "";
 	#writes: Promise<void> = Promise.resolve();
@@ -23,13 +32,25 @@ export class AgentProgram {
 	readonly exited: Promise<number>;
 
 	constructor(options: ProgramOptions) {
-		this.#child = Bun.spawn([...options.command], {
+		const child = Bun.spawn([...options.command], {
 			cwd: options.cwd,
 			env: options.env,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
+			stdio: ["pipe", "pipe", "pipe", options.secret === undefined ? "ignore" : "pipe"],
 		});
+		if (!child.stdin || typeof child.stdin === "number" || !child.stdout || typeof child.stdout === "number") {
+			throw new Error("The agent program started without pipes");
+		}
+		if (!child.stderr || typeof child.stderr === "number")
+			throw new Error("The agent program started without stderr");
+		this.#child = child;
+		this.#stdin = child.stdin;
+		this.#stdout = child.stdout;
+		this.#stderrStream = child.stderr;
+		const secretFd = child.stdio[3];
+		if (options.secret !== undefined && typeof secretFd === "number") {
+			fs.writeSync(secretFd, options.secret);
+			fs.closeSync(secretFd);
+		}
 		this.exited = Promise.all([this.#child.exited, this.#keepStderr()]).then(([code]) => code);
 	}
 
@@ -44,12 +65,12 @@ export class AgentProgram {
 
 	/** The program's stdout, for a framing of its own (ACP). Not to be used beside {@link lines}. */
 	get stdout(): ReadableStream<Uint8Array> {
-		return this.#child.stdout;
+		return this.#stdout;
 	}
 
 	/** Writes raw bytes, in order with every other write. */
 	write(bytes: Uint8Array | string): Promise<void> {
-		const stdin = this.#child.stdin;
+		const stdin = this.#stdin;
 		const write = this.#writes.then(async () => {
 			stdin.write(bytes);
 			await stdin.flush();
@@ -65,7 +86,7 @@ export class AgentProgram {
 
 	/** Each JSON object the program writes on stdout, one per line; other lines are logged and left. */
 	async *lines(): AsyncGenerator<Record<string, unknown>> {
-		for await (const bytes of readLines(this.#child.stdout)) {
+		for await (const bytes of readLines(this.#stdout)) {
 			const line = this.#decoder.decode(bytes).replace(/\r$/, "");
 			if (!line.trim()) continue;
 			let value: unknown;
@@ -83,7 +104,7 @@ export class AgentProgram {
 	async close(): Promise<number> {
 		await this.#writes;
 		await Promise.resolve()
-			.then(() => this.#child.stdin.end())
+			.then(() => this.#stdin.end())
 			.catch(error =>
 				logger.debug("Agent program input was closed already", { pid: this.pid, error: String(error) }),
 			);
@@ -97,7 +118,7 @@ export class AgentProgram {
 
 	async #keepStderr(): Promise<void> {
 		const decoder = new TextDecoder();
-		for await (const chunk of this.#child.stderr) {
+		for await (const chunk of this.#stderrStream) {
 			this.#stderr = (this.#stderr + decoder.decode(chunk, { stream: true })).slice(-STDERR_KEPT);
 		}
 	}
