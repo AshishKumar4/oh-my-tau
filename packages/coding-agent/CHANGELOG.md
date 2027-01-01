@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- The apps open the files of the computer: those a conversation names and its folders, read only (`list`, `read`, `stat`, `watch`, with the feature `files`). A file comes in pieces at the pace of the line, so a word, a keystroke or an answer never waits behind it; what the app keeps is read again only once its size or time changed, a file on screen that changes is told at once, and a file can be given up
+- Over ssh, `omp remote stdio` shares a slow line as a paired phone's connection does, for a client that answers its pings: what the user waits for no longer queues behind pages in ssh's buffers
+
 ### Fixed
 
 - On a slow line (a plane's 300 kbit/s, a hotel's 1.3 Mbit/s) what the user waits for no longer queues behind pages: frames for a paired phone wait in the service, not in the network. About what the line holds without a queue of its own is on the way at a time, judged by WebSocket pings the apps answer by themselves. Small frames (answers, a word of a reply, a terminal's step) go before large ones of other sessions; changes of the list and the terminals merge while they wait, so a slow line gets the newest state less often; a session the app opens `later` (one it warms ahead of need) gets what is left. A phone that answers no ping gets frames as before, and one that takes nothing while 16 MiB wait loses its connection, as before

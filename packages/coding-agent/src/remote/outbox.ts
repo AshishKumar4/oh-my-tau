@@ -17,6 +17,9 @@
  *   the way are twice the bytes the line holds (its best rate of late times its shortest round trip, as BBR keeps
  *   it): enough to keep it full, and a frame that waits waits about two round trips at most. A phone that answers no
  *   ping gets frames as they come, as before.
+ * - A transport without pings of its own, as `omp remote stdio` over ssh, sends them as frames, `{t:"ping", n}`, once
+ *   its client said it answers them with `{op:"pong", n:0}`; the client answers each as it reads it, `{op:"pong", n}`.
+ *   Until then its frames go as they come, at the pace of the pipe.
  */
 
 /** How many bytes may be on their way before the line's pace is known, and at least. */
@@ -25,6 +28,11 @@ const FIRST_WINDOW = 64 * 1024;
 const GAIN = 2;
 /** A frame this large or larger waits for the frames of other streams. */
 export const LARGE_FRAME = 4 * 1024;
+/**
+ * The largest frame a stream that has much to send makes at a time, as a file in pieces: a word waits behind what is on
+ * the way, at most a window and one frame, so one of these never holds it longer than half the least window does.
+ */
+export const PIECE = FIRST_WINDOW / 2;
 /** Round trips and rates are those of this long. */
 const MEMORY_MS = 10_000;
 /** A phone that answered no ping in this long gets frames as they come. */
@@ -87,6 +95,8 @@ export class Outbox {
 	#lastPong: { at: number; busy: boolean } | undefined;
 	/** Whether the phone answers pings; undefined until it did or the patience ran out. */
 	#pongs: boolean | undefined;
+	/** Pings go as frames of a client that did not say yet that it answers them: none go, and frames as they come. */
+	#quiet: boolean;
 	#firstPingAt: number | undefined;
 	/** The socket holds bytes back until it drains. */
 	#held = false;
@@ -98,10 +108,13 @@ export class Outbox {
 	readonly #onFlowing: () => void;
 	readonly #now: () => number;
 
-	constructor(wire: Wire, onFlowing: () => void, now: () => number = () => performance.now()) {
+	/** `quiet`: no ping goes until the client's pong for none, `n` 0, said that it answers them. */
+	constructor(wire: Wire, onFlowing: () => void, now: () => number = () => performance.now(), quiet = false) {
 		this.#wire = wire;
 		this.#onFlowing = onFlowing;
 		this.#now = now;
+		this.#quiet = quiet;
+		if (quiet) this.#pongs = false;
 	}
 
 	/** Whether more may be queued without growing a backlog: the hub's views and lines wait while not. */
@@ -120,6 +133,19 @@ export class Outbox {
 
 	/** Streams followed ahead of need. */
 	readonly #later = new Set<string>();
+	/** Who waits for a stream to have nothing waiting here, by stream. */
+	readonly #whenSent = new Map<string, (() => void)[]>();
+
+	/**
+	 * Calls `then` once nothing of `stream` waits here any more: all of it went to the socket. A stream that sends one
+	 * frame at a time so has at most one waiting, and the line's pace is its pace.
+	 */
+	whenSent(stream: string, then: () => void): void {
+		if (!this.#queue.some(waiting => waiting.stream === stream)) return queueMicrotask(then);
+		const waiting = this.#whenSent.get(stream);
+		if (waiting) waiting.push(then);
+		else this.#whenSent.set(stream, [then]);
+	}
 
 	/** The phone follows `stream` ahead of need, or looks at it now: what of it waits goes as that says. */
 	later(stream: string, later: boolean): void {
@@ -172,6 +198,13 @@ export class Outbox {
 
 	/** The phone's pong for `mark`: everything sent before it arrived. */
 	pong(mark: number): void {
+		if (this.#quiet && mark === 0) {
+			// It answers pings from now on: what went before it said so counts as arrived.
+			this.#quiet = false;
+			this.#pongs = undefined;
+			this.#confirmed = this.#sent;
+			return this.#pump();
+		}
 		const now = this.#now();
 		const at = this.#marks.findIndex(m => m.mark === mark);
 		if (at < 0) return;
@@ -197,6 +230,16 @@ export class Outbox {
 		clearTimeout(this.#patience);
 		this.#queue.length = 0;
 		this.#queued = 0;
+		// Nothing goes any more: who waited for a stream hears it from the end of the connection.
+		this.#whenSent.clear();
+	}
+
+	/** A frame of `stream` went: who waited for the stream hears it once none of it waits. */
+	#sentAll(stream: string): void {
+		const waiting = this.#whenSent.get(stream);
+		if (!waiting || this.#queue.some(each => each.stream === stream)) return;
+		this.#whenSent.delete(stream);
+		for (const then of waiting) queueMicrotask(then);
 	}
 
 	get #inFlight(): number {
@@ -238,6 +281,7 @@ export class Outbox {
 			if (sent === 0) return this.close();
 			this.#sent += waiting!.text.length;
 			if (sent < 0) this.#held = true;
+			this.#sentAll(waiting!.stream);
 		}
 		this.#mark();
 		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
