@@ -52,12 +52,13 @@ export function sessionStatus(facts: StatusFacts): RpcFollowStatus {
 	};
 }
 
-/** The controls a session answers beside prompting, from what the program can do: the apps offer only these. */
+/** What the apps offer beside prompting, from what the program can do. */
 function controls(can: AgentCapabilities | undefined): string[] {
 	if (!can) return [];
-	// A copy of the conversation is a new session the service starts (`--fork`), not a control of this one.
 	const offered: [string, boolean][] = [
 		["compact", can.compact],
+		// Answered by the service, which starts a session on a copy (`{op:"start", fork}`), not by this one.
+		["fork", can.fork],
 		["mode", can.plan || can.approvals],
 	];
 	return offered.flatMap(([control, is]) => (is ? [control] : []));
