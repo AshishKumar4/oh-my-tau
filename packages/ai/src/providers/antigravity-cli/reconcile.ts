@@ -927,10 +927,13 @@ export function savedCopy(
 	// What was sent last stands after the input matched: OMP wrote it beside the input, or has rewritten the message since.
 	const lastAt = replayed.findIndex((text, index) => index >= end && blockDigest(text) === sent.last);
 	if (lastAt >= 0) return { received: lastAt + 1, unsaved: [] };
-	// It is not in the copy, so the conversation got nothing after it: whatever follows is another fork's, the same words
-	// as this session's next input included.
-	const followed = replayed.some((text, index) => index >= end && !beside[index] && text !== CONTINUE_PROMPT);
-	return followed ? undefined : { received: end, unsaved };
+	// It is not in the copy, so the conversation got nothing after it. Only sections counted before the lost input can
+	// stand there: anything else is another fork's, be it a continue prompt or the words of this session's next input.
+	const counted = sent.count - end - own.filter(block => block.index > newest).length;
+	const followed = beside.slice(end);
+	return followed.length === 0 || (followed.length <= counted && followed.every(Boolean))
+		? { received: end, unsaved }
+		: undefined;
 }
 
 /** Which of the blocks a copy replays OMP wrote beside the input, in sections of its own: updates and tool results. */

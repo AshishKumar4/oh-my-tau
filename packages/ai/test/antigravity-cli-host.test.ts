@@ -2160,6 +2160,27 @@ describe("several agy accounts", () => {
 		expect(run.writer.output.usage).toMatchObject({ input: 780_000, output: 8_000 });
 	});
 
+	it("does not continue on the next account when a fork's continue prompt stands where its own last words were lost", async () => {
+		const state = await pool(["/accounts/alice", "/accounts/bob"]);
+		const first = step(state.host, [user("check the runs")], {}, undefined, state.options);
+		const alice = await state.started.next();
+		const opened = await alice.prompts.next();
+		alice.text("Checking.");
+		opened.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		const messages = [user("check the runs"), first.writer.output, user("and the loss?")];
+		const second = step(state.host, messages, {}, undefined, state.options);
+		const prompt = await alice.prompts.next();
+		savedConversations.set(alice.currentId, [["check the runs"], ["Continue."]]);
+		alice.text("Loss");
+		alice.usage();
+		alice.text(QUOTA);
+		prompt.response.resolve({ stopReason: "end_turn" });
+		const bob = await state.started.next();
+		await expect(second.done).rejects.toThrow("another session moved it on");
+		expect(bob.promptHistory).toHaveLength(0);
+	});
+
 	it("sends input agy lost also when the first account it moves to is refused", async () => {
 		const state = await pool(["/accounts/alice", "/accounts/bob", "/accounts/carol"]);
 		const first = step(state.host, [user("check the runs")], {}, undefined, state.options);
@@ -2852,7 +2873,16 @@ describe("steering a running agy turn", () => {
 		expect(fresh.writer.output.providerPayload).toMatchObject({ compacted: true });
 	});
 
-	it.each<[string, string[], string[][], string[] | undefined]>([
+	const lateResult = lateToolResultPrompt({
+		role: "toolResult",
+		toolCallId: "call_1",
+		toolName: "wait",
+		content: [{ type: "text", text: "job 7 finished" }],
+		isError: false,
+		timestamp: 1,
+	}).flatMap(block => (block.type === "text" ? [block.text] : []));
+
+	it.each<[string, string[], string[][], string[] | undefined, number?]>([
 		["its last words twice, the second lost", ["continue", "continue"], [["continue"]], ["continue", "and then?"]],
 		[
 			"its last words again after another fork's question",
@@ -2873,6 +2903,25 @@ describe("steering a running agy turn", () => {
 			undefined,
 		],
 		[
+			"another fork's continue prompt where its own last words were lost",
+			["set it up", "hello"],
+			[["set it up"], ["Continue."]],
+			undefined,
+		],
+		[
+			"a late tool result of another fork's where its own last words were lost",
+			["set it up", "hello"],
+			[["set it up"], lateResult],
+			undefined,
+		],
+		[
+			"a late tool result it was sent itself, and not the last words sent after it",
+			["set it up", "hello"],
+			[["set it up"], lateResult],
+			["hello", "and then?"],
+			lateResult.length,
+		],
+		[
 			"a message OMP has rewritten since, and one block fewer than counted",
 			["an early message", "what OMP shortened later", "go on", "and on"],
 			[["a message as it was sent"], ["go on"], ["and on"]],
@@ -2884,7 +2933,7 @@ describe("steering a running agy turn", () => {
 			[["set it up"], ["a peer's note agy took"], ["go on"], ["and on"], ["once more"]],
 			["and then?"],
 		],
-	])("after a restart, judges a copy that holds %s", async (_, sent, replayed, expected) => {
+	])("after a restart, judges a copy that holds %s", async (_, sent, replayed, expected, besideLast = 0) => {
 		const first = await fixture();
 		const run = step(first.host, [user("x")]);
 		const fake = await first.started.next();
@@ -2901,7 +2950,7 @@ describe("steering a running agy turn", () => {
 				providerPayload: {
 					type: "antigravityCli",
 					conversationId: id,
-					textBlocks: index + 1,
+					textBlocks: index + 1 + (index === sent.length - 1 ? besideLast : 0),
 					lastBlock: blockDigest(text),
 				},
 			},

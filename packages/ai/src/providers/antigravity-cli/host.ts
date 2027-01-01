@@ -1101,7 +1101,9 @@ export class AgyHost implements ProviderSessionState {
 		if (!conversation || !sent) return undefined;
 		const copy = savedCopy(received, replayed, sent);
 		if (!copy || !owedInput([], replayed, copy.received)) return undefined;
-		if (copy.received < replayed.length && replayed.length > sent.count) return undefined;
+		if (copy.received < replayed.length && (copy.unsaved.length === 0 || replayed.length > sent.count)) {
+			return undefined;
+		}
 		conversation.sent = sentBlocks(replayed);
 		return this.#again(conversation.id, copy.unsaved);
 	}
