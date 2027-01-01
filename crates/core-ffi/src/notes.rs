@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use omoi_core::note::{self, Note};
+use omoi_core::note::{self, Feedback, FeedbackComment, FeedbackQuote, Note};
 
 /// A part of a text, in UTF-16 units from its start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
@@ -77,6 +77,31 @@ pub fn notes_feedback(notes: Vec<NoteText>, on: Option<String>) -> String {
 		Some(source) => note::feedback(&notes, &source),
 		None => note::feedback_on_each(&notes),
 	}
+}
+
+#[uniffi::remote(Record)]
+pub struct Feedback {
+	pub source: Option<String>,
+	pub comments: Vec<FeedbackComment>,
+}
+
+#[uniffi::remote(Record)]
+pub struct FeedbackComment {
+	pub source: Option<String>,
+	pub quote: Vec<FeedbackQuote>,
+	pub text: String,
+}
+
+#[uniffi::remote(Enum)]
+pub enum FeedbackQuote {
+	Words(String),
+	Table(Vec<Vec<String>>),
+}
+
+/// The comments in a message, as `notes_feedback` made them; none when it is any other message.
+#[uniffi::export]
+pub fn read_feedback(message: String) -> Option<Feedback> {
+	note::read(&message)
 }
 
 /// What a passage is, for the message its comments go out in: `your reply that begins with "The new client…"`.
