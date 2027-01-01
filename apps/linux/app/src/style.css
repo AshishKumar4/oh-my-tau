@@ -343,6 +343,20 @@ paned.parts > separator {
   color: var(--quiet);
   font-style: italic;
 }
+/* The words a comment is on, above it. */
+.quoted {
+  border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  padding-left: 12px;
+  color: var(--quiet);
+  font-size: 0.93em;
+}
+.quoted .name {
+  font-weight: 600;
+}
+.comment-head {
+  color: var(--accent);
+  font-weight: 600;
+}
 .code-block {
   background-color: var(--card);
   border-radius: 10px;

@@ -9,6 +9,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use omoi_core::copy::Image;
 use omoi_core::entry::{Job, Phase};
+use omoi_core::note::{self, Feedback, FeedbackQuote};
 use omoi_core::rows::Row;
 use omoi_core::step::{Kind, Step};
 use omoi_core::tally::Tally;
@@ -149,29 +150,110 @@ pub fn prompt_view(text: &str, images: usize, pictures: &[Image], waiting: bool,
 	} else if images > 0 {
 		card.append(&line_label(&if images == 1 { "1 picture".to_owned() } else { format!("{images} pictures") }, &["faint", "small"]));
 	}
-	let is_long = text.chars().count() > 700 || text.matches('\n').count() > 14;
-	if !text.is_empty() {
-		let body = markdown::view(&if is_long { start_of(text, 520, 12) } else { text.to_owned() }, &["reading"]);
-		card.append(&body);
-		if is_long {
-			let more = gtk::Button::builder().label("Show all").css_classes(["flat", "accent"]).halign(gtk::Align::Start).build();
-			let text = text.to_owned();
-			// The button is in the card: it holds the card and what it shows weakly, or the card would never go.
-			let (holder, shown) = (card.downgrade(), body.downgrade());
-			let context = context.clone();
-			more.connect_clicked(move |button| {
-				let (Some(holder), Some(shown)) = (holder.upgrade(), shown.upgrade()) else { return };
-				let whole = markdown::view(&text, &["reading"]);
-				holder.insert_child_after(&whole, Some(&shown));
-				holder.remove(&shown);
-				noted(whole.upcast_ref(), "my message", &context);
-				button.set_visible(false);
-			});
-			card.append(&more);
-		}
+	if let Some(feedback) = note::read(text) {
+		card.append(&feedback_view(&feedback, context));
+	} else if !text.is_empty() {
+		card.append(&prompt_text(text, context));
 	}
 	noted(card.upcast_ref(), "my message", context);
 	card.upcast()
+}
+
+/// The user's words; of long ones the start, until they are opened.
+fn prompt_text(text: &str, context: &RowContext) -> gtk::Box {
+	if text.chars().count() <= 700 && text.matches('\n').count() <= 14 {
+		return markdown::view(text, &["reading"]);
+	}
+	let (text, context) = (text.to_owned(), context.clone());
+	opening(move |is_open| {
+		let shown = if is_open { markdown::view(&text, &["reading"]) } else { markdown::view(&start_of(&text, 520, 12), &["reading"]) };
+		if is_open {
+			noted(shown.upcast_ref(), "my message", &context);
+		}
+		shown
+	})
+}
+
+/// What `make` shows closed, and under it the button that shows all of it.
+fn opening(make: impl Fn(bool) -> gtk::Box + 'static) -> gtk::Box {
+	let holder = gtk::Box::new(gtk::Orientation::Vertical, 8);
+	holder.append(&make(false));
+	let more = gtk::Button::builder().label("Show all").css_classes(["flat", "accent"]).halign(gtk::Align::Start).build();
+	// The button is in the holder: it holds it weakly, or the holder would never go.
+	let weak = holder.downgrade();
+	more.connect_clicked(move |button| {
+		let Some(holder) = weak.upgrade() else { return };
+		if let Some(shown) = holder.first_child() {
+			holder.remove(&shown);
+		}
+		holder.prepend(&make(true));
+		button.set_visible(false);
+	});
+	holder.append(&more);
+	holder
+}
+
+/// A message of comments as what it says: each comment in the user's words, below the words it is on.
+fn feedback_view(feedback: &Feedback, context: &RowContext) -> gtk::Box {
+	// Comments on the agent's last answer need not say so.
+	let named = |source: &Option<String>| source.clone().filter(|source| source != "your reply");
+	let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
+	let count = feedback.comments.len();
+	let what = if count == 1 { "Comment".to_owned() } else { format!("{count} comments") };
+	let on = named(&feedback.source).map_or_else(String::new, |source| format!(" on {source}"));
+	column.append(&line_label(&format!("{what}{on}"), &["comment-head", "small"]));
+	for comment in &feedback.comments {
+		let one = gtk::Box::new(gtk::Orientation::Vertical, 8);
+		if let Some(source) = named(&comment.source) {
+			one.append(&line_label(&format!("On {source}"), &["quiet", "small"]));
+		}
+		if !comment.quote.is_empty() {
+			one.append(&quoted_words(&comment.quote));
+		}
+		one.append(&prompt_text(&comment.text, context));
+		column.append(&one);
+	}
+	column
+}
+
+/// The words a comment is on, quiet beside a bar: their start, until they are opened.
+fn quoted_words(quote: &[FeedbackQuote]) -> gtk::Box {
+	let parts = |quote: &[FeedbackQuote]| {
+		let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+		for part in quote {
+			match part {
+				FeedbackQuote::Words(words) => column.append(&quoted_label(words)),
+				FeedbackQuote::Table(rows) => {
+					let grid = gtk::Grid::builder().column_spacing(18).row_spacing(5).halign(gtk::Align::Start).build();
+					for (y, row) in rows.iter().enumerate() {
+						for (x, cell) in row.iter().enumerate() {
+							let label = quoted_label(cell);
+							// A first line with no name of its own holds the names of the columns.
+							if x == 0 || y == 0 && row[0].is_empty() {
+								label.add_css_class("name");
+							}
+							grid.attach(&label, x as i32, y as i32, 1, 1);
+						}
+					}
+					column.append(&grid);
+				}
+			}
+		}
+		column
+	};
+	let view = match note::quote_start(quote, 6) {
+		None => parts(quote),
+		Some(start) => {
+			let quote = quote.to_vec();
+			opening(move |is_open| parts(if is_open { &quote } else { &start }))
+		}
+	};
+	view.add_css_class("quoted");
+	view
+}
+
+fn quoted_label(words: &str) -> gtk::Label {
+	gtk::Label::builder().label(words).xalign(0.0).yalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build()
 }
 
 fn said(text: &str, context: &RowContext) -> gtk::Widget {
