@@ -485,6 +485,10 @@ export const stateDefs = {
 				"Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.",
 			),
 			"mode?": "AgentMode",
+			"problem?": doc(
+				"string",
+				"Of another agent's session: why its program does not run now, nor take a message; absent while it does.",
+			),
 		},
 		"What a phone shows of a session around its transcript; a field without a value is absent.",
 	),

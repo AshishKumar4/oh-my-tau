@@ -905,6 +905,8 @@ export interface FollowStatus {
 	/** Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none. */
 	can?: string[];
 	mode?: AgentMode;
+	/** Of another agent's session: why its program does not run now, nor take a message; absent while it does. */
+	problem?: string;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */

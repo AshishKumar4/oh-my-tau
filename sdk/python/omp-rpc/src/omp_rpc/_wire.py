@@ -1104,6 +1104,8 @@ class FollowStatus:
     can: tuple[str, ...] | None = None
     """Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none."""
     mode: AgentMode | None = None
+    problem: str | None = None
+    """Of another agent's session: why its program does not run now, nor take a message; absent while it does."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2998,6 +3000,7 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         asking=optional(payload, "asking", decode_bool, path),
         can=optional(payload, "can", array(decode_str), path),
         mode=optional(payload, "mode", parse_agent_mode, path),
+        problem=optional(payload, "problem", decode_str, path),
     )
 
 

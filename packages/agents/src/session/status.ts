@@ -26,6 +26,8 @@ export interface StatusFacts {
 	readonly steering: readonly string[];
 	readonly followUp: readonly string[];
 	readonly todos: readonly TodoPhase[];
+	/** Why the program does not run now; undefined while it does. */
+	readonly problem: string | undefined;
 }
 
 export function sessionStatus(facts: StatusFacts): RpcFollowStatus {
@@ -49,6 +51,8 @@ export function sessionStatus(facts: StatusFacts): RpcFollowStatus {
 		todos: facts.todos.length > 0 ? [...facts.todos] : undefined,
 		can: controls(facts.capabilities),
 		mode: { ...settings.mode },
+		// Told undefined while the program runs, so that a client following it hears the reason gone.
+		problem: facts.problem,
 	};
 }
 

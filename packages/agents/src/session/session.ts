@@ -353,6 +353,7 @@ export class Session implements FollowedSession {
 			steering: this.#delivery.labels("steering"),
 			followUp: this.#delivery.labels("followUp"),
 			todos: this.#todos,
+			problem: this.#problem,
 		});
 	}
 
@@ -535,6 +536,7 @@ export class Session implements FollowedSession {
 		this.#program = program;
 		this.#capabilities = program.capabilities;
 		this.#problem = undefined;
+		this.#statusChanged();
 		this.#opened = opened;
 		this.#turns.renewLater();
 		const isNew = opened.id !== this.#conversation;

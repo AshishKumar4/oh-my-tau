@@ -4029,6 +4029,10 @@
 				},
 				"mode": {
 					"$ref": "#/$defs/AgentMode"
+				},
+				"problem": {
+					"type": "string",
+					"description": "Of another agent's session: why its program does not run now, nor take a message; absent while it does."
 				}
 			},
 			"description": "What a phone shows of a session around its transcript; a field without a value is absent."
