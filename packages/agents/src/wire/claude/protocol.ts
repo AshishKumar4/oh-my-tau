@@ -286,7 +286,8 @@ export const permissionRequest = type({
 export type ClaudePermissionRequest = typeof permissionRequest.infer;
 
 export type ClaudePermissionResult =
-	| { behavior: "allow"; updatedInput?: Record<string, unknown> }
+	/** `updatedPermissions`: rules to keep, as Claude suggested them with the request. */
+	| { behavior: "allow"; updatedInput?: Record<string, unknown>; updatedPermissions?: unknown[] }
 	| { behavior: "deny"; message: string; interrupt?: boolean };
 
 /** An MCP server of Claude's asks the user for input. */
@@ -339,6 +340,10 @@ export const rewindFilesResponse = type({
 export type ClaudeRewindResult = typeof rewindFilesResponse.infer;
 
 export const setPermissionModeResponse = type({ "mode?": "string" });
+
+/** Older Claude Codes answer an interrupt with nothing; newer ones tell the messages it cancelled or kept queued. */
+export const interruptResponse = type({ "still_queued?": "string[]", "cancelled?": "string[]" });
+export type ClaudeInterruptResult = typeof interruptResponse.infer;
 
 export type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max";
 /** Claude Code's permission modes; `default` asks as Claude's rules say. */
