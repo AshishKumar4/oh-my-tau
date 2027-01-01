@@ -1,4 +1,4 @@
-//! All that is new, in one small panel: a session of omp or a terminal of its own, in any folder of a computer. The
+//! All that is new, in one small panel: a session of an agent or a terminal of its own, in any folder of a computer. The
 //! folders used most stand first, as their sessions are named: a click or Ctrl+1 to Ctrl+9 starts a session there, with
 //! Alt it goes on with the last conversation there. The folder begins with that of what is open; under it stand the
 //! recent folders, or the computer's own as one types. Enter starts.
@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
-use omoi_core::hub::{Folders, RecentWork, Request};
+use omoi_core::hub::{AgentOffer, Folders, RecentWork, Request};
 use omoi_core::list::shortened;
 use omoi_core::recent::{self, Recent};
 
@@ -36,6 +36,8 @@ pub struct Start {
 	pub kind: Kind,
 	pub cwd: String,
 	pub session_id: Option<String>,
+	/// The agent of a new session; none for Omoi Agent.
+	pub agent: Option<String>,
 }
 
 pub struct Asked {
@@ -64,6 +66,11 @@ struct Panel {
 	quick: adw::PreferencesGroup,
 	tiles: gtk::FlowBox,
 	starts: RefCell<Vec<recent::Start>>,
+	/// Omoi Agent and those the computer offers beside it, and the one chosen.
+	agents: adw::PreferencesGroup,
+	agent_chips: gtk::FlowBox,
+	offers: RefCell<Vec<AgentOffer>>,
+	agent: RefCell<Option<AgentOffer>>,
 	/// The user changed the folder: the computer's folders for it show, not the recent ones.
 	is_typed: Cell<bool>,
 	folders: adw::PreferencesGroup,
@@ -83,6 +90,10 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 	let tiles = gtk::FlowBox::builder().min_children_per_line(2).max_children_per_line(3).homogeneous(true).selection_mode(gtk::SelectionMode::None).column_spacing(8).row_spacing(8).build();
 	quick.add(&tiles);
 	page.add(&quick);
+	let agents = adw::PreferencesGroup::builder().visible(false).build();
+	let agent_chips = gtk::FlowBox::builder().min_children_per_line(3).max_children_per_line(6).selection_mode(gtk::SelectionMode::None).column_spacing(6).row_spacing(6).build();
+	agents.add(&agent_chips);
+	page.add(&agents);
 	let place = adw::PreferencesGroup::new();
 	let chooser = adw::ComboRow::builder().title("Computer").build();
 	let names: Vec<String> = computers.iter().map(|computer| computer.name()).collect();
@@ -100,7 +111,7 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 	page.add(&saved);
 
 	let kinds = adw::ToggleGroup::new();
-	kinds.add(adw::Toggle::builder().name(Kind::Session.name()).label("Session").icon_name("starred-symbolic").tooltip("omp works in the folder").build());
+	kinds.add(adw::Toggle::builder().name(Kind::Session.name()).label("Session").icon_name("starred-symbolic").tooltip("An agent works in the folder").build());
 	kinds.add(adw::Toggle::builder().name(Kind::Terminal.name()).label("Terminal").icon_name("utilities-terminal-symbolic").tooltip("A shell in tmux, in the folder").build());
 	kinds.set_active_name(Some(kind.name()));
 	let go = gtk::Button::builder().label("Start").css_classes(["suggested-action"]).build();
@@ -121,6 +132,10 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 		quick,
 		tiles,
 		starts: RefCell::default(),
+		agents,
+		agent_chips,
+		offers: RefCell::default(),
+		agent: RefCell::default(),
 		is_typed: Cell::new(false),
 		folders,
 		saved,
@@ -132,12 +147,14 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 	});
 	panel.show_folder(folder.as_deref());
 	panel.ask_recent();
+	panel.ask_agents();
 
 	let weak = Rc::downgrade(&panel);
 	kinds.connect_active_name_notify(move |kinds| {
 		let Some(panel) = weak.upgrade() else { return };
 		panel.kind.set(if kinds.active_name().is_some_and(|name| name == Kind::Terminal.name()) { Kind::Terminal } else { Kind::Session });
 		panel.show_quick();
+		panel.show_agents();
 		panel.show_saved();
 		panel.path.grab_focus();
 	});
@@ -148,11 +165,15 @@ pub fn present(parent: &impl IsA<gtk::Widget>, asked: Asked, start: impl Fn(Star
 		// Nothing of the computer chosen before stays to start on this one, also when this one does not answer.
 		panel.recent.take();
 		panel.starts.take();
+		panel.offers.take();
+		panel.agent.take();
+		panel.show_agents();
 		panel.show_folder(None);
 		panel.show_quick();
 		panel.show_recent();
 		panel.show_saved();
 		panel.ask_recent();
+		panel.ask_agents();
 	});
 	let weak = Rc::downgrade(&panel);
 	path.connect_changed(move |_| {
@@ -268,6 +289,55 @@ impl Panel {
 		});
 	}
 
+	fn ask_agents(self: &Rc<Self>) {
+		let computer = self.computer();
+		if !computer.has("agents") {
+			return;
+		}
+		let call = computer.ask::<Vec<AgentOffer>>(&Request::Agents);
+		let weak = Rc::downgrade(self);
+		glib::spawn_future_local(async move {
+			let answer = call.await;
+			let Some(panel) = weak.upgrade().filter(|panel| Rc::ptr_eq(&panel.computer(), &computer)) else { return };
+			match answer {
+				Ok(offers) => *panel.offers.borrow_mut() = offers,
+				Err(failure) => panel.agents.set_description(Some(&escape(&failure.to_string()))),
+			}
+			panel.show_agents();
+		});
+	}
+
+	/// Which agent a new session runs. One that cannot start says why, where it is chosen.
+	fn show_agents(self: &Rc<Self>) {
+		self.agent_chips.remove_all();
+		let offers = self.offers.borrow();
+		self.agents.set_visible(self.kind.get() == Kind::Session && !offers.is_empty());
+		let omoi = gtk::ToggleButton::builder().label("Omoi Agent").active(self.agent.borrow().is_none()).css_classes(["agent-chip"]).build();
+		self.agent_chips.append(&omoi);
+		self.on_agent(&omoi, None);
+		for offer in offers.iter() {
+			let inside = gtk::Box::builder().spacing(6).halign(gtk::Align::Center).build();
+			inside.append(&crate::sidebar::agent_sign(&offer.id));
+			inside.append(&gtk::Label::new(Some(&offer.name)));
+			let chip = gtk::ToggleButton::builder().child(&inside).group(&omoi).active(self.agent.borrow().as_ref() == Some(offer)).css_classes(["agent-chip"]).build();
+			if offer.problem.is_some() {
+				chip.add_css_class("dim-label");
+			}
+			self.agent_chips.append(&chip);
+			self.on_agent(&chip, Some(offer.clone()));
+		}
+	}
+
+	fn on_agent(self: &Rc<Self>, chip: &gtk::ToggleButton, offer: Option<AgentOffer>) {
+		let weak = Rc::downgrade(self);
+		chip.connect_toggled(move |chip| {
+			let Some(panel) = weak.upgrade().filter(|_| chip.is_active()) else { return };
+			panel.agents.set_description(offer.as_ref().and_then(|offer| offer.problem.as_deref()).map(escape).as_deref());
+			panel.agent.replace(offer.clone());
+			panel.path.grab_focus();
+		});
+	}
+
 	fn clear(&self, group: &adw::PreferencesGroup) {
 		self.rows.borrow_mut().retain(|(shown, row)| {
 			if shown == group {
@@ -371,7 +441,10 @@ impl Panel {
 		self.saved.set_visible(!saved.is_empty());
 		for conversation in saved {
 			let row = adw::ActionRow::builder().title(escape(&conversation.title)).subtitle(escape(&self.short(&conversation.cwd))).activatable(true).build();
-			row.add_prefix(&gtk::Image::from_icon_name("document-open-recent-symbolic"));
+			match &conversation.agent {
+				Some(agent) => row.add_prefix(&crate::sidebar::agent_sign(agent)),
+				None => row.add_prefix(&gtk::Image::from_icon_name("document-open-recent-symbolic")),
+			}
 			let weak = Rc::downgrade(self);
 			row.connect_activated(move |_| {
 				if let Some(panel) = weak.upgrade() {
@@ -416,11 +489,16 @@ impl Panel {
 		}
 	}
 
+	/// A new session or terminal, or a conversation to go on with, whose agent the computer knows.
 	fn start(&self, cwd: String, session_id: Option<String>) {
 		let kind = if session_id.is_some() { Kind::Session } else { self.kind.get() };
+		let chosen = self.agent.borrow().clone().filter(|_| kind == Kind::Session && session_id.is_none());
+		if chosen.as_ref().is_some_and(|offer| offer.problem.is_some()) {
+			return;
+		}
 		if let Some(dialog) = self.dialog.upgrade() {
 			dialog.close();
 		}
-		(self.start)(Start { computer: self.computer(), kind, cwd, session_id });
+		(self.start)(Start { computer: self.computer(), kind, cwd, session_id, agent: chosen.map(|offer| offer.id) });
 	}
 }

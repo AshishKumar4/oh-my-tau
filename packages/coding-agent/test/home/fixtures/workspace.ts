@@ -56,7 +56,7 @@ async function call(): Promise<unknown> {
 			return Object.fromEntries(await processTerminals(args.map(Number)));
 		case "session": {
 			const { startSession } = await import("../../../src/remote/pc");
-			return startSession(args[0]!, args[1]);
+			return startSession(args[0]!, { sessionId: args[1] });
 		}
 	}
 	throw new Error(`unknown call ${op}`);

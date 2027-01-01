@@ -109,6 +109,28 @@ list.entries > row.open {
   color: var(--hue);
   background-color: color-mix(in srgb, var(--hue) 26%, transparent);
 }
+/* The sign of another agent than Omoi Agent: beside its name, or in the corner of its session's tile. */
+.agent-sign {
+  min-width: 15px;
+  min-height: 15px;
+  border-radius: 99px;
+  font-weight: 800;
+  font-size: 0.72em;
+  color: var(--hue);
+  background-color: var(--card);
+  border: 1px solid color-mix(in srgb, var(--hue) 50%, transparent);
+}
+.agent-sign.corner {
+  min-width: 11px;
+  min-height: 11px;
+  font-size: 0.55em;
+  margin: 0 -4px -4px 0;
+}
+.agent-chip {
+  border-radius: 99px;
+  padding: 3px 10px;
+  font-weight: 600;
+}
 .tile.big {
   min-width: 30px;
   min-height: 30px;
