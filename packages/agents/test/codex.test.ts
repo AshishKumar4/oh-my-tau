@@ -68,6 +68,17 @@ describe("a Codex session", () => {
 	it("steers the running turn with the user's words and answers Codex's questions", async () => {
 		const running = await codexSession({ mode: { approval: "yolo", plan: false } });
 		const { client } = running;
+		// Codex's tries to reach its model: one line of the status that goes away, not a notice each.
+		await client.call({ type: "prompt", message: "flaky", submission: "m0" });
+		const retried = (attempt: number) => (frame: Record<string, unknown>) =>
+			frame.type === "status" && isRecord(frame.status) && isRecord(frame.status.retry) && frame.status.retry.attempt === attempt;
+		const first = await client.next(retried(1));
+		const second = await client.next(retried(2));
+		expect(isRecord(first.status) && first.status.retry).toMatchObject({ of: 5, error: "Reconnecting... 1/5" });
+		expect(isRecord(second.status) && second.status.retry).toMatchObject({ of: 5, error: "Reconnecting... 2/5" });
+		await client.next(frame => frame.type === "status" && isRecord(frame.status) && frame.status.retry === null);
+		await client.next(liveEnd);
+		expect(client.frames.some(frame => frame.type === "notice")).toBe(false);
 		await client.call({ type: "prompt", message: "wait", submission: "m1" });
 		await client.next(frame => frame.type === "live" && frame.text === "Waiti");
 		await client.call({ type: "steer", message: "go left", submission: "m2" });
@@ -83,6 +94,8 @@ describe("a Codex session", () => {
 		expect(steer).toHaveLength(1);
 		expect(steer[0]).toMatchObject({ clientUserMessageId: "m2" });
 		expect(running.messages().filter(message => message.role !== "toolResult")).toEqual([
+			{ role: "user", text: "flaky", submission: "m0" },
+			{ role: "assistant", text: "Back again.", stopReason: "stop" },
 			{ role: "user", text: "wait", submission: "m1" },
 			{ role: "assistant", text: "Waiting.", stopReason: "stop" },
 			{ role: "user", text: "go left", submission: "m2" },
@@ -94,8 +107,11 @@ describe("a Codex session", () => {
 
 	it("goes on with its thread after the session process starts again, and tells a reached limit", async () => {
 		const first = await codexSession();
-		await first.client.call({ type: "prompt", message: "hello", submission: "m1" });
+		// A turn that ends before Codex answers its start, then the next one.
+		await first.client.call({ type: "prompt", message: "fast", submission: "m0" });
 		await first.client.next(liveEnd);
+		await first.client.call({ type: "prompt", message: "hello", submission: "m1" });
+		await first.client.next(entry => entry.type === "entry" && JSON.stringify(entry.entry).includes("Done: hello"));
 		const thread = first.session.conversation;
 		const file = first.session.sessionManager.getSessionFile();
 		if (!file) throw new Error("The session keeps no file");
@@ -113,7 +129,13 @@ describe("a Codex session", () => {
 
 		const log = await second.log();
 		expect(requestsOf(log, "thread/resume").map(params => params.threadId)).toEqual([thread]);
-		expect(requestsOf(log, "turn/start").map(params => params.clientUserMessageId)).toEqual(["m1", "m2"]);
+		expect(requestsOf(log, "turn/start").map(params => params.clientUserMessageId)).toEqual(["m0", "m1", "m2"]);
+		expect(second.messages().filter(message => message.role === "user")).toEqual([
+			{ role: "user", text: "fast", submission: "m0" },
+			{ role: "user", text: "hello", submission: "m1" },
+			{ role: "user", text: "limit", submission: "m2" },
+		]);
+		// The reason stays in the chat, as a step of its own.
 		expect(second.messages().at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
 	});
 
@@ -146,7 +168,7 @@ describe("a Codex session", () => {
 			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.details] : []));
 		expect(details).toContainEqual({ perFileResults: [{ path: "a.txt", diff: "@@ -1 +1 @@\n-old\n+new" }] });
 		const status = running.session.status();
-		expect(status.can).toEqual(["compact", "fork", "plan", "approval"]);
+		expect(status.can).toEqual(["compact", "fork", "mode"]);
 	});
 
 	it("shows Codex's own agents as subagents, and its plan as todos", async () => {

@@ -19,23 +19,6 @@ export interface AgentSessionState extends MeshPeer {
 	problem?: string;
 }
 
-/** The controls an agent's session answers beside prompting; the apps offer only these. */
-export type AgentSessionControl = "compact" | "fork" | "steer_subagent" | "cancel_subagent" | "plan" | "approval";
-
-/** How an agent's session lets its agent work: `yolo` allows all, `ask` puts each permission to the user. */
-export interface AgentSessionMode {
-	approval: "yolo" | "ask";
-	plan: boolean;
-}
-
-/** What the status of an agent's session tells beside an omp session's. */
-export interface AgentSessionStatus {
-	can: AgentSessionControl[];
-	mode: AgentSessionMode;
-	/** As {@link AgentSessionState.problem}. */
-	problem?: string;
-}
-
 const transcriptsDir = (): string => path.join(getBaseConfigRoot(), "agents");
 
 /** Root of the transcripts of `agent`, one directory per project, as Omoi Agent keeps its own. */

@@ -67,8 +67,6 @@ export class Steps {
 	readonly #held = new Map<AssistantMessage, ToolResultMessage[]>();
 	/** What was spent before the next step begins. */
 	#spent: { use: TokenUse; cost: number } | undefined;
-	/** A step of the running turn was written. */
-	#wrote = false;
 
 	constructor(sink: StepSink, origin: () => StepOrigin) {
 		this.#sink = sink;
@@ -160,7 +158,6 @@ export class Steps {
 		if (end.reason === "error") step.errorMessage = end.message;
 		this.#sink.streaming(null);
 		this.#sink.append(step);
-		this.#wrote = true;
 		const held = this.#held.get(step) ?? [];
 		this.#held.delete(step);
 		for (const result of held) this.#sink.append(result);
@@ -171,15 +168,14 @@ export class Steps {
 	 * so no call of the transcript stands without a result.
 	 */
 	end(end: StepEnd): void {
-		// A turn that failed before it wrote anything still shows why.
-		if (end.reason === "error" && !this.#step && !this.#wrote) this.#open();
+		// A failed turn shows why in the chat, as a step of its own where none is being written.
+		if (end.reason === "error" && !this.#step) this.#open();
 		const unfinished = end.reason === "error" || end.reason === "aborted" ? "(interrupted before it finished)" : "";
 		for (const [call, running] of this.#running) {
 			const shown = running.output ? `${running.output}\n` : "";
 			this.toolEnd(call, { output: `${shown}${unfinished || "(no result)"}`, isError: true });
 		}
 		this.close(end);
-		this.#wrote = false;
 	}
 
 	#append(kind: "text" | "thinking", delta: string): void {

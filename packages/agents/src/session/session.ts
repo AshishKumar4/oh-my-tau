@@ -7,7 +7,6 @@ import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import type { RpcModelPickerResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type { RpcFollowAgent, RpcFollowStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import type { AgentSessionControl, AgentSessionStatus } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import type { FollowedSession } from "@oh-my-pi/pi-coding-agent/remote/follower";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
@@ -117,6 +116,8 @@ export class Session implements FollowedSession {
 	 */
 	#arrived: string[] = [];
 	#turn: { id: string | undefined } | undefined;
+	/** The try the program is at after it failed to reach its model; undefined while it is not retrying. */
+	#retrying: number | undefined;
 	#pumping = false;
 	/** The user stopped the agent: what waits goes with their next message. */
 	#held = false;
@@ -214,8 +215,8 @@ export class Session implements FollowedSession {
 		return { cost: this.#cost };
 	}
 
-	/** What a client shows of the session around its transcript, with what an agent's session tells beside. */
-	status(): RpcFollowStatus & AgentSessionStatus {
+	/** What a client shows of the session around its transcript. */
+	status(): RpcFollowStatus {
 		const model = this.#models.find(candidate => candidate.id === this.#settings.model);
 		const steering = this.#line.filter(item => item.kind === "steering").map(item => queueChipText(item.message));
 		const followUp = this.#line.filter(item => item.kind === "followUp").map(item => queueChipText(item.message));
@@ -241,19 +242,17 @@ export class Session implements FollowedSession {
 			todos: this.#todos.length > 0 ? this.#todos : undefined,
 			can: this.#controls(),
 			mode: { ...this.#settings.mode },
-			problem: this.#problem,
 		};
 	}
 
-	/** The controls this session answers, from what the program can do. */
-	#controls(): AgentSessionControl[] {
+	/** The controls this session answers beside prompting, from what the program can do: the apps offer only these. */
+	#controls(): string[] {
 		const can = this.#capabilities;
 		if (!can) return [];
-		const controls: [AgentSessionControl, boolean][] = [
+		const controls: [string, boolean][] = [
 			["compact", can.compact],
 			["fork", can.fork],
-			["plan", can.plan],
-			["approval", can.approvals],
+			["mode", can.plan || can.approvals],
 		];
 		return controls.flatMap(([control, offered]) => (offered ? [control] : []));
 	}
@@ -558,6 +557,11 @@ export class Session implements FollowedSession {
 	}
 
 	#handle(program: Agent, event: AgentEvent): void {
+		if (this.#retrying !== undefined && event.type !== "retry" && event.type !== "usage" && event.type !== "limits") {
+			// It reached its model again, or gave up: the turn goes on, or its end tells why.
+			this.#emit({ type: "auto_retry_end", success: event.type !== "turn_end", attempt: this.#retrying });
+			this.#retrying = undefined;
+		}
 		switch (event.type) {
 			case "turn_start":
 				if (!this.#turn) this.#turn = { id: event.turn };
@@ -671,6 +675,16 @@ export class Session implements FollowedSession {
 				return;
 			case "signed_out":
 				return this.#fault(event.message);
+			case "retry":
+				this.#retrying = event.attempt;
+				this.#emit({
+					type: "auto_retry_start",
+					attempt: event.attempt,
+					maxAttempts: event.of ?? event.attempt,
+					delayMs: 0,
+					errorMessage: event.message,
+				});
+				return;
 			case "notice":
 				this.#emit({ type: "notice", level: event.level, message: event.message });
 				return;

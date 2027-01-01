@@ -126,6 +126,10 @@ export class CodexAgent implements Agent {
 	#ended: string | undefined;
 	/** Inputs sent and not yet seen in the thread, by id. */
 	readonly #sent = new Map<string, Sent>();
+	/** Ids of inputs this client sent whose record in the thread is yet to come: that record is no one else's input. */
+	readonly #ours = new Set<string>();
+	/** The try Codex is at while it cannot reach its model. */
+	#retry = 0;
 	/** Items whose text or thinking came in parts: their completion tells nothing more. */
 	readonly #streamed = new Set<string>();
 	/** What each running call put out so far. */
@@ -379,6 +383,7 @@ export class CodexAgent implements Agent {
 		const sent: Sent = { kind, taken: Promise.withResolvers<boolean>() };
 		sent.taken.promise.catch(() => {});
 		this.#sent.set(input.id, sent);
+		this.#ours.add(input.id);
 		return sent;
 	}
 
@@ -464,8 +469,16 @@ export class CodexAgent implements Agent {
 			}
 			case "error": {
 				const decoded = errorEvent(params);
-				if (decoded instanceof type.errors) return;
-				if (decoded.willRetry) this.#emit({ type: "notice", level: "warning", message: `Codex retries: ${decoded.error.message}` });
+				if (decoded instanceof type.errors || !decoded.willRetry) return;
+				// Codex names its try only in its words: "Reconnecting... 3/5".
+				const counted = /\b(\d+)\s*\/\s*(\d+)\b/.exec(decoded.error.message);
+				this.#retry = counted ? Number(counted[1]) : this.#retry + 1;
+				this.#emit({
+					type: "retry",
+					attempt: this.#retry,
+					...(counted && { of: Number(counted[2]) }),
+					message: decoded.error.message,
+				});
 				return;
 			}
 			case "serverRequest/resolved": {
@@ -532,8 +545,10 @@ export class CodexAgent implements Agent {
 			case "userMessage": {
 				if (subagent !== undefined) return;
 				const id = item.clientId ?? undefined;
-				if (id !== undefined && this.#sent.has(id)) this.#took(id);
-				else if (!completed && (id === undefined || !this.#sent.has(id))) {
+				if (id !== undefined && this.#ours.has(id)) {
+					this.#took(id);
+					if (completed) this.#ours.delete(id);
+				} else if (!completed) {
 					// Typed in Codex's own window, on the same app-server.
 					this.#emit({ type: "user_message", text: inputText(item.content ?? []) });
 				}
@@ -637,6 +652,7 @@ export class CodexAgent implements Agent {
 		this.#asked.clear();
 		this.#turn = undefined;
 		this.#ended = turn.id;
+		this.#retry = 0;
 		this.#emit({ type: "turn_end", turn: turn.id, reason, error: error?.message });
 	}
 
