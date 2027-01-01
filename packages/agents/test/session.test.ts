@@ -538,6 +538,8 @@ describe("an agent's session", () => {
 		});
 		const form = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "form_fields");
 		client.send({ type: "extension_ui_response", id: form.id, data: { db: "SQLite", "db.other": "" } });
+		// The question is answered before the permission is asked: the answers come in that order.
+		await agent.answered(1);
 		agent.emit({ type: "permission", request: "p1", action: "command", title: "rm -rf build" });
 		const select = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "select");
 		client.send({ type: "extension_ui_response", id: select.id, value: "Allow for this session" });

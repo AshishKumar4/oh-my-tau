@@ -14,6 +14,7 @@ import type { Agent, AgentEvent, AgentMode } from "../src/agent";
 import type { AccountsInUse } from "../src/accounts/handover";
 import { SessionServer } from "../src/session/server";
 import { Session } from "../src/session/session";
+import type { SavedSource } from "../src/saved";
 import { StandIn, type StandInOptions, StandInStore } from "./stand-in";
 
 export type Frame = Record<string, unknown>;
@@ -153,6 +154,8 @@ export async function run(
 		accounts?: AccountsInUse;
 		/** The session reads back the stand-in program's conversations, as it does a program's files. */
 		reads?: boolean;
+		/** Where the program keeps its conversations, in place of the stand-in's. */
+		saved?: Pick<SavedSource, "history" | "cursor">;
 		/** The program's conversation the session goes on with, where the transcript names none. */
 		conversation?: string;
 	} = {},
@@ -187,6 +190,7 @@ export async function run(
 		dialogs: server,
 		accounts: options.accounts,
 		...(options.reads && { saved: store.source(!options.standIn?.keepsNoIds) }),
+		...(options.saved && { saved: options.saved }),
 		...(options.conversation !== undefined && { conversation: options.conversation }),
 		start: async (onEvent: (event: AgentEvent) => void) => {
 			const failure = options.failures?.shift();
