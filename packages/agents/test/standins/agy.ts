@@ -4,7 +4,8 @@
  * text, a command asked for, an edit with its diff, the plan, usage), `ask` (a form), `wait` (holds until cancelled or
  * steered), `limit` (agy's quota line), `signout`, `die` (ends before it tells anything), `hush` (ends the turn
  * saying nothing), anything else (one line of text). As it loads a conversation it tells each message again, a
- * picture or text a chunk, each with its message's id but with `--no-message-ids`.
+ * picture or text a chunk, each with its message's id but with `--no-message-ids`, and with `--between` something
+ * else after each picture.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -137,6 +138,12 @@ new AgentSideConnection(
 							content: { type: "image", data: "aGk=", mimeType: "image/png" },
 							...id,
 						});
+						// `--between`: something of its own between a message's chunks, as an agent may tell.
+						if (args.includes("--between"))
+							await tell(sessionId, {
+								sessionUpdate: "session_info_update",
+								title: "A stand-in's conversation",
+							});
 					}
 					await tell(sessionId, { sessionUpdate, content: { type: "text", text: said.text }, ...id });
 				}

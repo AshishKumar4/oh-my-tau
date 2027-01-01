@@ -187,4 +187,28 @@ describe("agents that speak ACP", () => {
 		expect(third.events.filter(event => event.type === "input")).toEqual([{ type: "input", id: "5" }]);
 		await third.agent.close();
 	});
+
+	it("keeps a message's chunks together, told again with its id, whatever the agent tells between them", async () => {
+		await using dir = await TempDir.create("@acp-programs-");
+		const bin = dir.join("bin");
+		await fs.mkdir(bin);
+		const acpFile = dir.join("agents", "acp.json");
+		const home = dir.join("home");
+		const command = [await acpStandin(bin, "between"), "--gemini-dir", home, "--between"];
+		await Bun.write(acpFile, JSON.stringify({ between: { name: "Between", command } }));
+		const places = { acpFile, env: { PATH: bin } };
+
+		const first = await started("between", dir.path(), places);
+		const { id } = await first.agent.open(undefined, ASK);
+		await first.agent.prompt({
+			id: "1",
+			text: "look",
+			images: [{ type: "image", data: "aGk=", mimeType: "image/png" }],
+		});
+		await first.turnEnd();
+		await first.agent.close();
+		const second = await started("between", dir.path(), places);
+		expect(await second.agent.open(id, ASK)).toMatchObject({ inputs: [{ text: "look", images: 1 }], inputsFrom: 0 });
+		await second.agent.close();
+	});
 });

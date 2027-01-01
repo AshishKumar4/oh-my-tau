@@ -199,7 +199,7 @@ class AcpAgent implements Agent {
 	readonly #replacements = new Map<number, { taken(): void; failed(): void }>();
 	/** The last chunk of the user's words told while a conversation loads, with its message's id where it has one;
 	 * undefined after anything else of a turn. */
-	#loadingLast: { id: string | undefined; text: boolean } | undefined;
+	#loadingLast: { id: string | undefined; text: boolean; parted?: true } | undefined;
 	/** The loading conversation told the user's words that might be one message or two. */
 	#loadingUnsure = false;
 	#capabilities: AgentCapabilities | undefined;
@@ -646,14 +646,16 @@ class AcpAgent implements Agent {
 	/**
 	 * While a conversation loads, the agent tells it again: the user's words and pictures are kept, for `inputs`, a
 	 * message as the agent sends it, its pictures then its words. Chunks that follow each other with nothing of the
-	 * agent between are one message, unless their ids tell two apart; more after a message's words, without ids to
-	 * tell, is more of it or another one: then nothing counts the inputs surely.
+	 * agent between are one message, unless their ids tell two apart; a chunk with the id of the message before is
+	 * more of it, whatever came between. More after a message's words, without ids to tell, is more of it or another
+	 * one: then nothing counts the inputs surely.
 	 */
 	#load(update: SessionUpdate): void {
 		const inputs = this.#loading;
 		if (!inputs) return;
 		if (update.sessionUpdate !== "user_message_chunk") {
-			this.#loadingLast = undefined;
+			// Something else between: chunks without ids part here; one that tells its message's id joins it still.
+			if (this.#loadingLast) this.#loadingLast = { ...this.#loadingLast, parted: true };
 			return;
 		}
 		const { content } = update;
@@ -661,8 +663,9 @@ class AcpAgent implements Agent {
 		const id = update.messageId ?? undefined;
 		const last = this.#loadingLast;
 		const told = last?.id !== undefined && id !== undefined;
-		if (last?.text && !told) this.#loadingUnsure = true;
-		const held = last !== undefined && (!told || last.id === id) ? inputs.at(-1) : undefined;
+		if (last?.text && !told && !last.parted) this.#loadingUnsure = true;
+		const same = told ? last?.id === id : last !== undefined && !last.parted;
+		const held = same ? inputs.at(-1) : undefined;
 		const next: HeldInput =
 			content.type === "text"
 				? { ...held, text: (held?.text ?? "") + content.text }
