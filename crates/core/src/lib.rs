@@ -6,6 +6,7 @@ pub mod calls;
 pub mod conversation;
 pub mod copy;
 pub mod drafts;
+pub mod echo;
 pub mod entry;
 pub mod files;
 pub mod highlight;
