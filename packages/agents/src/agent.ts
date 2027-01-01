@@ -101,11 +101,14 @@ export interface Agent {
 	 * on. Events of the conversation come from here on.
 	 */
 	open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation>;
-	/** Starts a turn with `input`. Resolves once the agent took it: `turn_start` came before. */
+	/**
+	 * Starts a turn with `input`. Resolves once the agent took it: `turn_start` and `input` came before. Rejects when it
+	 * did not take it.
+	 */
 	prompt(input: AgentInput): Promise<void>;
 	/**
-	 * Puts `input` into the running turn. True once the agent took it; false when no turn runs or the turn ends first,
-	 * and then the input was not taken. Only with {@link AgentCapabilities.steer}.
+	 * Puts `input` into the running turn. True once the agent took it (`input` came before); false when no turn runs
+	 * or the turn ends first, and then the input was not taken. Only with {@link AgentCapabilities.steer}.
 	 */
 	steer(input: AgentInput): Promise<boolean>;
 	/** Stops the running turn; its `turn_end` with `stopped` follows. Nothing when no turn runs. */
@@ -220,6 +223,8 @@ export type TurnEndReason =
 export type AgentEvent =
 	/** A turn began, the agent's id of it; a turn started in the agent's own window too. */
 	| { readonly type: "turn_start"; readonly turn: string }
+	/** The agent took the input of {@link Agent.prompt} or {@link Agent.steer} with this id: what follows comes after it. */
+	| { readonly type: "input"; readonly id: string }
 	/** Input the session did not send: typed in the agent's own window. */
 	| { readonly type: "user_message"; readonly text: string; readonly images?: readonly ImageContent[] }
 	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
