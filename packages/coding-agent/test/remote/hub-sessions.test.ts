@@ -5,7 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { daemonEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import { homeRows } from "@oh-my-pi/pi-natives";
-import { agentSessionEndpoint, forgetAgentSession, tellAgentSession } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
+import {
+	agentSessionEndpoint,
+	forgetAgentSession,
+	tellAgentSession,
+} from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { Hub, type HubSession } from "@oh-my-pi/pi-coding-agent/remote/hub";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -255,7 +259,9 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 
 		const { hub, frames, client } = startHub();
 		const listed = () =>
-			hub.sessions().map(({ agent, title, controllable, runningAgents }) => ({ agent, title, controllable, runningAgents }));
+			hub
+				.sessions()
+				.map(({ agent, title, controllable, runningAgents }) => ({ agent, title, controllable, runningAgents }));
 		await waitFor(() => (listed().some(({ controllable }) => controllable) ? true : undefined), "its socket", 5_000);
 		expect(listed().sort((a, b) => (a.agent === "codex" ? -1 : b.agent === "codex" ? 1 : 0))).toEqual([
 			{ agent: "codex", title: "Gamma", controllable: true, runningAgents: 2 },

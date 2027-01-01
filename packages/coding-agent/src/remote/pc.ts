@@ -1,5 +1,6 @@
 /** What a phone can do on this PC outside a session: start, resume and end sessions, settings, account holds. */
 import * as path from "node:path";
+import { knownAgent } from "@oh-my-pi/agents/known";
 import type { AggregatedStats, DashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
 import type { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
@@ -10,15 +11,23 @@ import {
 	isManualCredentialHoldScope,
 } from "@oh-my-pi/pi-ai/auth/types";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import "../config/all-settings";
 import { type AnySetting, all, lookup } from "../config/registry";
 import { SETTING_TABS, TAB_GROUPS } from "../config/settings-defs";
 import { Settings } from "../config/settings";
 import { tmuxWorkspace } from "../home/tmux";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
-import { listRecentProjects, listRecentSessions, sessionDisplayName } from "../session/session-listing";
+import {
+	listRecentProjects,
+	listRecentSessions,
+	type ProjectSummary,
+	type SessionInfo,
+	sessionDisplayName,
+} from "../session/session-listing";
 import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { resolveExecutablePath, resolveRestartCmd } from "../subprocess/worker-client";
+import { agentOfSaved, agentsWithTranscripts, agentTranscripts } from "./agent-sessions";
 import type { AgyAccounts } from "./agy";
 
 const REPORT_TIMEOUT_MS = 60_000;
@@ -204,43 +213,75 @@ export interface RecentWork {
 	 * conversation. Older services tell only `cwd` and `at`.
 	 */
 	projects: { cwd: string; at: number; uses: number; sessionId: string; title: string }[];
-	sessions: { sessionId: string; title: string; cwd: string; at: number }[];
+	/** `agent`: whose conversation it is; absent for Omoi Agent. */
+	sessions: { sessionId: string; agent?: string; title: string; cwd: string; at: number }[];
 }
 
-/** Where a new session can start, and what can be resumed. */
+/** Where a new session can start, and what can be resumed, of every agent. */
 export async function recentWork(): Promise<RecentWork> {
-	const [projects, sessions] = await Promise.all([
-		listRecentProjects(RECENT_LIMIT),
-		listRecentSessions({ limit: RECENT_LIMIT }),
-	]);
+	const roots = [
+		{ agent: undefined, sessionsRoot: getSessionsDir() },
+		...(await agentsWithTranscripts()).map(agent => ({ agent, sessionsRoot: agentTranscripts(agent) })),
+	];
+	const kept = await Promise.all(
+		roots.map(async ({ agent, sessionsRoot }) => {
+			const [projects, sessions] = await Promise.all([
+				listRecentProjects(RECENT_LIMIT, { sessionsRoot }),
+				listRecentSessions({ limit: RECENT_LIMIT, sessionsRoot }),
+			]);
+			return { projects, sessions: sessions.map(info => ({ agent, info })) };
+		}),
+	);
+	// A folder is one, whichever agents work in it.
+	const projects = new Map<string, Pick<ProjectSummary, "uses" | "latest">>();
+	for (const { cwd, uses, latest } of kept.flatMap(({ projects }) => projects)) {
+		const known = projects.get(cwd);
+		const newest = known && known.latest.modified > latest.modified ? known.latest : latest;
+		projects.set(cwd, { uses: uses + (known?.uses ?? 0), latest: newest });
+	}
+	const newestFirst = (a: SessionInfo, b: SessionInfo): number => b.modified.getTime() - a.modified.getTime();
 	return {
-		projects: projects.map(({ cwd, uses, latest }) => ({
-			cwd,
-			at: latest.modified.getTime(),
-			uses,
-			sessionId: latest.id,
-			title: sessionDisplayName(latest),
-		})),
-		sessions: sessions.map(info => ({
-			sessionId: info.id,
-			title: sessionDisplayName(info),
-			cwd: info.cwd,
-			at: info.modified.getTime(),
-		})),
+		projects: [...projects]
+			.sort(([, a], [, b]) => newestFirst(a.latest, b.latest))
+			.slice(0, RECENT_LIMIT)
+			.map(([cwd, { uses, latest }]) => ({
+				cwd,
+				at: latest.modified.getTime(),
+				uses,
+				sessionId: latest.id,
+				title: sessionDisplayName(latest),
+			})),
+		sessions: kept
+			.flatMap(({ sessions }) => sessions)
+			.sort((a, b) => newestFirst(a.info, b.info))
+			.slice(0, RECENT_LIMIT)
+			.map(({ agent, info }) => ({
+				sessionId: info.id,
+				agent,
+				title: sessionDisplayName(info),
+				cwd: info.cwd,
+				at: info.modified.getTime(),
+			})),
 	};
 }
 
 /**
- * Start a terminal session in `cwd`, or resume `sessionId` there: its pid, and its window in tmux, where it needs no
- * screen, outlives this service, and opens on the PC as Home opens any terminal.
+ * Start a session in `cwd`, of Omoi Agent or of `agent`, or resume `sessionId` there, with the agent whose it is: its
+ * pid, and its window in tmux, where it needs no screen, outlives this service, and opens on the PC as Home opens any
+ * terminal.
  */
 export async function startSession(
 	cwd: string,
 	{ sessionId, agent }: { sessionId?: string; agent?: string } = {},
 ): Promise<{ pid: number; window: string }> {
+	const other = sessionId ? await agentOfSaved(sessionId) : agent;
+	if (other) {
+		const program = await knownAgent(other).find();
+		if (!program.found) throw new Error(program.message);
+	}
 	// Named, since a launcher called `omoi` opens Home when it is given nothing. Another agent runs from the program of
 	// this service, whatever `omp` is beside it.
-	const session = agent ? [resolveExecutablePath(), "agent-session", agent] : [...resolveRestartCmd(), "launch"];
+	const session = other ? [resolveExecutablePath(), "agent-session", other] : [...resolveRestartCmd(), "launch"];
 	const { id, pid } = await tmuxWorkspace().start(cwd, [...session, ...(sessionId ? ["--resume", sessionId] : [])]);
 	return { pid, window: id };
 }

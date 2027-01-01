@@ -7,8 +7,8 @@
  *                                                    features named there
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
- *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
- *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
+ *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"agents"}               {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
+ *          {id, op:"answer", pid, response}          {id, op:"start", cwd, agent? | sessionId?} {id, op:"end", pid}
  *          {id, op:"folders", path}                  the folders that continue a path typed so far, to start in
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
  *                                                    {id, op:"unblock" | "use" | "signOut", provider, credentialId}
@@ -31,6 +31,7 @@ import { createConnection, type Socket } from "node:net";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { scheduler } from "node:timers/promises";
+import { agentOffers } from "@oh-my-pi/agents/known";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
 import { getLogsDir, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
@@ -83,7 +84,15 @@ import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise", "accounts", "replies"];
+const FEATURES: readonly string[] = [
+	"terminals",
+	"input-stream",
+	"folders",
+	"supervise",
+	"accounts",
+	"replies",
+	"agents",
+];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
 const FOLDERS_LIMIT = 200;
@@ -1576,6 +1585,8 @@ export class Hub {
 				return pc.statsSummary(typeof request.range === "string" ? request.range : undefined);
 			case "recent":
 				return pc.recentWork();
+			case "agents":
+				return agentOffers();
 			case "folders":
 				if (typeof request.path !== "string") throw new Error("Name a folder");
 				return { folders: (await foldersAt(request.path)).slice(0, FOLDERS_LIMIT) };
