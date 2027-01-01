@@ -18,6 +18,7 @@ import type {
 	TurnEndReason,
 } from "../agent";
 import { sessionPath } from "../diff";
+import { frameProblem } from "../wire/process";
 import { type PiClientEvent, PiClient } from "../wire/pi/client";
 import {
 	type PiEvent,
@@ -56,6 +57,8 @@ export interface RpcAgentSpec {
 	readonly forkCuts: "before" | "after";
 	/** Stops the run; the steers it had not taken yet come back: how many. */
 	stop(client: PiClient): Promise<number>;
+	/** Takes back the steers it holds and did not take in the turn that ended: the session keeps them. */
+	dropQueue(client: PiClient): Promise<void>;
 	/** Extra framing the agent speaks (omp's protocol 2). */
 	readonly framing?: "v2";
 	/** Models that reason take these efforts; the current model tells its own. */
@@ -134,7 +137,7 @@ export function decode<T>(
 ): T {
 	const decoded = schema(data);
 	if (decoded instanceof type.errors)
-		throw new Error(`The agent's ${what} did not read as expected: ${decoded.summary}`);
+		throw new Error(`The agent's ${what} did not read as expected: ${frameProblem(decoded)}`);
 	return decoded;
 }
 
@@ -160,6 +163,8 @@ class RpcAgent implements Agent {
 	#turn: Turn | undefined;
 	/** The user's messages the conversation holds: a turn is named by the number of its first. */
 	#typed = 0;
+	/** The numbers of the messages taken as steers: they belong to the turn before them. */
+	readonly #steered = new Set<number>();
 	/** Steers the agent took into its queue and has not told yet, oldest first. */
 	readonly #steers: { id: string; resolve(taken: boolean): void }[] = [];
 	readonly #asks = new Map<string, (reply: AgentReply) => void>();
@@ -229,6 +234,7 @@ class RpcAgent implements Agent {
 		const client = this.#run(conversation ? this.#spec.resume(conversation) : [], true);
 		this.#client = client;
 		this.#conversation = decode(piState, await client.request({ type: "get_state" }), "state").sessionId;
+		if (this.#spec.subagents) await client.request({ type: "set_subagent_subscription", level: "progress" });
 		return client;
 	}
 
@@ -262,18 +268,20 @@ class RpcAgent implements Agent {
 
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.close();
-		const client = await this.#launch(conversation, await this.#tokens());
+		await this.#launch(conversation, await this.#tokens());
 		await this.configure(settings);
-		await this.#onAccount(undefined);
-		if (this.#spec.subagents) await client.request({ type: "set_subagent_subscription", level: "progress" });
+		const client = await this.#onAccount(undefined);
 		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
 		this.#typed = held.messages.length;
+		this.#steered.clear();
 		const now = decode(piState, await client.request({ type: "get_state" }), "state");
 		return {
 			id: now.sessionId,
 			...(now.model && { model: `${now.model.provider}/${now.model.id}` }),
 			...(now.thinkingLevel && { effort: now.thinkingLevel }),
 			inputs: held.messages.map(message => ({ text: message.text })),
+			// The user's messages of the whole branch.
+			inputsFrom: 0,
 		};
 	}
 
@@ -304,8 +312,20 @@ class RpcAgent implements Agent {
 		const client = this.#open();
 		if (!this.#turn) return false;
 		const { promise, resolve } = Promise.withResolvers<boolean>();
-		await client.request({ type: "steer", message: input.text, ...(input.images && { images: [...input.images] }) });
-		this.#steers.push({ id: input.id, resolve });
+		// Known before the agent answers: the turn may end first, and then it answers no.
+		const steer = { id: input.id, resolve };
+		this.#steers.push(steer);
+		try {
+			await client.request({
+				type: "steer",
+				message: input.text,
+				...(input.images && { images: [...input.images] }),
+			});
+		} catch (error) {
+			const at = this.#steers.indexOf(steer);
+			if (at >= 0) this.#steers.splice(at, 1);
+			throw error;
+		}
 		return promise;
 	}
 
@@ -378,8 +398,8 @@ class RpcAgent implements Agent {
 		try {
 			const next = turn === undefined ? undefined : await this.#nextTurn(copy, turn);
 			if (!next) await copy.request({ type: "clone" });
-			else if (this.#spec.forkCuts === "before") await copy.request({ type: "fork", entryId: next });
-			else await copy.request({ type: "fork", entryId: await this.#entryBefore(copy, next) });
+			else if (this.#spec.forkCuts === "before") await copy.request({ type: "fork", entryId: next.entry });
+			else await copy.request({ type: "fork", entryId: await this.#entryBefore(copy, next.entry) });
 			return decode(piState, await copy.request({ type: "get_state" }), "state").sessionId;
 		} finally {
 			await copy.close();
@@ -390,15 +410,25 @@ class RpcAgent implements Agent {
 		if (!this.#spec.capabilities.rewind) throw new Error(`${this.#spec.name} cannot go back to a turn in place`);
 		const client = this.#open();
 		const next = await this.#nextTurn(client, turn);
+		if (!next) return;
 		// Going to a message of the user leaves the conversation where it was before it: at the end of `turn`.
-		if (next) await client.request({ type: "navigate_tree", entryId: next });
-		this.#typed = Number(turn);
+		await client.request({ type: "navigate_tree", entryId: next.entry });
+		this.#typed = next.number - 1;
+		for (const number of this.#steered) if (number > this.#typed) this.#steered.delete(number);
 	}
 
-	/** The entry of the user's message after the one that began `turn`; undefined when `turn` is the last. */
-	async #nextTurn(client: PiClient, turn: string): Promise<string | undefined> {
+	/**
+	 * The user's message that began the turn after `turn`, by its number and entry; undefined when `turn` is the last.
+	 * A message taken as a steer belongs to its turn. Which ones were is known while this agent runs; of a conversation
+	 * it went on with, each message before counts as a turn's.
+	 */
+	async #nextTurn(client: PiClient, turn: string): Promise<{ number: number; entry: string } | undefined> {
 		const held = decode(piForkMessages, await client.request({ type: this.#spec.userMessages }), "messages");
-		return held.messages[Number(turn)]?.entryId;
+		for (let number = Number(turn) + 1; number <= held.messages.length; number++) {
+			const message = held.messages[number - 1];
+			if (message && !this.#steered.has(number)) return { number, entry: message.entryId };
+		}
+		return undefined;
 	}
 
 	async #entryBefore(client: PiClient, entry: string): Promise<string> {
@@ -488,8 +518,7 @@ class RpcAgent implements Agent {
 				});
 				return;
 			case "exit": {
-				const error =
-					event.code === 0 ? undefined : event.stderr || `${this.#spec.name} exited with code ${event.code}`;
+				const error = event.code === 0 ? undefined : `${this.#spec.name} exited with code ${event.code}`;
 				this.#client = undefined;
 				if (this.#turn) this.#endTurn("failed", error ?? `${this.#spec.name} ended during the turn`);
 				for (const steer of this.#steers.splice(0)) steer.resolve(false);
@@ -527,6 +556,7 @@ class RpcAgent implements Agent {
 					const steer = this.#steers.shift();
 					if (!steer) return;
 					this.#typed++;
+					this.#steered.add(this.#typed);
 					this.#emit({ type: "input", id: steer.id });
 					steer.resolve(true);
 					return;
@@ -694,17 +724,25 @@ class RpcAgent implements Agent {
 
 	/** Ends the turn with what the conversation fills now; `reason` and `error` override what the replies told. */
 	async #settle(turn: Turn, reason: TurnEndReason | undefined, error: string | undefined): Promise<void> {
-		const stats = await this.#client?.request({ type: "get_session_stats" });
-		const context = stats === undefined ? undefined : piStats(stats);
-		const usage = context instanceof type.errors ? undefined : context?.contextUsage;
-		if (usage) {
-			this.#emit({
-				type: "usage",
-				...(usage.tokens != null && { contextTokens: usage.tokens }),
-				contextWindow: usage.contextWindow,
-			});
+		try {
+			const usage = decode(piStats, await this.#open().request({ type: "get_session_stats" }), "stats").contextUsage;
+			if (usage) {
+				this.#emit({
+					type: "usage",
+					...(usage.tokens != null && { contextTokens: usage.tokens }),
+					contextWindow: usage.contextWindow,
+				});
+			}
+		} finally {
+			// The turn ends whatever the stats did. Steers it did not take answer no, once the agent holds none of them.
+			const left = this.#steers.splice(0);
+			try {
+				if (left.length > 0 && this.#client) await this.#spec.dropQueue(this.#client);
+			} finally {
+				for (const steer of left) steer.resolve(false);
+				this.#endTurn(turn.stopping ? "stopped" : (turn.reason ?? reason ?? "done"), error ?? turn.error);
+			}
 		}
-		this.#endTurn(turn.stopping ? "stopped" : (turn.reason ?? reason ?? "done"), error ?? turn.error);
 	}
 
 	#endTurn(reason: TurnEndReason, error: string | undefined): void {

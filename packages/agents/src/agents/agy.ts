@@ -15,6 +15,7 @@ import { $which, getAntigravityCliDir } from "@oh-my-pi/pi-utils";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type { Agent, AgentStart, StartAgent } from "../agent";
 import { type FoundProgram, findProgram, type ProgramSpec } from "../wire/find";
+import { programEnvironment } from "../wire/process";
 import { type AcpTurnNotice, startAcpAgent } from "./acp";
 
 export const AGY_PROGRAM: ProgramSpec = {
@@ -65,7 +66,7 @@ export function agyAgent(start: AgentStart, program: string): Promise<Agent> {
 			kind: "agy",
 			name: "Antigravity CLI",
 			command: [program, "acp", "--gemini-dir", home],
-			env: agyLaunchEnv(home),
+			env: agyLaunchEnv(home, programEnvironment(start.cwd)),
 			tool: update => {
 				const { call } = nativeCall(update);
 				return { tool: call.name, args: call.arguments };

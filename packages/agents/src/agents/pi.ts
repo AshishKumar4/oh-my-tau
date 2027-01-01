@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentStart, AgentToolCall, StartAgent } from "../agent";
 import { findPi } from "../wire/pi/program";
+import { programEnvironment } from "../wire/process";
 import { decode, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
 
 const pathInput = type({ path: "string", "offset?": "number", "limit?": "number" });
@@ -60,14 +61,19 @@ function ompTool(name: string, args: Record<string, unknown>): AgentToolCall {
 	return { tool: name, args };
 }
 
-/** pi's own folder, which holds its sign-ins, settings and conversations. */
-function piAgentDir(): string {
-	return Bun.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+/** Where pi keeps its own things, and where its folders on Omoi Agent's tokens go. */
+export interface PiFolders {
+	/** pi's own folder: its sign-ins, settings and conversations. */
+	readonly own: string;
+	/** The folders pi runs in on Omoi Agent's accounts, one per process: `home-<pid>-…`. */
+	readonly homes: string;
 }
 
-/** Where the folders pi runs in on Omoi Agent's accounts live, one per process: `home-<pid>-…`. */
-function homesDir(): string {
-	return path.join(getAgentDir(), "agents", "pi");
+function piFolders(cwd: string): PiFolders {
+	return {
+		own: programEnvironment(cwd).PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent"),
+		homes: path.join(getAgentDir(), "agents", "pi"),
+	};
 }
 
 function isRunning(pid: number): boolean {
@@ -85,9 +91,7 @@ function isRunning(pid: number): boolean {
  * through links, but its sign-ins, which are the tokens as keys. pi sends a Claude OAuth token and a Codex access token
  * given as a key as it sends its own, and never renews a key: Omoi Agent does, between turns.
  */
-async function piOnTokens(tokens: ReadonlyMap<string, string>): Promise<RpcAccountRun> {
-	const own = piAgentDir();
-	const homes = homesDir();
+async function piOnTokens({ own, homes }: PiFolders, tokens: ReadonlyMap<string, string>): Promise<RpcAccountRun> {
 	await fs.mkdir(path.join(own, "sessions"), { recursive: true });
 	await fs.mkdir(homes, { recursive: true, mode: 0o700 });
 	// Folders of processes that are gone hold tokens no one uses.
@@ -107,7 +111,7 @@ async function piOnTokens(tokens: ReadonlyMap<string, string>): Promise<RpcAccou
 	return { env: { PI_CODING_AGENT_DIR: home }, close: () => fs.rm(home, { recursive: true, force: true }) };
 }
 
-export const PI: RpcAgentSpec = {
+const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	kind: "pi",
 	name: "pi",
 	capabilities: {
@@ -137,10 +141,13 @@ export const PI: RpcAgentSpec = {
 		await client.request({ type: "abort" });
 		return cleared.steering.length;
 	},
+	dropQueue: async client => {
+		await client.request({ type: "clear_queue" });
+	},
 	reasoningLevels: ["minimal", "low", "medium", "high"],
 	subagents: false,
-	accounts: { providers: ["anthropic", "openai-codex"], prepare: piOnTokens },
-};
+	accounts: { providers: ["anthropic", "openai-codex"], prepare: tokens => piOnTokens(folders, tokens) },
+});
 
 export const startPi: StartAgent = async start => {
 	const found = await findPi();
@@ -148,7 +155,7 @@ export const startPi: StartAgent = async start => {
 	return piAgent(start, found.path);
 };
 
-/** pi at `program`, found beforehand. */
-export function piAgent(start: AgentStart, program: string): Agent {
-	return rpcAgent(PI, start, program);
+/** pi at `program`, found beforehand; `folders` are pi's own and Omoi's for it. */
+export function piAgent(start: AgentStart, program: string, folders: PiFolders = piFolders(start.cwd)): Agent {
+	return rpcAgent(piSpec(folders), start, program);
 }
