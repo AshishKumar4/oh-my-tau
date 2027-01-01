@@ -35,7 +35,9 @@ import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { openLocalFileInEditor } from "../modes/local-file-editor";
 import { sessionModeRows } from "./helpers/session-modes";
 import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
+import { newestAnswer, PINS_TOKENS, renderPins } from "../session/pins";
 import { buildReground, parseRegroundRequest } from "../session/reground";
+import { localMinute } from "../session/time-window";
 import {
 	describeRedeemOutcome,
 	formatResetUsageAccountLine,
@@ -377,6 +379,11 @@ async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	}
 }
 
+/** The first line of a kept text, as the commands name it. */
+function keptLine(text: string): string {
+	return truncateToWidth(sanitizeText(text.trim().split("\n", 1)[0] ?? ""), 100);
+}
+
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "reground",
@@ -434,6 +441,62 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			);
 			await runtime.keepTurnOpenUntilIdle?.();
 			return commandConsumed({ agentInvoked: true });
+		},
+	},
+	{
+		name: "keep",
+		aliases: ["pin-message"],
+		icon: "pin",
+		description: "Pin a text, or the agent's last answer to you, word for word for this agent and all its subagents",
+		allowArgs: true,
+		inlineHint: "[text]",
+		handle: async (command, runtime) => {
+			const { session } = runtime;
+			const text = command.args.trim() || newestAnswer(session.sessionManager.getBranch());
+			if (!text) return usage("Nothing to keep: the agent has not answered you yet. Use /keep <text>.", runtime);
+			const pins = [...session.pins.filter(pin => pin.text !== text), { text, at: Date.now() }];
+			const tokens = session.agent.tokenizer.countTokens(renderPins(pins));
+			if (tokens > PINS_TOKENS) {
+				return usage(
+					`Too long to keep: with this, what is kept takes ${tokens.toLocaleString("en-US")} of at most ${PINS_TOKENS.toLocaleString("en-US")} tokens, and every agent carries it all the time. Keep the part that matters, or drop something (/kept).`,
+					runtime,
+				);
+			}
+			if (!session.setPins(pins)) return usage("Nothing can be kept: this session is not saved.", runtime);
+			await runtime.output(
+				`Kept: ${keptLine(text)}\nIt stays word for word through every compaction, here and in every subagent. /kept lists and drops.`,
+			);
+			return commandConsumed();
+		},
+	},
+	{
+		name: "kept",
+		icon: "pin",
+		description: "List what is kept in front of the agent, or drop it",
+		allowArgs: true,
+		inlineHint: "[drop <number> | drop all]",
+		handle: async (command, runtime) => {
+			const { session } = runtime;
+			const pins = session.pins;
+			const drop = /^drop\s+(all|\d+)$/i.exec(command.args.trim())?.[1]?.toLowerCase();
+			if (command.args.trim() && drop === undefined)
+				return usage("Usage: /kept [drop <number> | drop all]", runtime);
+			if (pins.length === 0) return usage("Nothing is kept. /keep <text> keeps a text.", runtime);
+			if (drop === undefined) {
+				const list = pins.map((pin, index) => `${index + 1}. ${localMinute(pin.at)}  ${keptLine(pin.text)}`);
+				await runtime.output(`${list.join("\n")}\n/kept drop <number> drops one.`);
+				return commandConsumed();
+			}
+			if (drop === "all") {
+				session.setPins([]);
+				await runtime.output("Dropped everything that was kept.");
+				return commandConsumed();
+			}
+			const dropped = pins[Number(drop) - 1];
+			if (!dropped) return usage(`There is no number ${drop} in what is kept.`, runtime);
+			session.setPins(pins.filter(pin => pin !== dropped));
+			await runtime.output(`Dropped: ${keptLine(dropped.text)}`);
+			return commandConsumed();
 		},
 	},
 	{

@@ -314,6 +314,33 @@ describe("/reground", () => {
 		expect(coldCount()).toBe(cold);
 	});
 
+	it("fits what agy reads of one prompt, so its newest messages and its instructions are never cut off", async () => {
+		const model = { ...OPUS, api: "antigravity-acp" } as const;
+		const manager = SessionManager.inMemory();
+		// Words of few tokens and many bytes: the token budget alone would let twice as many through.
+		conversation(
+			manager,
+			Array.from({ length: 200 }, (_, index) => ({
+				at: NOW - DAY + index * 60_000,
+				user: `REQUEST-${index}: ${"internationalization ".repeat(100)}`,
+				answer: "noted",
+			})),
+		);
+		const mock = createMockModel({ handler: { content: ["regrounded"] }, id: model.id, provider: model.provider });
+		const session = harness.create(model, {}, { sessionManager: manager, streamFn: mock.stream, convertToLlm });
+		await reground(session);
+		const message = mock.calls[0]?.context.messages.find(candidate =>
+			JSON.stringify(candidate).includes("<reground>"),
+		);
+		if (typeof message?.content === "string" || message?.content === undefined)
+			throw new Error("no reground was sent");
+		const text = message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
+		expect(Buffer.byteLength(text)).toBeLessThan(180_000);
+		expect(Buffer.byteLength(text)).toBeGreaterThan(130_000);
+		expect(text).toContain("REQUEST-199");
+		expect(text.trimEnd().endsWith("</reground>")).toBe(true);
+	});
+
 	it("refuses a focus longer than one message of the block may be, and sends nothing", async () => {
 		const manager = SessionManager.inMemory();
 		conversation(manager, [{ at: NOW - DAY, user: "RULE-ONE: never push to main", answer: "noted" }]);

@@ -109,6 +109,7 @@ export interface SessionSpec {
 	obfuscator?: SecretObfuscator;
 	extensionRunner?: ExtensionRunner;
 	agentKind?: "main" | "sub";
+	agentId?: string;
 	promptTemplates?: PromptTemplate[];
 }
 
@@ -121,6 +122,7 @@ export function useSnapcompactSessions() {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("fireworks", "test-key");
+		authStorage.keys.setRuntime("antigravity-cli", "test-key");
 		// Isolated settings: the process-global ones may hold the user's context windows.
 		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
 	});
@@ -145,6 +147,7 @@ export function useSnapcompactSessions() {
 				modelRegistry,
 				extensionRunner: spec.extensionRunner,
 				agentKind: spec.agentKind,
+				agentId: spec.agentId,
 				promptTemplates: spec.promptTemplates,
 				obfuscator: spec.obfuscator,
 			});
