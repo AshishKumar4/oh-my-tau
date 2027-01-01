@@ -388,9 +388,9 @@ export class Session implements FollowedSession {
 	#controls(): string[] {
 		const can = this.#capabilities;
 		if (!can) return [];
+		// A copy of the conversation is a new session the service starts (`--fork`), not a control of this one.
 		const controls: [string, boolean][] = [
 			["compact", can.compact],
-			["fork", can.fork],
 			["mode", can.plan || can.approvals],
 		];
 		return controls.flatMap(([control, offered]) => (offered ? [control] : []));
