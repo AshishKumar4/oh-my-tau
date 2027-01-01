@@ -589,6 +589,19 @@ describe("an agent's session", () => {
 		]);
 	});
 
+	it("can only be read from the moment its program, which cannot go on with a conversation, ends", async () => {
+		const running = await run({ standIn: { capabilities: { resume: false } } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Once", submission: "m1" });
+		await client.next(entryOf("m1"));
+		running.agent().end();
+		running.agent().exit();
+		await running.state(state => state.problem !== undefined);
+		const refused = await client.call({ type: "prompt", message: "Twice", submission: "m2" });
+		expect(refused.answer.success).toBe(false);
+		expect(running.agents).toHaveLength(1);
+	});
+
 	it("stays readable with the reason when its program cannot start, and starts it with the next message", async () => {
 		const running = await run({ failures: ["Stand-in is not installed"] });
 		const { client } = running;
