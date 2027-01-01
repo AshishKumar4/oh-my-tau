@@ -160,10 +160,11 @@ export interface Agent {
 	/** Compacts the conversation now; `compaction` events follow. Only with {@link AgentCapabilities.compact}. */
 	compact(): Promise<void>;
 	/**
-	 * A new conversation that holds this one up to `turn`, all of it without one; this agent stays on its own. Only
-	 * with {@link AgentCapabilities.fork}.
+	 * A new conversation holding `conversation` up to `turn`, else all its program finished of it. It need not be
+	 * open here, and a program that has it open elsewhere goes on undisturbed; this agent stays as it was. Only with
+	 * {@link AgentCapabilities.fork}.
 	 */
-	fork(turn: string | undefined): Promise<string>;
+	fork(conversation: string, turn?: string): Promise<string>;
 	/** Drops every turn after `turn`. Only with {@link AgentCapabilities.rewind}. */
 	rewind(turn: string): Promise<void>;
 	/** Stops the program. The conversation stays where the agent keeps it. */

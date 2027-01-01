@@ -11,14 +11,20 @@ export default class AgentSession extends Command {
 
 	static flags = {
 		resume: Flags.string({ description: "Go on with this saved session of the agent" }),
+		fork: Flags.string({ description: "Go on in a copy of this saved session of the agent, which stays as it is" }),
 	};
 
-	static examples = ["omp agent-session codex", "omp agent-session claude --resume <session id>"];
+	static examples = [
+		"omp agent-session codex",
+		"omp agent-session claude --resume <session id>",
+		"omp agent-session codex --fork <session id>",
+	];
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(AgentSession);
 		if (!args.agent) throw new Error("Name the agent: omp agent-session <agent>");
 		const { runAgentSession } = await import("@oh-my-pi/agents/session/run");
-		await runAgentSession({ agent: args.agent, resume: flags.resume });
+		if (flags.resume && flags.fork) throw new Error("Go on with a session or copy one, not both");
+		await runAgentSession({ agent: args.agent, resume: flags.resume, fork: flags.fork });
 	}
 }

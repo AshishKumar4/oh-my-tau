@@ -19,11 +19,14 @@ class SessionProcess {
 	readonly #child: Bun.Subprocess<"pipe", "pipe", "inherit">;
 	#wake = Promise.withResolvers<void>();
 
-	constructor(options: { file?: string; standIn?: StandInOptions & { slowOpen?: boolean; startFails?: boolean } } = {}) {
+	constructor(
+		options: { file?: string; fork?: string; standIn?: StandInOptions & { slowOpen?: boolean; startFails?: boolean } } = {},
+	) {
 		const config = {
 			cwd: home.join("project"),
 			sessionDir: home.join("sessions"),
 			file: options.file,
+			fork: options.fork,
 			endpoint: this.endpoint,
 			store: home.join("stand-in-store.json"),
 			standIn: options.standIn,
@@ -108,6 +111,15 @@ function written(file: string): { submission?: string; text: string }[] {
 			const text = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
 			return [{ ...(typeof message.submission === "string" && { submission: message.submission }), text }];
 		});
+}
+
+/** The numbers of the inputs each conversation of the stand-in program holds. */
+function savedConversations(): string[][] {
+	const saved: unknown = JSON.parse(fs.readFileSync(home.join("stand-in-store.json"), "utf8"));
+	if (!isRecord(saved) || !isRecord(saved.conversations)) return [];
+	return Object.values(saved.conversations).map(inputs =>
+		Array.isArray(inputs) ? inputs.flatMap(input => (isRecord(input) && typeof input.id === "string" ? [input.id] : [])) : [],
+	);
 }
 
 /** The numbers of the inputs the stand-in program ever took, in order. */
@@ -281,6 +293,36 @@ describe("a session process killed while a message is on its way", () => {
 		await again.next(brings("m3"));
 		expect(takenByProgram()).toEqual(["m1", "m3"]);
 		expect(written(file).filter(message => message.submission === "m3")).toHaveLength(1);
+	});
+
+	it("copies a conversation another process runs, as far as it got, and leaves that one as it goes", async () => {
+		const standIn = { capabilities: { fork: true } };
+		const first = new SessionProcess({ standIn });
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "Done one", submission: "m1" });
+		await client.next(entryOf("m1"));
+		await first.tell({ end: true });
+		await client.call({ type: "prompt", message: "Still running", submission: "m2" });
+		await client.next(entryOf("m2"));
+		const file = await first.file();
+
+		const copy = new SessionProcess({ fork: file, standIn });
+		const other = await copy.client();
+		const followed = await other.call({ type: "follow" });
+		expect(JSON.stringify(followed.answer)).toContain("Still running");
+		await other.call({ type: "prompt", message: "Only in the copy", submission: "m3" });
+		await other.next(brings("m3"));
+		expect(await copy.file()).not.toBe(file);
+
+		// The first goes on as it was, in its own conversation.
+		await first.tell({ end: true });
+		await client.call({ type: "prompt", message: "Only in the first", submission: "m4" });
+		await client.next(entryOf("m4"));
+		const conversations = savedConversations();
+		expect(conversations).toContainEqual(["m1", "m2", "m4"]);
+		expect(conversations).toContainEqual(["m1", "m2", "m3"]);
+		expect(written(file).map(message => message.submission)).toEqual(["m1", "m2", "m4"]);
 	});
 
 	it("takes a message two clients send at once only once, and keeps the change told last", async () => {

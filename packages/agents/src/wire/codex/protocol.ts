@@ -16,7 +16,7 @@ const userInput = type({ type: "string", "text?": "string", "url?": "string", "p
 /** An item of a thread, read for the inputs a turn holds. */
 const heldItem = type({ type: "string", "id?": "string", "clientId?": "string | null", "content?": userInput.array() });
 
-const turnItems = type({ id: "string", "items?": heldItem.array() });
+const turnItems = type({ id: "string", "status?": "string", "items?": heldItem.array() });
 
 export const threadListResult = type({ data: type({ id: "string" }).array() });
 

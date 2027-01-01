@@ -10,13 +10,15 @@
  */
 import { isRecord, readLines } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { openConversation, serveSession } from "../src/session/run";
+import { forkConversation, openConversation, serveSession } from "../src/session/run";
 import { type Mishap, StandIn, type StandInOptions, StandInStore } from "./stand-in";
 
 interface ProcessConfig {
 	cwd: string;
 	sessionDir: string;
 	file?: string;
+	/** The saved session to copy, instead of `file`. */
+	fork?: string;
 	endpoint: string;
 	store: string;
 	standIn?: Omit<StandInOptions, "opens"> & { slowOpen?: boolean; startFails?: boolean };
@@ -33,6 +35,7 @@ const say = (line: object): void => {
 };
 
 async function openSession(): Promise<SessionManager> {
+	if (config.fork) return forkConversation(config.fork);
 	if (!config.file) return SessionManager.create(config.cwd, config.sessionDir);
 	try {
 		return await openConversation(config.file);
@@ -71,6 +74,7 @@ await serveSession({
 		kind: "stand-in",
 		sessionManager,
 		settings: { mode: { approval: "yolo", plan: false } },
+		forks: config.fork !== undefined,
 		start: async onEvent => {
 			if (config.standIn?.startFails) throw new Error("The stand-in is not installed");
 			const agent = new StandIn(store, onEvent, {
