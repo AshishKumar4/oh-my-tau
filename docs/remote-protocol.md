@@ -25,10 +25,10 @@ What the service sends a paired phone waits in the service, not in the network, 
 ## The first frame
 
 ```json
-{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream","folders","supervise","accounts"],"home":"/home/me"}
+{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream","folders","supervise","accounts","agents"],"home":"/home/me"}
 ```
 
-`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)), `accounts` for adding accounts. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
+`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)), `accounts` for adding accounts, `agents` for starting other agents than Omoi Agent. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
 
 ## Sessions
 
@@ -40,7 +40,7 @@ These frames come to every client without being asked:
 | `{t:"sessions", changed?, gone?}` | What differs since: whole sessions in `changed`, pids in `gone` |
 | `{t:"sessions", theme:{dark?, light?}}` | The names of the user's terminal themes |
 
-A session (`HubSession` in `src/remote/hub.ts`) has its `pid`, `status` (`asking`, `working`, `idle`), the question it waits on, what it does now, and its `tty`. A session belongs to the terminal pane with the same `tty`.
+A session (`HubSession` in `src/remote/hub.ts`) has its `pid`, `status` (`asking`, `working`, `idle`), the question it waits on, what it does now, its `tty`, and the `agent` it runs (`codex`, `claude`, …; absent for Omoi Agent). A session belongs to the terminal pane with the same `tty`.
 
 ## Requests
 
@@ -52,7 +52,8 @@ A request has an `id` of the client's choice and an `op`. The answer is `{t:"res
 | `{op:"usage"}`, `{op:"recent"}`, `{op:"settings"}` | Usage, recent folders and sessions, settings |
 | `{op:"stats", range?}` | Statistics of `24h`, `7d`, `30d` or `all` |
 | `{op:"folders", path}` | `{folders}`: whole paths of the folders that continue `path` as typed so far (`~/wo`, or `~/work/` for that folder and those in it), at most 200, hidden ones once their dot is typed. Only with the feature `folders` |
-| `{op:"start", cwd, sessionId?}` | A new session in `cwd`, or the saved one resumed: `{pid, window}` |
+| `{op:"agents"}` | The agents that can start beside Omoi Agent: `[{id, name, problem?}]`, where `problem` says why one cannot now and what to do. Only with the feature `agents` |
+| `{op:"start", cwd, agent?, sessionId?}` | A new session in `cwd`, of Omoi Agent or of `agent`, or the saved one resumed with the agent whose it is: `{pid, window}`. `agent` only with the feature `agents` |
 | `{op:"end", pid}` | `{}`; the session saves and ends |
 | `{op:"supervise", conversation, supervisor, prior}` | `{}`; the session of `conversation` is supervised by that of `supervisor` (both a `sessionId`; null: by none) from now on. `prior` is the supervisor the user saw it under, null for none: refused when it has another by now. A session's `supervisedBy` tells it. With `supervise` in `features` |
 | `{op:"answer", pid, response}` | `{}`; the answer to the question the session asks |
