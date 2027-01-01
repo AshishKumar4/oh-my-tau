@@ -33,6 +33,13 @@ const CLOSE_BRACKET = 0x5d;
 const COLON = 0x3a;
 const COMMA = 0x2c;
 const NEWLINE = 0x0a;
+const MINUS = 0x2d;
+const PLUS = 0x2b;
+const DOT = 0x2e;
+const ZERO = 0x30;
+const LOWER_E = 0x65;
+const UPPER_E = 0x45;
+const LITERALS = [Buffer.from("true"), Buffer.from("false"), Buffer.from("null")];
 
 const READ_CHUNK_BYTES = 16 * 1024 * 1024;
 /** What is read at a time of a file's first lines, which are short but for a header that carries much. */
@@ -58,6 +65,8 @@ export interface LineSkeleton {
 	length: number;
 	/** The line's JSON with each payload value in {@link cold} written as `null`; the line itself when none is. */
 	text: string;
+	/** {@link text} parsed. */
+	entry: SessionEntry;
 	/** The payload keys written as `null`, of the message for a message entry; undefined when the entry stays warm. */
 	cold: readonly string[] | undefined;
 	/** `Bun.hash` of {@link text}: what the line's skeleton was, for telling whether an entry still is its line. */
@@ -112,16 +121,19 @@ class Members {
 		return this.bounds[member * 4 + 3]!;
 	}
 
-	/** The member's value when it is a string without escapes, as every type, role and tool name is written. */
+	/** The member's value when it is a string; undefined for another value, or a string JSON would not take. */
 	plainString(source: Buffer, member: number): string | undefined {
 		if (member === -1) return undefined;
 		const start = this.valueStart(member);
 		const end = this.valueEnd(member);
 		if (source[start] !== QUOTE) return undefined;
-		const inner = source.subarray(start + 1, end - 1);
-		return inner.includes(BACKSLASH)
-			? JSON.parse(source.toString("utf8", start, end))
-			: source.toString("latin1", start + 1, end - 1);
+		// Types, roles and tool names are written without escapes.
+		if (!source.subarray(start + 1, end - 1).includes(BACKSLASH)) return source.toString("utf8", start + 1, end - 1);
+		try {
+			return JSON.parse(source.toString("utf8", start, end));
+		} catch {
+			return undefined;
+		}
 	}
 }
 
@@ -175,6 +187,133 @@ function valueEnd(source: Buffer, at: number, end: number): number {
 		at++;
 	}
 	return -1;
+}
+
+/** Where the number, `true`, `false` or `null` that starts at `at` ends, by JSON's grammar; -1 for none. */
+function primitiveEnd(source: Buffer, at: number, end: number): number {
+	for (const literal of LITERALS) {
+		if (source[at] !== literal[0]) continue;
+		if (at + literal.length > end || !source.subarray(at, at + literal.length).equals(literal)) return -1;
+		return at + literal.length;
+	}
+	if (source[at] === MINUS) at++;
+	if (source[at] === ZERO) at++;
+	else if (isNonZeroDigit(source[at])) at = digitsEnd(source, at, end);
+	else return -1;
+	if (source[at] === DOT) {
+		if (!isDigit(source[at + 1])) return -1;
+		at = digitsEnd(source, at + 1, end);
+	}
+	if (source[at] === LOWER_E || source[at] === UPPER_E) {
+		at++;
+		if (source[at] === PLUS || source[at] === MINUS) at++;
+		if (!isDigit(source[at])) return -1;
+		at = digitsEnd(source, at, end);
+	}
+	return at <= end ? at : -1;
+}
+
+function isDigit(byte: number | undefined): boolean {
+	return byte !== undefined && byte >= ZERO && byte <= ZERO + 9;
+}
+
+function isNonZeroDigit(byte: number | undefined): boolean {
+	return byte !== undefined && byte > ZERO && byte <= ZERO + 9;
+}
+
+function digitsEnd(source: Buffer, at: number, end: number): number {
+	while (at < end && isDigit(source[at])) at++;
+	return at;
+}
+
+/**
+ * Where the JSON value that starts at `at` ends, by JSON's grammar outside its strings; -1 when it is none. A
+ * string is taken by its closing quote: what it holds is {@link holdsBadStringBytes}'s to judge.
+ */
+function jsonValueEnd(source: Buffer, at: number, end: number): number {
+	const open: number[] = [];
+	let expectKey = false;
+	for (;;) {
+		at = skipSpace(source, at, end);
+		if (expectKey) {
+			if (source[at] !== QUOTE) return -1;
+			const close = stringEnd(source, at, end);
+			if (close === -1) return -1;
+			at = skipSpace(source, close + 1, end);
+			if (source[at] !== COLON) return -1;
+			at = skipSpace(source, at + 1, end);
+			expectKey = false;
+		}
+		const first = source[at];
+		if (first === OPEN_BRACE || first === OPEN_BRACKET) {
+			const inner = skipSpace(source, at + 1, end);
+			if (source[inner] === (first === OPEN_BRACE ? CLOSE_BRACE : CLOSE_BRACKET)) {
+				at = inner + 1;
+			} else {
+				open.push(first);
+				expectKey = first === OPEN_BRACE;
+				at = inner;
+				continue;
+			}
+		} else if (first === QUOTE) {
+			const close = stringEnd(source, at, end);
+			if (close === -1) return -1;
+			at = close + 1;
+		} else {
+			at = primitiveEnd(source, at, end);
+			if (at === -1) return -1;
+		}
+		// A value ended: close what it ends, or go on to the next member.
+		for (;;) {
+			const container = open.at(-1);
+			if (container === undefined) return at;
+			at = skipSpace(source, at, end);
+			const byte = source[at];
+			if (byte === COMMA) {
+				at++;
+				expectKey = container === OPEN_BRACE;
+				break;
+			}
+			if (byte !== (container === OPEN_BRACE ? CLOSE_BRACE : CLOSE_BRACKET)) return -1;
+			open.pop();
+			at++;
+		}
+	}
+}
+
+/**
+ * Bytes no JSON string holds as they stand: a control character, or a backslash that escapes nothing an escape may
+ * be. One escaped itself (`\\x`) is none: the backslashes before a candidate decide.
+ */
+const BAD_STRING_BYTES = /[\x00-\x1f]|\\(?:[^"\\/bfnrtu]|u(?![0-9A-Fa-f]{4}))/g;
+
+/** Whether `text`, JSON outside and inside its strings, holds bytes none of its strings may hold. */
+function holdsBadStringBytes(text: string): boolean {
+	BAD_STRING_BYTES.lastIndex = 0;
+	for (let match = BAD_STRING_BYTES.exec(text); match; match = BAD_STRING_BYTES.exec(text)) {
+		const at = match.index;
+		// Whitespace between values may be a tab or a return: such a rare line is left to the full load all the same.
+		if (text.charCodeAt(at) !== BACKSLASH) return true;
+		let run = 1;
+		while (at - run >= 0 && text.charCodeAt(at - run) === BACKSLASH) run++;
+		if (run % 2 === 1) return true;
+		BAD_STRING_BYTES.lastIndex = at + 1;
+	}
+	return false;
+}
+
+/** Whether `source[start, end)` is one JSON value, as `JSON.parse` would take it. */
+function isJsonValue(source: Buffer, start: number, end: number): boolean {
+	return jsonValueEnd(source, start, end) === end && !holdsBadStringBytes(source.toString("latin1", start, end));
+}
+
+/** The entry a line's text, one object by its walk, parses to; undefined for text `JSON.parse` does not take. */
+function parseEntry(text: string): SessionEntry | undefined {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -268,26 +407,36 @@ export function lineSkeleton(source: Buffer, start: number, end: number, offset:
 			cuts.push(holder.valueStart(member), holder.valueEnd(member));
 		}
 	}
+	// What stays on disk is read back on first touch: it must be JSON as the full load would have read it, or the
+	// line is one the cold load leaves to that load. The rest of the line is checked by parsing its skeleton.
+	for (let cut = 0; cut < cuts.length; cut += 2)
+		if (!isJsonValue(source, cuts[cut]!, cuts[cut + 1]!)) return undefined;
 	const length = end - start;
-	if (
-		cold.length === 0 ||
-		(mayHoldCheckpointState(source, type, role, toolName, customType) &&
-			holdsCheckpointState(JSON.parse(source.toString("utf8", start, end))))
-	) {
+	if (cold.length > 0 && mayHoldCheckpointState(source, type, role, toolName, customType)) {
 		const text = source.toString("utf8", start, end);
-		return { offset, length, text, cold: undefined, fingerprint: fingerprintOf(text) };
+		const entry = parseEntry(text);
+		if (!entry) return undefined;
+		if (holdsCheckpointState(entry))
+			return { offset, length, text, entry, cold: undefined, fingerprint: fingerprintOf(text) };
 	}
-	// Payload values come in the order of the keys asked for, not of the line.
-	const order = cold.map((_, index) => index).sort((a, b) => cuts[a * 2]! - cuts[b * 2]!);
-	const parts: string[] = [];
-	let from = start;
-	for (const index of order) {
-		parts.push(source.toString("utf8", from, cuts[index * 2]!), "null");
-		from = cuts[index * 2 + 1]!;
+	let text: string;
+	if (cold.length === 0) {
+		text = source.toString("utf8", start, end);
+	} else {
+		// Payload values come in the order of the keys asked for, not of the line.
+		const order = cold.map((_, index) => index).sort((a, b) => cuts[a * 2]! - cuts[b * 2]!);
+		const parts: string[] = [];
+		let from = start;
+		for (const index of order) {
+			parts.push(source.toString("utf8", from, cuts[index * 2]!), "null");
+			from = cuts[index * 2 + 1]!;
+		}
+		parts.push(source.toString("utf8", from, end));
+		text = parts.join("");
 	}
-	parts.push(source.toString("utf8", from, end));
-	const text = parts.join("");
-	return { offset, length, text, cold, fingerprint: fingerprintOf(text) };
+	const entry = parseEntry(text);
+	if (!entry) return undefined;
+	return { offset, length, text, entry, cold: cold.length === 0 ? undefined : cold, fingerprint: fingerprintOf(text) };
 }
 
 /** Read `fd` from `from` to `to` in chunks and hand each complete line to `visit`; false when the last one has no end. */
@@ -613,10 +762,8 @@ async function readColdSession(filePath: string, fd: number): Promise<ColdLoad |
 	const lines: SkeletonEntry[] = [];
 	for (const [offset, length, fingerprint, cold, entry] of indexed?.records ?? [])
 		lines.push({ entry, offset, length, cold: cold ?? undefined, fingerprint });
-	for (const line of walked) {
-		const { offset, length, cold, fingerprint } = line;
-		lines.push({ entry: JSON.parse(line.text), offset, length, cold, fingerprint });
-	}
+	for (const { entry, offset, length, cold, fingerprint } of walked)
+		lines.push({ entry, offset, length, cold, fingerprint });
 	// A file without ids is one the migrations index first.
 	if (lines.some(line => typeof line.entry.id !== "string" || line.entry.id.length === 0)) return undefined;
 	const walkedBytes = walked.length === 0 ? 0 : stat.size - walked[0]!.offset;

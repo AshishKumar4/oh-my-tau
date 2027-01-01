@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import { historyIndexPath } from "@oh-my-pi/pi-coding-agent/session/history-index";
+import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
@@ -201,3 +202,75 @@ it("leaves the session file as it was: a reader without the index reads all of i
 	// The index lives with the session's other files, where moving or deleting the session takes it along.
 	expect(path.dirname(historyIndexPath(sessionFile)!)).toBe(sessionFile.slice(0, -".jsonl".length));
 });
+
+/** Ways a line goes bad: the same edit lands in a payload left on disk, or in the fields kept in memory. */
+const CORRUPTIONS: Record<string, { payload: (line: string) => string; kept: (line: string) => string }> = {
+	"a bad escape": {
+		payload: line => line.replace('"text":"', '"text":"\\q'),
+		kept: line => line.replace('"timestamp":"', '"timestamp":"\\q'),
+	},
+	"unbalanced braces": {
+		payload: line => line.replace('"content":[{', '"content":[[{'),
+		kept: line => line.replace('"message":{', '"message":{{'),
+	},
+	"a bare invalid number": {
+		payload: line => line.replace('"type":"text",', '"type":"text","n":01,'),
+		kept: line => line.replace('"message":{', '"message":{"n":01,'),
+	},
+	"an invalid literal": {
+		payload: line => line.replace('"type":"text",', '"type":"text","b":tru,'),
+		kept: line => line.replace('"message":{', '"message":{"b":nul,'),
+	},
+	"NUL bytes from a crash": {
+		payload: line => line.replace('"text":"', '"text":"\u0000\u0000'),
+		kept: line => line.replace('"timestamp":"', '"timestamp":"\u0000\u0000'),
+	},
+	"a cut record": {
+		payload: line => line.slice(0, line.indexOf('"content":[') + 40),
+		kept: line => line.slice(0, line.indexOf('"message":{') + 12),
+	},
+};
+
+it("opens a long session with a bad record as the full load does, with or without its index", async () => {
+	await using root = await TempDir.create("@pi-history-index-bad-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	await writer.close();
+	const template = fs.readFileSync(sessionFile, "utf8");
+	const lines = template.split("\n").slice(0, -1);
+	// A tool result in the middle, its output left on disk; the newest reply at the end.
+	const middle = lines.findIndex(line => line.includes('"toolCallId":"call-20"') && line.includes('"toolResult"'));
+	const last = lines.length - 1;
+	let run = 0;
+	for (const [name, corruption] of Object.entries(CORRUPTIONS)) {
+		for (const part of ["payload", "kept"] as const) {
+			for (const at of [middle, last]) {
+				for (const indexed of [false, true]) {
+					const file = path.join(path.dirname(sessionFile), `case-${run++}.jsonl`);
+					fs.writeFileSync(file, template);
+					if (indexed) {
+						const manager = await SessionManager.open(file);
+						await manager.writeHistoryIndex();
+						await manager.close();
+					}
+					const bad = [...lines];
+					bad[at] = corruption[part](bad[at]!);
+					expect(bad[at]).not.toBe(lines[at]);
+					// A crash cuts the last record short without its newline.
+					const cutAtEnd = at === last && name === "a cut record";
+					fs.writeFileSync(file, `${bad.join("\n")}${cutAtEnd ? "" : "\n"}`);
+
+					const full = await loadSessionFile(file);
+					expect(full.malformedRecords).toBeGreaterThan(0);
+					const reader = await SessionManager.open(file);
+					const label = `${name} in the ${part === "payload" ? "payload" : "kept fields"} of the ${at === last ? "last" : "middle"} line, ${indexed ? "with" : "without"} an index`;
+					// Every payload is read, as a reader of all history does: none fails, and all is as the full load read it.
+					expect({ label, entries: JSON.stringify(reader.getEntries()) }).toEqual({
+						label,
+						entries: JSON.stringify(full.entries.slice(1)),
+					});
+					await reader.close();
+				}
+			}
+		}
+	}
+}, 180_000);
