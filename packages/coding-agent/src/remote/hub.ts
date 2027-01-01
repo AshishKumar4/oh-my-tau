@@ -48,6 +48,7 @@ import { CHANGED, ChangedError } from "../home/tmux-server";
 import { type Answer, isSamePane, type PaneRef } from "../home/workspace";
 import type { ToldEntry } from "../session/branch-file";
 import { answerToUser } from "../session/conversation";
+import { NO_PINS, type Pin, PinBoard } from "../session/pin-board";
 import { USER_TURN_CUSTOM_TYPES } from "../session/transcript/messages";
 import { askToSupervise } from "../supervisor/session-link";
 import {
@@ -122,6 +123,8 @@ const CHANGE_DELAY_MS = 150;
 const PEER_CHECK_MS = 1_000;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
+/** The frames after which a session's pins are read again: what it tells of itself, and what a command put out. */
+const PIN_NEWS = new Set(["status", "snapshot", "response", "command_output"]);
 const LINE_CHARS = 140;
 /** How much of an answer an alert can show. */
 const REPLY_CHARS = 400;
@@ -570,6 +573,9 @@ export class SessionWatch implements SessionLink {
 	#told: string | undefined;
 	/** Its last `get_status` answer: where the conversation it names keeps its transcript, and where it works. */
 	#where: Partial<Pick<RpcSessionStatus, "sessionId" | "sessionFile" | "cwd">> = {};
+	/** What the user pinned for the conversation of `#where`, beside its transcript, and the pins the phones have. */
+	#board: { file: string; board: PinBoard } | undefined;
+	#pinned: readonly Pin[] = NO_PINS;
 	/** What it told on its socket that a follow would answer: its newest entries, and the last of its branch. */
 	#branch: Pick<Told, "entries" | "hasMore" | "leaf" | "isAppended"> = {
 		entries: [],
@@ -716,6 +722,10 @@ export class SessionWatch implements SessionLink {
 	#heard(frame: Json): void {
 		const wasReady = this.#ready;
 		this.#onFrame(frame);
+		// What is pinned, whenever the session tells of itself: its status, a snapshot, where its transcript is, and
+		// what a command put out, as `/keep` and `/kept` do. One stat, and the same array while nothing changed.
+		const repinned =
+			PIN_NEWS.has(String(frame.type)) && (frame.type !== "response" || frame.id === undefined) && this.#repin();
 		// The session answered its follow: what it told is whole from here on, before anything it tells after.
 		if (!wasReady && this.#ready) {
 			const told = this.told();
@@ -726,11 +736,22 @@ export class SessionWatch implements SessionLink {
 		// watch's own questions, which have no id, are its alone.
 		if (frame.type === "response") {
 			if (frame.id !== undefined) this.#tellPhones(frame);
-			return;
+		} else if (wasReady && this.#ready && frame.type !== "ready") {
+			// Before its follow answered, a new client hears what the session does, not what changed of it.
+			this.#tellPhones(frame);
 		}
-		// Before its follow answered, a new client hears what the session does, not what changed of it.
-		if (!wasReady || !this.#ready || frame.type === "ready") return;
-		this.#tellPhones(frame);
+		// Told after the frame: a snapshot the session sent has no pins of its own.
+		if (repinned && wasReady && this.#ready)
+			this.#tellPhones({ type: "status", status: { pins: this.#status.pins ?? null } });
+	}
+
+	/** What is pinned now, in the status; true when it is another array than the phones were told. */
+	#repin(): boolean {
+		const pins = this.#board?.board.pins ?? NO_PINS;
+		if (pins === this.#pinned) return false;
+		this.#pinned = pins;
+		this.#status = { ...this.#status, pins: pins.length > 0 ? [...pins] : undefined };
+		return true;
 	}
 
 	#tellPhones(frame: Json): void {
@@ -880,6 +901,7 @@ export class SessionWatch implements SessionLink {
 		this.#toldLast = undefined;
 		this.#reply.reset(undefined);
 		this.#status = {};
+		this.#pinned = NO_PINS;
 		this.#said = "";
 		this.#thought = "";
 		this.#phase = undefined;
@@ -1057,6 +1079,8 @@ export class SessionWatch implements SessionLink {
 				if (frame.command === "get_status") {
 					const { sessionId, sessionFile, cwd } = frame.data as unknown as RpcSessionStatus;
 					this.#where = { sessionId, sessionFile, cwd };
+					if (sessionFile !== this.#board?.file)
+						this.#board = sessionFile ? { file: sessionFile, board: new PinBoard(sessionFile) } : undefined;
 					this.#findAnswer(sessionId, sessionFile);
 					break;
 				}

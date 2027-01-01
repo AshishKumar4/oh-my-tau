@@ -26,6 +26,7 @@ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
+import type { Pin } from "../../session/pin-board";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { AgentProgress } from "../../task/task-details";
@@ -336,6 +337,11 @@ export interface RpcFollowStatus {
 	 */
 	can?: string[];
 	mode?: RpcAgentMode;
+	/**
+	 * From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order
+	 * pinned, as the file beside its transcript holds it; absent when nothing is.
+	 */
+	pins?: Pin[];
 	/** Of another agent's session: why its program does not run now, nor take a message; absent while it does. */
 	problem?: string;
 }

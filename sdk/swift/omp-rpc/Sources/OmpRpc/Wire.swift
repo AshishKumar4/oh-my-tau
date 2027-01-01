@@ -3559,6 +3559,33 @@ extension Wire {
 }
 
 extension Wire {
+	/// A text the user pinned for the session (`/keep`).
+	public struct FollowPin: Codable, Hashable, Sendable {
+		/// Word for word, as pinned.
+		public var text: String
+		/// When it was pinned, epoch ms.
+		public var at: Double
+
+		public init(text: String, at: Double) {
+			self.text = text
+			self.at = at
+		}
+
+		public init(from decoder: any Decoder) throws {
+			let object = try decoder.container(keyedBy: WireKey.self)
+			self.text = try object.decode(String.self, forKey: "text")
+			self.at = try object.decode(Double.self, forKey: "at")
+		}
+
+		public func encode(to encoder: any Encoder) throws {
+			var object = encoder.container(keyedBy: WireKey.self)
+			try object.encode(text, forKey: "text")
+			try object.encode(at, forKey: "at")
+		}
+	}
+}
+
+extension Wire {
 	/// A message the session took and that is not in the conversation yet.
 	public struct FollowTaken: Codable, Hashable, Sendable {
 		public var submission: String
@@ -3695,10 +3722,12 @@ extension Wire {
 		/// Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
 		public var can: [String]?
 		public var mode: Wire.AgentMode?
+		/// From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of.
+		public var pins: [Wire.FollowPin]?
 		/// Of another agent's session: why its program does not run now, nor take a message; absent while it does.
 		public var problem: String?
 
-		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, jobs: Double? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil, can: [String]? = nil, mode: Wire.AgentMode? = nil, problem: String? = nil) {
+		public init(sessionId: String? = nil, title: String? = nil, cwd: String? = nil, model: Wire.FollowModel? = nil, thinkingLevel: Wire.ConfiguredThinkingLevel? = nil, thinkingLevels: [Wire.ConfiguredThinkingLevel]? = nil, fastMode: Bool? = nil, working: Bool? = nil, compacting: Bool? = nil, contextWindow: Double? = nil, contextPercent: Int? = nil, cacheHitPercent: Double? = nil, steering: [String]? = nil, followUp: [String]? = nil, todos: [Wire.TodoPhase]? = nil, goal: Wire.FollowGoal? = nil, agents: [Wire.FollowAgent]? = nil, agentsGone: [String]? = nil, jobs: Double? = nil, usageLimit: Wire.UsageLimitState? = nil, cost: Double? = nil, retry: Wire.FollowRetry? = nil, waiting: [Wire.FollowWaiting]? = nil, taken: [Wire.FollowTaken]? = nil, asking: Bool? = nil, can: [String]? = nil, mode: Wire.AgentMode? = nil, pins: [Wire.FollowPin]? = nil, problem: String? = nil) {
 			self.sessionId = sessionId
 			self.title = title
 			self.cwd = cwd
@@ -3726,6 +3755,7 @@ extension Wire {
 			self.asking = asking
 			self.can = can
 			self.mode = mode
+			self.pins = pins
 			self.problem = problem
 		}
 
@@ -3758,6 +3788,7 @@ extension Wire {
 			self.asking = try object.decodeIfPresent(Bool.self, forKey: "asking")
 			self.can = try object.decodeIfPresent([String].self, forKey: "can")
 			self.mode = try object.decodeIfPresent(Wire.AgentMode.self, forKey: "mode")
+			self.pins = try object.decodeIfPresent([Wire.FollowPin].self, forKey: "pins")
 			self.problem = try object.decodeIfPresent(String.self, forKey: "problem")
 		}
 
@@ -3790,6 +3821,7 @@ extension Wire {
 			try object.encodeIfPresent(asking, forKey: "asking")
 			try object.encodeIfPresent(can, forKey: "can")
 			try object.encodeIfPresent(mode, forKey: "mode")
+			try object.encodeIfPresent(pins, forKey: "pins")
 			try object.encodeIfPresent(problem, forKey: "problem")
 		}
 	}

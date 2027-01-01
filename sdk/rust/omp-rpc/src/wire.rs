@@ -3626,6 +3626,15 @@ pub struct FollowGoal {
 	pub status: GoalStatus,
 }
 
+/// A text the user pinned for the session (`/keep`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowPin {
+	/// Word for word, as pinned.
+	pub text: String,
+	/// When it was pinned, epoch ms.
+	pub at: f64,
+}
+
 /// A message the session took and that is not in the conversation yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowTaken {
@@ -3722,6 +3731,9 @@ pub struct FollowStatus {
 	pub can: Option<Vec<String>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mode: Option<AgentMode>,
+	/// From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pins: Option<Vec<FollowPin>>,
 	/// Of another agent's session: why its program does not run now, nor take a message; absent while it does.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub problem: Option<String>,

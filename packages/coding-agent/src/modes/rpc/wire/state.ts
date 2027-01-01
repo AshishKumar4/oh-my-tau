@@ -401,6 +401,10 @@ export const stateDefs = {
 		"The provider failed and is asked again.",
 	),
 	FollowGoal: { objective: "string", status: "GoalStatus" },
+	FollowPin: doc(
+		{ text: doc("string", "Word for word, as pinned."), at: doc("number", "When it was pinned, epoch ms.") },
+		"A text the user pinned for the session (`/keep`).",
+	),
 	FollowTaken: doc(
 		{
 			submission: "string",
@@ -485,6 +489,10 @@ export const stateDefs = {
 				"Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.",
 			),
 			"mode?": "AgentMode",
+			"pins?": doc(
+				"FollowPin[]",
+				"From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of.",
+			),
 			"problem?": doc(
 				"string",
 				"Of another agent's session: why its program does not run now, nor take a message; absent while it does.",

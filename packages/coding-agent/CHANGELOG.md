@@ -5,6 +5,7 @@
 ### Added
 
 - The apps open the files of the computer: those a conversation names and its folders, read only (`list`, `read`, `stat`, `watch`, with the feature `files`). A file comes in pieces at the pace of the line, so a word, a keystroke or an answer never waits behind it; what the app keeps is read again only once its size or time changed, a file on screen that changes is told at once, and a file can be given up
+- The apps show what the user pinned for the agents of a session (`/keep`): `omp remote` puts it in the session's status as `pins`, read beside its transcript whenever the session tells of itself, and tells it again only when it changed
 - Over ssh, `omp remote stdio` shares a slow line as a paired phone's connection does, for a client that answers its pings: what the user waits for no longer queues behind pages in ssh's buffers
 
 ### Fixed
