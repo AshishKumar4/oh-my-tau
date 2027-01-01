@@ -95,6 +95,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.remoteHelp,
 	},
 	{
+		name: "agent-session",
+		load: () => import("./commands/agent-session").then(m => m.default),
+		help: commandHelp.agentSessionHelp,
+	},
+	{
 		name: "commit",
 		load: () => import("./commands/commit").then(m => m.default),
 		help: commandHelp.commitHelp,
