@@ -38,6 +38,7 @@ async function start(
 			...(options.token && {
 				credentials: {
 					oauthToken: async (provider: string) => (provider === "anthropic" ? options.token?.() : undefined),
+					apiKey: async () => undefined,
 				},
 			}),
 			onEvent: event => {

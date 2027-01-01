@@ -360,6 +360,7 @@ describe("pi as an agent over its RPC", () => {
 		const asked: string[] = [];
 		let serves = true;
 		const credentials: AgentCredentials = {
+			apiKey: async () => undefined,
 			oauthToken: async provider => {
 				asked.push(provider);
 				if (!serves) throw new Error("Every account is held");
@@ -413,6 +414,7 @@ describe("pi as an agent over its RPC", () => {
 				asked.push(provider);
 				return provider === "anthropic" || provider === "openai-codex" ? `${token} of ${provider}` : undefined;
 			},
+			apiKey: async () => undefined,
 		};
 		const run = await start(dir, { credentials, folders });
 		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });
@@ -488,6 +490,7 @@ describe("pi as an agent over its RPC", () => {
 			// An account of that provider: its token from the first turn, on pi's default model.
 			const credentials: AgentCredentials = {
 				oauthToken: async provider => (provider === "openai-codex" ? "token-1" : undefined),
+				apiKey: async () => undefined,
 			};
 			const run = await start(dir, { credentials, folders });
 			expect((await run.agent.open(undefined, SETTINGS)).model).toBe("openai-codex/gpt-5.5");
@@ -531,6 +534,7 @@ describe("pi as an agent over its RPC", () => {
 				await hold?.promise;
 				return provider === "anthropic" ? "token-1" : undefined;
 			},
+			apiKey: async () => undefined,
 		};
 		const run = await start(dir, { credentials, folders });
 		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });

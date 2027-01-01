@@ -104,4 +104,23 @@ describe("the accounts of a session", () => {
 		expect(accounts.current).toBeUndefined();
 		expect(await accounts.serves("gpt-5.5")).toBe("same");
 	});
+
+	it("hands the program a stored key as it hands a sign-in: the turn's pick, and none while every one is held", async () => {
+		const auth = await store();
+		await auth.credentials.set("opencode-go", [{ type: "api_key", key: "key-first" }]);
+		const accounts = handover("opencode", auth, "session-5");
+		const { credentials } = await accounts.start();
+		if (!credentials) throw new Error("OpenCode gets its key by asking");
+		expect(await credentials.apiKey("opencode-go")).toBe("key-first");
+		expect(accounts.secrets).toContain("key-first");
+		expect(await accounts.serves("opencode-model")).toBe("same");
+		// A provider Omoi Agent keeps nothing of: the program's own.
+		expect(await credentials.apiKey("google")).toBeUndefined();
+
+		for (const row of auth.credentials.list("opencode-go")) auth.holdCredential("opencode-go", row.id);
+		await expect(credentials.apiKey("opencode-go")).rejects.toThrow();
+		// A sign-in is asked for as one: the key is none.
+		await auth.credentials.set("anthropic", [signIn("first")]);
+		expect(await credentials.oauthToken("anthropic")).toBe(accessOf(auth, auth.credentials.list("anthropic")[0]?.id));
+	});
 });
