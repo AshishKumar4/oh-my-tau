@@ -93,8 +93,12 @@ export interface AgentStart {
 }
 
 export interface AgentCredentials {
-	/** The account's access token as it stands now, renewed first when it runs out soon. */
-	oauthToken(): Promise<string>;
+	/**
+	 * The access token of the session's account of Omoi Agent's `provider` (`anthropic`, `openai-codex`) as it stands
+	 * now, renewed first when it runs out soon; undefined when Omoi Agent has no account of it, and the program runs on
+	 * its own sign-in.
+	 */
+	oauthToken(provider: string): Promise<string | undefined>;
 }
 
 /** One message of the user, or of whoever speaks in the user's place (a supervisor, `/reground`). */
@@ -253,6 +257,8 @@ export type AgentEvent =
 	| { readonly type: "turn_start"; readonly turn: string }
 	/** The agent took the input of {@link Agent.prompt} or {@link Agent.steer} with this id: what follows comes after it. */
 	| { readonly type: "input"; readonly id: string }
+	/** The conversation's title as the agent names it; a name the user gave stays. */
+	| { readonly type: "title"; readonly title: string }
 	/** Input the session did not send: typed in the agent's own window. */
 	| { readonly type: "user_message"; readonly text: string; readonly images?: readonly ImageContent[] }
 	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
