@@ -19,7 +19,7 @@ interface Run {
 
 async function start(
 	dir: TempDir,
-	options: { account?: string; home?: string; token?: () => Promise<string> } = {},
+	options: { account?: string; home?: string; token?: () => Promise<string | undefined> } = {},
 ): Promise<Run> {
 	const home = options.home ?? dir.join("home");
 	await Bun.write(path.join(home, ".keep"), "");
@@ -87,7 +87,8 @@ describe("Claude Code as an agent", () => {
 		const run = await start(dir, { account: "ada@example.com" });
 		const conversation = await run.agent.open(undefined, ASK);
 		// The model Claude runs without one chosen: its default, first of its models.
-		expect(conversation).toMatchObject({ model: "default", inputs: [], inputsFrom: 0 });
+		// Its default, held as the model it stands for: the account store is asked about that one.
+		expect(conversation).toMatchObject({ model: "claude-standin-1", inputs: [], inputsFrom: 0 });
 
 		const prompted = run.agent.prompt({ id: "1", text: "work" });
 		const permission = await run.next(is("permission"));
@@ -97,7 +98,8 @@ describe("Claude Code as an agent", () => {
 		const turn = await run.turn();
 
 		expect(kinds(turn).slice(0, 2)).toEqual(["turn_start", "input"]);
-		expect(turn[1]).toEqual({ type: "input", id: "1" });
+		// The input's place among the conversation's inputs, as Claude counts them.
+		expect(turn[1]).toEqual({ type: "input", id: "1", position: 0 });
 		expect(turn.flatMap(event => (event.type === "thinking" ? [event.delta] : [])).join("")).toBe(
 			"Let me look at the files.",
 		);
@@ -138,8 +140,8 @@ describe("Claude Code as an agent", () => {
 		expect(second.some(event => event.type === "permission")).toBe(false);
 		// Named as the apps show them: the default as the model it stands for.
 		expect((await run.agent.models()).map(model => [model.id, model.name, model.efforts, model.isDefault])).toEqual([
-			["default", "Standin 1", ["low", "medium", "high"], true],
-			["standin", "Standin 1", ["low", "medium", "high"], false],
+			// Its default and that model's alias are one model.
+			["claude-standin-1", "Standin 1", ["low", "medium", "high"], true],
 			["claude-standin-2", "Standin 2", [], false],
 		]);
 		expect(run.events.filter(event => event.type === "title")).toEqual([
@@ -158,8 +160,8 @@ describe("Claude Code as an agent", () => {
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
 		const steered = await run.turn();
 		expect(steered.filter(event => event.type === "input")).toEqual([
-			{ type: "input", id: "1" },
-			{ type: "input", id: "2" },
+			{ type: "input", id: "1", position: 0 },
+			{ type: "input", id: "2", position: 1 },
 		]);
 		expect(text(steered)).toBe("Waiting.Heard: also this");
 
@@ -341,10 +343,31 @@ describe("Claude Code as an agent", () => {
 	it("runs on the session's account token, renewed between turns and when Claude asks, and never in its environment", async () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		let token = "token-1";
-		const run = await start(dir, { token: async () => token });
+		let held = false;
+		let asks = 0;
+		let hold: PromiseWithResolvers<void> | undefined;
+		// Claude Code's own sign-in is there too: it serves when Omoi Agent gives no account.
+		const run = await start(dir, {
+			account: "ada@example.com",
+			token: async () => {
+				asks++;
+				await hold?.promise;
+				return held ? undefined : token;
+			},
+		});
 		const { id } = await run.agent.open(undefined, ASK);
 		await run.agent.prompt({ id: "1", text: "token" });
 		expect(text(await run.turn())).toBe("Token 1");
+		// The session's pick, asked once as the conversation opened and once before the turn.
+		expect(asks).toBe(2);
+
+		// Stopped while the account is asked for: nothing goes to Claude, and the prompt is refused.
+		hold = Promise.withResolvers<void>();
+		const stopped = run.agent.prompt({ id: "1b", text: "token" });
+		await run.agent.stop();
+		hold.resolve();
+		hold = undefined;
+		await expect(stopped).rejects.toThrow();
 
 		// A renewed token starts a new process on the same conversation before the next turn.
 		token = "token-2";
@@ -357,10 +380,16 @@ describe("Claude Code as an agent", () => {
 		token = "token-3";
 		await run.agent.prompt({ id: "3", text: "refresh" });
 		expect(text(await run.turn())).toBe("Token 3");
+
+		// An account Omoi Agent no longer gives (held) does not serve the next turn: Claude's own sign-in does.
+		held = true;
+		await run.agent.prompt({ id: "4", text: "token" });
+		expect(text(await run.turn())).toBe("Token none");
+		held = false;
 		await run.agent.close();
 
-		const again = await start(dir, { token: async () => token });
-		expect((await again.agent.open(id, ASK)).inputs?.map(input => input.id)).toEqual(["1", "2", "3"]);
+		const again = await start(dir, { account: "ada@example.com", token: async () => token });
+		expect((await again.agent.open(id, ASK)).inputs?.map(input => input.id)).toEqual(["1", "2", "3", "4"]);
 		await again.agent.close();
 	});
 

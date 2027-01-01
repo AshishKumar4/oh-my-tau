@@ -27,7 +27,8 @@ import {
 } from "../session/session-listing";
 import { usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import { resolveCliEntryCmd, resolveRestartCmd } from "../subprocess/worker-client";
-import { agentOfSaved, agentsWithTranscripts, agentTranscripts } from "./agent-sessions";
+import { processTerminals } from "../utils/process-terminals";
+import { agentOfSaved, agentSessions, agentsWithTranscripts, agentTranscripts } from "./agent-sessions";
 import type { AgyAccounts } from "./agy";
 
 const REPORT_TIMEOUT_MS = 60_000;
@@ -274,6 +275,9 @@ export async function startSession(
 	cwd: string,
 	{ sessionId, agent }: { sessionId?: string; agent?: string } = {},
 ): Promise<{ pid: number; window: string }> {
+	// A conversation of another agent that is open goes on where it is: its program keeps it for one at a time.
+	const open = sessionId && (await agentSessions()).find(session => session.sessionId === sessionId);
+	if (open) return { pid: open.pid, window: (await windowOf(open.pid)) ?? "" };
 	const other = sessionId ? await agentOfSaved(sessionId) : agent;
 	if (other) {
 		const program = await knownAgent(other).find();
@@ -284,6 +288,13 @@ export async function startSession(
 	const session = other ? [...resolveCliEntryCmd(), "agent-session", other] : [...resolveRestartCmd(), "launch"];
 	const { id, pid } = await tmuxWorkspace().start(cwd, [...session, ...(sessionId ? ["--resume", sessionId] : [])]);
 	return { pid, window: id };
+}
+
+/** The tmux window process `pid` runs in; undefined for one outside tmux. */
+async function windowOf(pid: number): Promise<string | undefined> {
+	const [terminals, windows] = await Promise.all([processTerminals([pid]), tmuxWorkspace().windows()]);
+	const tty = terminals.get(pid)?.tty;
+	return windows.find(({ panes }) => panes.some(pane => pane.tty === tty))?.id;
 }
 
 export interface SettingRow {

@@ -17,14 +17,10 @@ import type {
 	AgentReply,
 	AgentSettings,
 	AgentStart,
-	AgentToolCall,
-	FileChange,
 	Question,
 	StartAgent,
-	TodoItem,
 	TurnEndReason,
 } from "../agent";
-import { sessionPath, unifiedDiff } from "../diff";
 import { type ClaudeEvent, ClaudeClient, type ClaudeStartOptions } from "../wire/claude/client";
 import { findClaude } from "../wire/claude/program";
 import {
@@ -36,12 +32,9 @@ import {
 	type ClaudePermissionResult,
 	type ClaudeStreamMessage,
 	type ClaudeUsage,
-	textBlock,
-	thinkingBlock,
-	toolResultBlock,
-	toolUseBlock,
 } from "../wire/claude/protocol";
 import { endOfTurn, readConversation, readTitle, typedInputs } from "./claude-transcript";
+import { ClaudeTranslator, ompTool, textOf } from "./claude-translate";
 
 const CAPABILITIES: AgentCapabilities = {
 	steer: true,
@@ -80,24 +73,6 @@ export function claudeAgent(start: AgentStart, program: string): Agent {
 	return new ClaudeAgent(start, program);
 }
 
-// Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
-const bashInput = type({ command: "string" });
-const readInput = type({ file_path: "string", "offset?": "number", "limit?": "number" });
-const writeInput = type({ file_path: "string", content: "string" });
-const pathInput = type({ file_path: "string" });
-const notebookInput = type({ notebook_path: "string" });
-const searchInput = type({ pattern: "string", "path?": "string" });
-const queryInput = type({ query: "string" });
-const urlInput = type({ url: "string" });
-const todoInput = type({
-	todos: type({ content: "string", status: "'pending' | 'in_progress' | 'completed'" }).array(),
-});
-const taskUpdateInput = type({
-	taskId: "string",
-	"subject?": "string",
-	"status?": "'pending' | 'in_progress' | 'completed' | 'deleted'",
-});
-const taskCreated = type({ task: { id: "string", subject: "string" } });
 const planInput = type({ plan: "string" });
 const questionInput = type({
 	questions: type({
@@ -107,105 +82,6 @@ const questionInput = type({
 		options: type({ label: "string", "description?": "string" }).array(),
 	}).array(),
 });
-const patched = type({
-	filePath: "string",
-	"type?": "'create' | 'update'",
-	structuredPatch: type({
-		oldStart: "number",
-		oldLines: "number",
-		newStart: "number",
-		newLines: "number",
-		lines: "string[]",
-	}).array(),
-});
-const searched = type({ results: "unknown[]" });
-const searchHits = type({ content: type({ title: "string", url: "string" }).array() });
-
-/** Claude's tools that reach the user otherwise than as a card: as a form (the question, the plan) or as the plan. */
-const NOT_CARDS: Record<string, true> = {
-	AskUserQuestion: true,
-	ExitPlanMode: true,
-	TodoWrite: true,
-	TaskCreate: true,
-	TaskUpdate: true,
-	TaskList: true,
-	TaskGet: true,
-};
-
-/** The omp tool a Claude Code tool stands for, with that tool's arguments; its own name and input otherwise. */
-function ompTool(name: string, input: Record<string, unknown>): AgentToolCall {
-	const decoded = <T>(schema: (data: unknown) => T | InstanceType<typeof type.errors>): T | undefined => {
-		const value = schema(input);
-		return value instanceof type.errors ? undefined : value;
-	};
-	switch (name) {
-		case "Bash": {
-			const bash = decoded(bashInput);
-			if (bash) return { tool: "bash", args: { command: bash.command } };
-			break;
-		}
-		case "Read": {
-			const read = decoded(readInput);
-			if (!read) break;
-			const start = read.offset ?? 1;
-			const selector =
-				read.offset === undefined && read.limit === undefined
-					? ""
-					: `:${start}-${read.limit === undefined ? "" : start + read.limit - 1}`;
-			return { tool: "read", args: { path: `${read.file_path}${selector}` } };
-		}
-		case "Write": {
-			const write = decoded(writeInput);
-			if (write) return { tool: "write", args: { path: write.file_path, content: write.content } };
-			break;
-		}
-		case "Edit":
-		case "MultiEdit": {
-			const edit = decoded(pathInput);
-			if (edit) return { tool: "edit", args: { path: edit.file_path } };
-			break;
-		}
-		case "NotebookEdit": {
-			const edit = decoded(notebookInput);
-			if (edit) return { tool: "edit", args: { path: edit.notebook_path } };
-			break;
-		}
-		case "Grep":
-		case "Glob": {
-			const search = decoded(searchInput);
-			if (search) {
-				return {
-					tool: name === "Grep" ? "grep" : "find",
-					args: { pattern: search.pattern, ...(search.path && { path: search.path }) },
-				};
-			}
-			break;
-		}
-		case "WebSearch": {
-			const search = decoded(queryInput);
-			if (search) return { tool: "web_search", args: { query: search.query } };
-			break;
-		}
-		case "WebFetch": {
-			const fetch = decoded(urlInput);
-			if (fetch) return { tool: "fetch", args: { url: fetch.url } };
-			break;
-		}
-	}
-	return { tool: name, args: input };
-}
-
-function textOf(content: unknown): string {
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.map(block => {
-			const text = textBlock(block);
-			return text instanceof type.errors ? "" : text.text;
-		})
-		.join("");
-}
-
 /** Context the conversation fills: what the model read for its last reply. */
 /**
  * What the apps call a model: "Opus 5.6", as Claude Code's description of it begins. Its default is named as the
@@ -216,6 +92,14 @@ function modelName(model: ClaudeModelInfo, models: readonly ClaudeModelInfo[]): 
 	if (model !== models[0]) return described(model);
 	const same = models.find(other => other !== model && other.resolvedModel === model.resolvedModel);
 	return model.resolvedModel !== undefined && same ? described(same) : model.displayName;
+}
+
+/**
+ * The model a choice of Claude Code's stands for now, as Anthropic names it (its default → `claude-opus-5-6`): what the
+ * session holds, the account store is asked about and the transcript names. Its own name where Claude tells none.
+ */
+function modelOf(choice: ClaudeModelInfo): string {
+	return choice.resolvedModel ?? choice.value;
 }
 
 function contextTokens(usage: ClaudeUsage | undefined): number | undefined {
@@ -315,17 +199,21 @@ class ClaudeAgent implements Agent {
 	readonly #steered = new Set<string>();
 	/** The title last told. */
 	#title: string | undefined;
+	/** Claude's choices of models (`default`, `opus`, …), as the last process told them: its command line takes them. */
+	#choices: readonly ClaudeModelInfo[] = [];
+	/** The inputs the conversation holds, as Claude counts them: the next one's position. */
+	#held = 0;
+	/** A prompt being prepared (its account) before it goes to Claude; a stop marks it. */
+	#preparing: { stopped: boolean } | undefined;
 	/** Commands of Claude's own sent without a turn of the session's (`/compact`), oldest first. */
 	readonly #quiet: string[] = [];
 	/** Inputs sent and not taken yet, by the uuid they went with, oldest first. */
 	readonly #pending = new Map<string, Pending>();
 	readonly #asks = new Map<string, Ask>();
-	/** Tool calls by id: their own name, for the result. */
-	readonly #calls = new Map<string, { name: string; input: Record<string, unknown> }>();
+	/** Its messages as omp tells them: the calls that run, the plan. */
+	readonly #translate: ClaudeTranslator;
 	/** Subagents by the call that started them, and their task ids. */
 	readonly #subagentOfTask = new Map<string, string>();
-	/** Claude's task list (TaskCreate, TaskUpdate), by task id. */
-	readonly #tasks = new Map<string, TodoItem>();
 	/** Replies whose text and thinking came as deltas: their assistant messages repeat them. */
 	readonly #streamed = new Set<string>();
 	#compacting = false;
@@ -336,6 +224,7 @@ class ClaudeAgent implements Agent {
 	constructor(start: AgentStart, binary: string) {
 		this.#start = start;
 		this.#binary = binary;
+		this.#translate = new ClaudeTranslator(start.cwd, event => this.#emit(event));
 	}
 
 	get #configDir(): string {
@@ -353,17 +242,23 @@ class ClaudeAgent implements Agent {
 		const id = conversation ?? crypto.randomUUID();
 		this.#conversation = id;
 		this.#saved = conversation !== undefined;
+		// The account the session picked; asked once, as again before each turn.
+		this.#oauthToken = await this.#start.credentials?.oauthToken(ANTHROPIC);
 		this.#client = await this.#run(conversation ? { resume: conversation } : { sessionId: id });
 		const chain = conversation ? await readConversation(this.#configDir, this.#start.cwd, conversation) : [];
+		const inputs = typedInputs(chain);
+		this.#held = inputs.length;
 		if (conversation) await this.#tellTitle(conversation);
 		// Its models come default first.
-		const model = settings.model ?? this.#client.info.models?.[0]?.value;
+		this.#choices = this.#client.info.models ?? [];
+		const first = this.#choices[0];
+		const model = settings.model ?? (first && modelOf(first));
 		return {
 			id,
 			...(model && { model }),
 			...(settings.effort && { effort: settings.effort }),
 			// The whole branch, from the conversation's first message.
-			inputs: typedInputs(chain).map(input => ({
+			inputs: inputs.map(input => ({
 				id: inputId(input.uuid),
 				text: input.text,
 				...(input.images > 0 && { images: input.images }),
@@ -373,17 +268,27 @@ class ClaudeAgent implements Agent {
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
-		if (this.#turn) throw new Error("Claude Code is in a turn; steer it or wait for its end");
-		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process.
-		const renewed = await this.#start.credentials?.oauthToken(ANTHROPIC);
-		if (this.#client && renewed !== undefined && renewed !== this.#oauthToken) {
-			const conversation = this.#conversationId();
-			await this.#stopProcess();
-			this.#client = await this.#run(this.#saved ? { resume: conversation } : { sessionId: conversation });
+		if (this.#turn || this.#preparing) throw new Error("Claude Code is in a turn; steer it or wait for its end");
+		const preparing = { stopped: false };
+		this.#preparing = preparing;
+		try {
+			// The account the session picked for this turn. A process keeps the token it started on, whatever it asked
+			// for since: another one takes a new process, and so does no account (held): its own sign-in then.
+			const credentials = this.#start.credentials;
+			const picked = credentials && (await credentials.oauthToken(ANTHROPIC));
+			if (this.#client && credentials && picked !== this.#oauthToken) {
+				const conversation = this.#conversationId();
+				await this.#stopProcess();
+				this.#oauthToken = picked;
+				this.#client = await this.#run(this.#saved ? { resume: conversation } : { sessionId: conversation });
+			}
+		} finally {
+			this.#preparing = undefined;
 		}
+		// Stopped while it was being prepared: nothing goes to Claude.
+		if (preparing.stopped) throw new Error("Stopped before it went to Claude Code");
 		const client = this.#open();
-		if (!(await this.#send(client, input, undefined)))
-			throw new Error("Claude Code ended before it took the message");
+		if (!(await this.#send(client, input, undefined))) throw new Error("Claude Code did not take the message");
 	}
 
 	async steer(input: AgentInput): Promise<boolean> {
@@ -393,7 +298,9 @@ class ClaudeAgent implements Agent {
 	}
 
 	async stop(): Promise<void> {
-		if (!this.#turn || !this.#client) return;
+		if (this.#preparing) this.#preparing.stopped = true;
+		// A message sent and not begun yet is stopped too: Claude drops what it holds queued.
+		if ((!this.#turn && this.#pending.size === 0) || !this.#client) return;
 		const { cancelled } = await this.#client.interrupt(true);
 		for (const uuid of cancelled ?? []) this.#settle(uuid, false);
 	}
@@ -439,13 +346,24 @@ class ClaudeAgent implements Agent {
 		const client = this.#client ?? probe;
 		try {
 			const models = client?.info.models ?? [];
-			return models.map(model => ({
-				id: model.value,
-				name: modelName(model, models),
-				efforts: model.supportedEffortLevels ?? [],
-				images: true,
-				isDefault: model === models[0],
-			}));
+			this.#choices = models;
+			// One row per model Claude runs: its choices that stand for the same one (its default and the alias of
+			// that model) are that one.
+			const listed = new Set<string>();
+			return models.flatMap(model => {
+				const id = modelOf(model);
+				if (listed.has(id)) return [];
+				listed.add(id);
+				return [
+					{
+						id,
+						name: modelName(model, models),
+						efforts: model.supportedEffortLevels ?? [],
+						images: true,
+						isDefault: model === models[0],
+					},
+				];
+			});
 		} finally {
 			await probe?.close();
 		}
@@ -526,25 +444,43 @@ class ClaudeAgent implements Agent {
 	}
 
 	/** Starts Claude Code on this agent's account and settings; `live` processes tell their events. */
+	/**
+	 * What Claude Code's command line takes for the model `id`: the choice of its own that stands for it, none for its
+	 * default; the id itself where no choice told stands for it (Claude takes a model's full name too).
+	 */
+	#selector(id: string): string | undefined {
+		const choice = this.#choices.find(candidate => modelOf(candidate) === id);
+		if (!choice) return id;
+		return choice === this.#choices[0] ? undefined : choice.value;
+	}
+
 	async #run(options: Partial<ClaudeStartOptions>, live = true): Promise<ClaudeClient> {
 		const { model, effort, mode } = this.#settings;
+		const selector = model === undefined ? undefined : this.#selector(model);
 		const claudeEffort = effort === undefined ? undefined : CLAUDE_EFFORTS[effort];
 		const { credentials } = this.#start;
-		const oauthToken = await credentials?.oauthToken(ANTHROPIC);
+		// The account picked when the conversation opened or the turn began; no other is asked for.
+		const oauthToken = this.#oauthToken;
 		const token = {};
 		if (live) {
 			this.#live = token;
 			this.#costSoFar = 0;
-			this.#oauthToken = oauthToken;
 		}
 		return ClaudeClient.start({
 			...(oauthToken !== undefined && { oauthToken }),
 			...(oauthToken !== undefined &&
-				credentials && { onTokenRefresh: async () => (await credentials.oauthToken(ANTHROPIC)) ?? null }),
+				credentials && {
+					onTokenRefresh: async () => {
+						const renewed = await credentials.oauthToken(ANTHROPIC);
+						// The process runs on the renewed one from now on.
+						if (this.#live === token) this.#oauthToken = renewed;
+						return renewed ?? null;
+					},
+				}),
 			binary: this.#binary,
 			cwd: this.#start.cwd,
 			...(this.#start.home && { configDir: this.#start.home }),
-			...(model && model !== "default" && { model }),
+			...(selector && { model: selector }),
 			...(claudeEffort && { effort: claudeEffort }),
 			permissionMode: mode.plan ? "plan" : "default",
 			// Another account's folder may go on with the conversation after a limit.
@@ -563,7 +499,7 @@ class ClaudeAgent implements Agent {
 		const client = this.#client;
 		if (!client) return;
 		if (settings.model !== before.model)
-			await client.setModel(settings.model === "default" ? undefined : settings.model);
+			await client.setModel(settings.model === undefined ? undefined : this.#selector(settings.model));
 		if (settings.effort !== before.effort) {
 			await client.setEffort(settings.effort === undefined ? undefined : CLAUDE_EFFORTS[settings.effort]);
 		}
@@ -597,7 +533,7 @@ class ClaudeAgent implements Agent {
 		this.#pending.delete(uuid);
 		// A steer taken into the running turn belongs to it; one that began a turn names that turn.
 		if (taken && pending.steer && this.#turn?.id !== uuid) this.#steered.add(uuid);
-		if (taken) this.#emit({ type: "input", id: pending.id });
+		if (taken) this.#emit({ type: "input", id: pending.id, position: this.#held++ });
 		pending.resolve(taken);
 	}
 
@@ -946,96 +882,15 @@ class ClaudeAgent implements Agent {
 			return;
 		}
 		if (message.error && this.#turn) this.#turn.error = said || message.error;
-		for (const block of message.message.content) {
-			const text = textBlock(block);
-			if (!(text instanceof type.errors)) {
-				if (!streamed && text.text) this.#emit({ type: "text", delta: text.text, ...(subagent && { subagent }) });
-				continue;
-			}
-			const thinking = thinkingBlock(block);
-			if (!(thinking instanceof type.errors)) {
-				if (!streamed && thinking.thinking) {
-					this.#emit({ type: "thinking", delta: thinking.thinking, ...(subagent && { subagent }) });
-				}
-				continue;
-			}
-			const call = toolUseBlock(block);
-			if (!(call instanceof type.errors)) this.#toolStart(call.id, call.name, call.input, subagent);
-		}
-	}
-
-	#toolStart(id: string, name: string, input: Record<string, unknown>, subagent: string | undefined): void {
-		this.#calls.set(id, { name, input });
-		if (!Object.hasOwn(NOT_CARDS, name)) {
-			this.#emit({ type: "tool_start", call: id, ...ompTool(name, input), ...(subagent && { subagent }) });
-			return;
-		}
-		if (name === "TodoWrite") {
-			const todos = todoInput(input);
-			if (!(todos instanceof type.errors)) {
-				this.#emit({ type: "plan", todos: todos.todos.map(todo => ({ text: todo.content, status: todo.status })) });
-			}
-			return;
-		}
-		if (name === "TaskUpdate") {
-			const update = taskUpdateInput(input);
-			if (update instanceof type.errors) return;
-			const task = this.#tasks.get(update.taskId);
-			if (update.status === "deleted") this.#tasks.delete(update.taskId);
-			else if (task)
-				this.#tasks.set(update.taskId, { text: update.subject ?? task.text, status: update.status ?? task.status });
-			this.#emit({ type: "plan", todos: [...this.#tasks.values()] });
-		}
+		this.#translate.blocks(message.message.content, subagent, streamed);
 	}
 
 	#results(message: Extract<ClaudeMessage, { type: "user" }>): void {
-		const { content } = message.message;
-		if (!Array.isArray(content)) return;
-		const subagent = message.parent_tool_use_id ?? undefined;
-		for (const block of content) {
-			const result = toolResultBlock(block);
-			if (result instanceof type.errors) continue;
-			const call = this.#calls.get(result.tool_use_id);
-			this.#calls.delete(result.tool_use_id);
-			if (!call) continue;
-			if (Object.hasOwn(NOT_CARDS, call.name)) {
-				const created = call.name === "TaskCreate" ? taskCreated(message.tool_use_result) : undefined;
-				if (created && !(created instanceof type.errors)) {
-					this.#tasks.set(created.task.id, { text: created.task.subject, status: "pending" });
-					this.#emit({ type: "plan", todos: [...this.#tasks.values()] });
-				}
-				continue;
-			}
-			const shown = ompTool(call.name, call.input);
-			const changes: FileChange[] = [];
-			const patch = patched(message.tool_use_result);
-			if (!(patch instanceof type.errors) && patch.structuredPatch.length > 0) {
-				const file = sessionPath(this.#start.cwd, patch.filePath);
-				changes.push({
-					path: file,
-					kind: patch.type === "create" ? "add" : "update",
-					diff: unifiedDiff(file, patch.structuredPatch),
-				});
-			}
-			const sources: { title: string; url: string }[] = [];
-			const search = shown.tool === "web_search" ? searched(message.tool_use_result) : undefined;
-			if (search && !(search instanceof type.errors)) {
-				for (const item of search.results) {
-					const hits = searchHits(item);
-					if (!(hits instanceof type.errors))
-						sources.push(...hits.content.map(hit => ({ title: hit.title, url: hit.url })));
-				}
-			}
-			this.#emit({
-				type: "tool_end",
-				call: result.tool_use_id,
-				output: textOf(result.content),
-				isError: result.is_error ?? false,
-				...(changes.length > 0 && { changes }),
-				...(sources.length > 0 && { sources }),
-				...(subagent && { subagent }),
-			});
-		}
+		this.#translate.results(
+			message.message.content,
+			message.tool_use_result,
+			message.parent_tool_use_id ?? undefined,
+		);
 	}
 
 	/** Tells the conversation's title when Claude has one that was not told yet. */
@@ -1056,7 +911,7 @@ class ClaudeAgent implements Agent {
 			ask.resolve(ask.reply({ type: "cancel" }));
 		}
 		this.#streamed.clear();
-		this.#calls.clear();
+		this.#translate.endTurn();
 		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
 		const next = this.#nextSettings;
 		this.#nextSettings = undefined;

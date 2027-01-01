@@ -318,7 +318,9 @@ async function open(sessions: HubSession[], windows: TerminalWindow[], width = 1
 						? { projects: [{ cwd: "/work/shop", at: 1 }], sessions: [saved] }
 						: request.op === "start"
 							? { pid: 9, window: "@9" }
-							: undefined;
+							: request.op === "agents"
+								? [{ id: "codex", name: "Codex" }]
+								: undefined;
 				// A start answers once the test lets it.
 				void (request.op === "start" ? noted.startGate : Promise.resolve()).then(() => {
 					if (request.op === "start") {
@@ -1177,6 +1179,11 @@ test("starts and resumes sessions, and goes to them", async () => {
 	await home.press("enter");
 	await Bun.sleep(30);
 	expect(home.asked("start")[2]).toMatchObject({ cwd: import.meta.dir });
+	// Another agent, chosen in the same panel.
+	await home.press("ctrl+\\", "n", "shift+tab");
+	expect(home.screen()).toContain("with Codex");
+	await home.press("s", "h", "o", "p", "enter");
+	expect(home.asked("start")[3]).toMatchObject({ cwd: "/work/shop", agent: "codex" });
 });
 
 test("gives a session its supervisor, another one, and none", async () => {

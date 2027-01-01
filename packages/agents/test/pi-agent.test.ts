@@ -91,9 +91,10 @@ describe("pi as an agent over its RPC", () => {
 
 		await run.agent.prompt({ id: "1", text: "work" });
 		const turn = await run.turn();
+		// The input's place among the conversation's inputs, as pi counts them.
 		expect(turn.slice(0, 2)).toEqual([
 			{ type: "turn_start", turn: "1" },
-			{ type: "input", id: "1" },
+			{ type: "input", id: "1", position: 0 },
 		]);
 		expect(turn.find(event => event.type === "thinking")).toEqual({ type: "thinking", delta: "Hmm." });
 		expect(text(turn)).toBe("Working on standin/model-b at high.Done.");
@@ -130,8 +131,8 @@ describe("pi as an agent over its RPC", () => {
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
 		const steered = await run.turn();
 		expect(steered.filter(event => event.type === "input")).toEqual([
-			{ type: "input", id: "1" },
-			{ type: "input", id: "2" },
+			{ type: "input", id: "1", position: 0 },
+			{ type: "input", id: "2", position: 1 },
 		]);
 		expect(text(steered)).toBe("Waiting.Heard: also this");
 
@@ -151,7 +152,7 @@ describe("pi as an agent over its RPC", () => {
 		const asked = await run.turn();
 		expect(text(asked)).toBe("You chose Blue.");
 		expect(await meanwhile).toBe(false);
-		expect(asked.filter(event => event.type === "input")).toEqual([{ type: "input", id: "4" }]);
+		expect(asked.filter(event => event.type === "input")).toEqual([{ type: "input", id: "4", position: 3 }]);
 
 		// Stats that fail leave no turn open.
 		await run.agent.prompt({ id: "4c", text: "nostats" });
@@ -243,8 +244,9 @@ describe("pi as an agent over its RPC", () => {
 		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });
 		await run.agent.prompt({ id: "1", text: "key" });
 		expect(text(await run.turn())).toBe("Key: token-1 of anthropic, links sessions settings.json");
-		// Only the provider it runs is asked: a renewal is of that account.
-		expect(new Set(asked)).toEqual(new Set(["anthropic"]));
+		// Only the provider it runs is asked, once as the conversation opens and once before the turn: the session's
+		// pick, and a renewal is of that account.
+		expect(asked).toEqual(["anthropic", "anthropic"]);
 
 		// Renewed between turns: a new process on the same conversation.
 		token = "token-2";
@@ -272,11 +274,92 @@ describe("pi as an agent over its RPC", () => {
 		await run.agent.configure({ ...SETTINGS, model: "anthropic/claude-a" });
 		await run.agent.prompt({ id: "7", text: "crash" });
 		await run.next(is("exit"));
+		await run.agent.close();
 		expect(await fs.readdir(folders.homes)).toEqual([]);
 
 		const again = await start(dir, { credentials, folders });
 		const held = await again.agent.open(id, SETTINGS);
 		expect(held.inputs?.map(input => input.text)).toEqual(["key", "key", "refused", "wait", "go on", "key", "crash"]);
+		await again.agent.close();
+		expect(await fs.readdir(folders.homes)).toEqual([]);
+	});
+
+	it("runs with no model chosen on Omoi Agent's account of pi's default model's provider, pi's own sign-in to it run out", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const folders = FOLDERS(dir);
+		await fs.mkdir(path.join(folders.own, "sessions"), { recursive: true });
+		await Bun.write(
+			path.join(folders.own, "settings.json"),
+			JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt-5.5" }),
+		);
+		await Bun.write(
+			path.join(folders.own, "auth.json"),
+			JSON.stringify({
+				"openai-codex": { type: "oauth", access: "own-access", refresh: "own-refresh", expires: 1 },
+			}),
+		);
+		const previous = Bun.env.PI_CODING_AGENT_DIR;
+		Bun.env.PI_CODING_AGENT_DIR = folders.own;
+		try {
+			// No account of Omoi Agent: pi's own sign-in, run out. One failure, one error, the model pi runs named.
+			const own = await start(dir, { folders });
+			expect((await own.agent.open(undefined, SETTINGS)).model).toBe("openai-codex/gpt-5.5");
+			await own.agent.prompt({ id: "1", text: "key" });
+			const out = await own.turn();
+			expect(out.filter(event => event.type === "signed_out")).toHaveLength(1);
+			expect(out.some(event => event.type === "notice")).toBe(false);
+			expect(out.at(-1)).toMatchObject({ type: "turn_end", reason: "signed_out" });
+			await own.agent.close();
+
+			// An account of that provider: its token from the first turn, on pi's default model.
+			const credentials: AgentCredentials = {
+				oauthToken: async provider => (provider === "openai-codex" ? "token-1" : undefined),
+			};
+			const run = await start(dir, { credentials, folders });
+			expect((await run.agent.open(undefined, SETTINGS)).model).toBe("openai-codex/gpt-5.5");
+			await run.agent.prompt({ id: "1", text: "key" });
+			expect(text(await run.turn())).toBe("Key: token-1, links sessions settings.json");
+			await run.agent.close();
+		} finally {
+			if (previous === undefined) delete Bun.env.PI_CODING_AGENT_DIR;
+			else Bun.env.PI_CODING_AGENT_DIR = previous;
+		}
+	});
+
+	it("sends nothing of a prompt stopped while its account is asked for, and tells an end before its tokens go", async () => {
+		await using dir = await TempDir.create("@pi-agent-");
+		const folders = FOLDERS(dir);
+		await fs.mkdir(path.join(folders.own, "sessions"), { recursive: true });
+		let hold: PromiseWithResolvers<void> | undefined;
+		const credentials: AgentCredentials = {
+			oauthToken: async provider => {
+				await hold?.promise;
+				return provider === "anthropic" ? "token-1" : undefined;
+			},
+		};
+		const run = await start(dir, { credentials, folders });
+		const { id } = await run.agent.open(undefined, { ...SETTINGS, model: "anthropic/claude-a" });
+		hold = Promise.withResolvers<void>();
+		const prompted = run.agent.prompt({ id: "1", text: "hello" });
+		await run.agent.stop();
+		hold.resolve();
+		await expect(prompted).rejects.toThrow();
+		expect(run.events.some(event => event.type === "turn_start")).toBe(false);
+		hold = undefined;
+
+		// Its folder cannot go: the end is told all the same, and the folder goes with the next one.
+		await fs.chmod(folders.homes, 0o500);
+		try {
+			await run.agent.prompt({ id: "2", text: "crash" });
+			expect(await run.next(is("exit"))).toEqual({ type: "exit", error: "pi exited with code 3" });
+		} finally {
+			await fs.chmod(folders.homes, 0o700);
+		}
+		expect(await fs.readdir(folders.homes)).toHaveLength(1);
+		const again = await start(dir, { credentials, folders });
+		const held = await again.agent.open(id, SETTINGS);
+		expect(held.inputs?.map(input => input.text)).toEqual(["crash"]);
+		expect(await fs.readdir(folders.homes)).toHaveLength(1);
 		await again.agent.close();
 		expect(await fs.readdir(folders.homes)).toEqual([]);
 	});
@@ -360,6 +443,8 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 		await run.agent.prompt({ id: "3b", text: "/session" });
 		const local = await run.turn();
 		expect(local.map(event => event.type)).toEqual(["turn_start", "input", "turn_end"]);
+		// Taken, and no input omp holds: it has no position among them.
+		expect(local[1]).toEqual({ type: "input", id: "3b" });
 		expect(local.at(-1)).toMatchObject({ reason: "done" });
 
 		// Turn 1 holds "wait" and its steer; turn 3 the second "wait".

@@ -12,7 +12,7 @@ use gtk::{gdk, gio};
 use omoi_core::conversation::{BlockKind, Conversation, Ours, Outcome};
 use omoi_core::copy::{Image, Pending};
 use omoi_core::drafts;
-use omoi_core::note::{Note, Passage, messages};
+use omoi_core::note::{self, Note};
 use omoi_core::question::{Number, Question, number};
 use omoi_core::rows::Row;
 use omoi_core::step::Kind;
@@ -900,7 +900,7 @@ impl ConversationView {
 			return;
 		}
 		let images = draft.images();
-		if text.trim().is_empty() && images.is_empty() {
+		if text.trim().is_empty() && images.is_empty() && draft.notes.is_empty() {
 			return;
 		}
 		if let (true, Ok(typed)) = (images.is_empty(), text.trim().parse::<usize>()) {
@@ -924,11 +924,17 @@ impl ConversationView {
 			}
 		}
 		let sent: Vec<u64> = draft.pictures.iter().map(|picture| picture.id).collect();
-		match self.chat.send_for(&key, text, images, true) {
+		let with_notes = note::message(&text, &draft.notes);
+		let noted: Vec<String> = if with_notes.is_some() { draft.notes.iter().map(|note| note.id.clone()).collect() } else { Vec::new() };
+		match self.chat.send_for(&key, with_notes.unwrap_or(text), images, true) {
 			Ok(()) => {
 				buffer.set_text("");
-				self.computer.drafts.borrow_mut().sent_pictures(&key, &sent);
+				let mut drafts = self.computer.drafts.borrow_mut();
+				drafts.sent_pictures(&key, &sent);
+				drafts.remove_notes(&key, &noted);
+				drop(drafts);
 				self.update_images();
+				self.update_notes();
 				self.to_end();
 			}
 			Err(why) => (self.toast)(why),
@@ -1080,30 +1086,13 @@ impl ConversationView {
 	// MARK: Notes
 
 	fn connect_notes(self: &Rc<Self>) {
-		let send = gtk::Button::builder().label("Send").css_classes(["flat", "accent"]).build();
 		let clear = gtk::Button::builder().label("Clear").css_classes(["flat"]).build();
 		self.notes_tray.append(&clear);
-		self.notes_tray.append(&send);
-		let weak = Rc::downgrade(self);
-		send.connect_clicked(move |_| {
-			let Some(view) = weak.upgrade() else { return };
-			let key = view.draft_key.borrow().clone();
-			let notes = view.computer.drafts.borrow().get(&key).notes;
-			// The comments on each passage go as one message; each goes from the tray once it is kept to be sent.
-			for (message, ids) in messages(&notes) {
-				match view.chat.send_for(&key, message, Vec::new(), false) {
-					Ok(()) => view.computer.drafts.borrow_mut().remove_notes(&key, &ids),
-					Err(why) => (view.toast)(why),
-				}
-			}
-			view.to_end();
-			view.update_notes();
-		});
 		let weak = Rc::downgrade(self);
 		clear.connect_clicked(move |_| {
 			if let Some(view) = weak.upgrade() {
 				let key = view.draft_key.borrow().clone();
-				let ids: Vec<String> = view.computer.drafts.borrow().get(&key).notes.into_iter().map(|(_, note)| note.id).collect();
+				let ids: Vec<String> = view.computer.drafts.borrow().get(&key).notes.into_iter().map(|note| note.id).collect();
 				view.computer.drafts.borrow_mut().remove_notes(&key, &ids);
 				view.update_notes();
 			}
@@ -1114,7 +1103,7 @@ impl ConversationView {
 		let key = self.draft_key.borrow().clone();
 		let count = self.computer.drafts.borrow().get(&key).notes.len();
 		self.notes_tray.set_visible(count > 0);
-		self.notes_label.set_label(&if count == 1 { "1 comment".to_owned() } else { format!("{count} comments") });
+		self.notes_label.set_label(&if count == 1 { "1 comment goes with your next message".to_owned() } else { format!("{count} comments go with your next message") });
 	}
 
 	/// A field under what is selected in a label: what is written there is a comment on it, kept until the comments are
@@ -1147,8 +1136,8 @@ impl ConversationView {
 			Rc::new(move || {
 				let text = field.upgrade().map(|field| field.text().to_string()).unwrap_or_default();
 				let (Some(view), Some(popover), false) = (weak.upgrade(), popover.upgrade(), text.trim().is_empty()) else { return };
-				let passage = Passage { kind: kind.to_owned(), text: shown.clone() };
-				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(glib::uuid_string_random().into(), range.clone(), &shown, text));
+				let note = Note { source: Some(note::source(kind, &shown)), ..Note::new(glib::uuid_string_random().into(), range.clone(), &shown, text) };
+				view.computer.drafts.borrow_mut().add_note(&key, note);
 				view.update_notes();
 				popover.popdown();
 			})

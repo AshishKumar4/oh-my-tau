@@ -43,7 +43,7 @@
 <header class="top">
 <a class="home" href="#top" aria-label="Omoi"><svg viewBox="4.59 4.78 50.81 50.81" overflow="visible" aria-hidden="true"><use href="#mark"/></svg>
 <svg class="word" viewBox="0 0 410.93 134" role="img" aria-label="Omoi"><circle cx="47" cy="84.64" r="38.41" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><path d="M122.21 123.05V77.05a30.82 30.82 0 0 1 61.64 0V123.05M183.85 77.05a30.82 30.82 0 0 1 61.64 0V123.05" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><circle cx="320.7" cy="84.64" r="38.41" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><path d="M396.34 123.05V47.14" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><circle cx="396.34" cy="17.08" r="11.84" fill="var(--dot)"/></svg></a>
-<nav aria-label="On this page"><a href="#terminal">Terminal</a><a href="#desk">Mac and Linux</a><a href="#phone">iPhone</a><a href="#agent">Agent</a><a href="#install">Install</a><a href="https://github.com/AshishKumar4/omoi">GitHub</a></nav>
+<nav aria-label="On this page"><a href="#terminal">Terminal</a><a href="#desk">Mac and Linux</a><a href="#phone">iPhone</a><a href="#agents">Agents</a><a href="#install">Install</a><a href="https://github.com/AshishKumar4/omoi">GitHub</a></nav>
 </header>
 
 <main id="top">
@@ -88,6 +88,13 @@
 </div>
 </section>
 
+<section id="agents">
+<div class="words"><h2>The agent you want</h2>
+<p>Choose it when you start: Omoi Agent, Codex, Claude Code, agy, pi or Oh My Pi. Each runs as the program you know, with its own tools, models and settings. The conversation is the same for all of them, on every screen.</p></div>
+<figure class="frame wide" role="img" aria-label="The Omoi app for the Mac. New starts a Codex session, a question of Claude Code is answered, and a change by agy is opened, each in the same kind of conversation."><div class="mac" data-mac="agents"></div></figure>
+<p class="under live" id="agents-says" aria-hidden="true"></p>
+</section>
+
 <section id="reach">
 <div class="words"><h2>How they connect</h2>
 <p>Your devices connect to your computers over your own Tailscale network, or over SSH. No server of mine is in between.</p></div>
@@ -102,7 +109,7 @@
 
 <section id="agent">
 <div class="words"><h2>Omoi Agent</h2>
-<p>The coding agent in your sessions. I build it on <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. It works with Claude, ChatGPT, Gemini, API keys and local models.</p></div>
+<p>The coding agent that comes with Omoi. I build it on <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. It works with Claude, ChatGPT, Gemini, API keys and local models.</p></div>
 <div class="cards">
 <article><figure class="pic" data-pic="tools" aria-hidden="true"></figure><h3>Tools a model knows</h3><p>Claude, Codex and Gemini models see the tool names and instructions of their own clients. Omoi runs the tools.</p></article>
 <article><figure class="pic" data-pic="fork" aria-hidden="true"></figure><h3>Shared context</h3><p>A subagent can start as a fork of the conversation. It has read what the agent has read.</p></article>
@@ -116,7 +123,7 @@
 <section id="all">
 <div class="words"><h2>All of it</h2></div>
 <div class="all">
-<div><h3>Sessions</h3><ul><li>Start in any folder, or go on with a saved one</li><li>Sorted by what needs you, what replied, what works</li><li>An alert when a session answers</li><li>Rename, fork, find, end</li><li>Several computers in one app</li></ul></div>
+<div><h3>Sessions</h3><ul><li>Start in any folder, or go on with a saved one</li><li>Omoi Agent, Codex, Claude Code, agy, pi, Oh My Pi</li><li>Sorted by what needs you, what replied, what works</li><li>An alert when a session answers</li><li>Rename, fork, find, end</li><li>Several computers in one app</li></ul></div>
 <div><h3>Conversation</h3><ul><li>Live, with thinking, commands and edits</li><li>Steps fold into one line</li><li>Select text, copy it or comment on it</li><li>Steer, queue, edit what is queued, stop</li><li>Photos, files and dictation</li><li>Tables, code and diffs in color</li></ul></div>
 <div><h3>Terminals</h3><ul><li>Every tmux window, with all its panes</li><li>Your own prefix and keys</li><li>Split, drag, resize</li><li>Mouse, scrollback, copy on select</li></ul></div>
 <div><h3>Agents</h3><ul><li>Subagents, each with its own conversation</li><li>Background jobs that run for hours</li><li>To-dos, goals, plan mode</li><li>An advisor that reads along</li><li>Prompts sent later, or when a limit resets</li></ul></div>
