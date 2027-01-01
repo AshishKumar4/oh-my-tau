@@ -260,8 +260,13 @@ describe("a Codex session", () => {
 		await client.next(liveEnd);
 		await client.call({ type: "prompt", message: "edit a.txt", submission: "m2" });
 		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("Edited."));
+		// Compacting shows as it runs, and when done leaves the mark Omoi Agent's compactions leave.
+		const from = client.frames.length;
 		const compacted = await client.call({ type: "compact" });
 		expect(compacted.answer.success).toBe(true);
+		expect(isRecord(compacted.answer.data) && compacted.answer.data.firstKeptEntryId).toBeDefined();
+		expect(client.indexOf(frame => isRecord(frame.status) && frame.status.compacting === true, from)).toBeGreaterThan(-1);
+		expect(client.indexOf(frame => isRecord(frame.entry) && frame.entry.type === "compaction", from)).toBeGreaterThan(-1);
 
 		const log = await running.log();
 		expect(requestsOf(log, "thread/compact/start")).toEqual([{ threadId: running.session.conversation }]);
