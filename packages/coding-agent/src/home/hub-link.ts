@@ -2,6 +2,7 @@
  * Home's end of a hub: the live session list, and requests by name. It speaks the frames a phone does (remote/hub.ts),
  * so the hub can as well be on another PC.
  */
+import type { AgentOffer } from "@oh-my-pi/agents/known";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import type { HubSession } from "../remote/hub";
 import type { RecentWork } from "../remote/pc";
@@ -14,6 +15,8 @@ export interface HubPipe {
 /** What a hub answers, by request. */
 interface HubAnswers {
 	recent: RecentWork;
+	/** The agents a session can run beside Omoi Agent. */
+	agents: AgentOffer[];
 	/** The new session, and the window it runs in. */
 	start: { pid: number; window: string };
 	answer: undefined;

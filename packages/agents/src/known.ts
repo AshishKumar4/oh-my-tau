@@ -32,6 +32,11 @@ export function knownAgent(kind: AgentKind): KnownAgent {
 	return known;
 }
 
+/** The name of an agent; of one Omoi does not know, its kind. */
+export function agentName(kind: AgentKind): string {
+	return KNOWN_AGENTS.find(agent => agent.kind === kind)?.name ?? kind;
+}
+
 export function agentOffers(): Promise<AgentOffer[]> {
 	return Promise.all(
 		KNOWN_AGENTS.map(async ({ kind, name, find }) => {
