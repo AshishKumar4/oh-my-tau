@@ -181,8 +181,9 @@ class AcpAgent implements Agent {
 	#config: SessionConfigOption[] = [];
 	#modes: SessionModeState | undefined;
 	#turn: Turn | undefined;
-	/** The inputs the conversation holds, as the agent counts them: the next one's position. */
-	#held = 0;
+	/** The inputs the conversation holds, as the agent counts them: the next one's position; undefined where its
+	 * loading could not count them surely. */
+	#held: number | undefined = 0;
 	#prompts = 0;
 	/** The user's words the conversation held when it was loaded. */
 	#loading: HeldInput[] | undefined;
@@ -196,8 +197,11 @@ class AcpAgent implements Agent {
 	#work: Promise<void> = Promise.resolve();
 	/** Prompts a steer replaced: the agent took the steer when the replaced one answers. */
 	readonly #replacements = new Map<number, { taken(): void; failed(): void }>();
-	/** The message the last user words of a loading conversation belong to. */
-	#loadingMessage: string | undefined;
+	/** The last chunk of the user's words told while a conversation loads, with its message's id where it has one;
+	 * undefined after anything else of a turn. */
+	#loadingLast: { id: string | undefined; text: boolean } | undefined;
+	/** The loading conversation told the user's words that might be one message or two. */
+	#loadingUnsure = false;
 	#capabilities: AgentCapabilities | undefined;
 	#commands: AvailableCommand[] = [];
 
@@ -281,9 +285,12 @@ class AcpAgent implements Agent {
 			this.#config = created.configOptions ?? [];
 			this.#modes = created.modes ?? undefined;
 		}
-		const inputs = this.#loading;
+		// A conversation whose inputs cannot be counted surely has none known: a message in doubt is the user's to tell.
+		const inputs = this.#loadingUnsure ? undefined : this.#loading;
 		this.#loading = undefined;
-		this.#held = inputs?.length ?? 0;
+		this.#loadingLast = undefined;
+		this.#loadingUnsure = false;
+		this.#held = conversation ? inputs?.length : 0;
 		await this.#configure(settings);
 		const model = this.#option("model");
 		const effort = this.#option("thought_level");
@@ -291,7 +298,7 @@ class AcpAgent implements Agent {
 			id: this.#session,
 			...(model?.type === "select" && { model: model.currentValue }),
 			...(effort?.type === "select" && { effort: effort.currentValue }),
-			// agy tells the whole conversation again as it loads it.
+			// An ACP agent tells the whole conversation again as it loads it.
 			...(inputs && { inputs, inputsFrom: 0 }),
 		};
 	}
@@ -462,7 +469,7 @@ class AcpAgent implements Agent {
 		} else {
 			this.#replacements.set(replaced, {
 				taken: () => {
-					this.#emit({ type: "input", id: input.id, position: this.#held++ });
+					this.#emit({ type: "input", id: input.id, ...this.#place() });
 					outcome.resolve("taken");
 				},
 				failed: () => outcome.resolve(new Error(`The turn ended before ${this.#spec.name} took it`)),
@@ -533,7 +540,8 @@ class AcpAgent implements Agent {
 
 	/** The agent took the turn's first prompt: it begins, the prompt the next input the conversation holds. */
 	#begin(): void {
-		if (this.#turn?.life.begin(this.#held)) this.#held++;
+		const held = this.#held;
+		if (this.#turn?.life.begin(held) && held !== undefined) this.#held = held + 1;
 	}
 
 	#endTurn(reason: TurnEndReason, error: string | undefined): void {
@@ -627,24 +635,41 @@ class AcpAgent implements Agent {
 		}
 	}
 
-	/** While a conversation loads, the agent tells it again: the user's words and pictures are kept, for `inputs`. */
+	/** The next input's position, where the conversation's inputs are counted: it is taken. */
+	#place(): { position?: number } {
+		const held = this.#held;
+		if (held === undefined) return {};
+		this.#held = held + 1;
+		return { position: held };
+	}
+
+	/**
+	 * While a conversation loads, the agent tells it again: the user's words and pictures are kept, for `inputs`, a
+	 * message as the agent sends it, its pictures then its words. Chunks that follow each other with nothing of the
+	 * agent between are one message, unless their ids tell two apart; more after a message's words, without ids to
+	 * tell, is more of it or another one: then nothing counts the inputs surely.
+	 */
 	#load(update: SessionUpdate): void {
-		if (update.sessionUpdate !== "user_message_chunk") return;
-		const { content } = update;
-		if (content.type !== "text" && content.type !== "image") return;
 		const inputs = this.#loading;
 		if (!inputs) return;
-		const last = inputs.at(-1);
-		// Chunks of one message share its id, where the agent tells one.
-		const same = last !== undefined && update.messageId != null && this.#loadingMessage === update.messageId;
-		const held: HeldInput = same ? last : { text: "" };
+		if (update.sessionUpdate !== "user_message_chunk") {
+			this.#loadingLast = undefined;
+			return;
+		}
+		const { content } = update;
+		if (content.type !== "text" && content.type !== "image") return;
+		const id = update.messageId ?? undefined;
+		const last = this.#loadingLast;
+		const told = last?.id !== undefined && id !== undefined;
+		if (last?.text && !told) this.#loadingUnsure = true;
+		const held = last !== undefined && (!told || last.id === id) ? inputs.at(-1) : undefined;
 		const next: HeldInput =
 			content.type === "text"
-				? { ...held, text: held.text + content.text }
-				: { ...held, images: (held.images ?? 0) + 1 };
-		if (same) inputs[inputs.length - 1] = next;
+				? { ...held, text: (held?.text ?? "") + content.text }
+				: { ...held, text: held?.text ?? "", images: (held?.images ?? 0) + 1 };
+		if (held) inputs[inputs.length - 1] = next;
 		else inputs.push(next);
-		this.#loadingMessage = update.messageId;
+		this.#loadingLast = { id, text: content.type === "text" };
 	}
 
 	async #progress(id: string, update: ToolCallUpdate): Promise<void> {
