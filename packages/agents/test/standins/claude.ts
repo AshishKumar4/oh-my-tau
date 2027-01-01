@@ -53,7 +53,9 @@ if (resumed) {
 		.readFileSync(transcript(resumed), "utf8")
 		.split("\n")
 		.filter(line => line.trim())
-		.map(line => JSON.parse(line));
+		.map(line => JSON.parse(line))
+		// Titles and the like are no messages.
+		.filter(entry => typeof entry.uuid === "string");
 	const at = flag("--resume-session-at") ?? entries.at(-1)?.uuid ?? null;
 	if (at && !entries.some(entry => entry.uuid === at)) {
 		process.stderr.write(`No message found with message.uuid of: ${at}\n`);
@@ -174,6 +176,13 @@ async function permitted(name: string, input: Record<string, unknown>, id: strin
 }
 
 function result(fields: { subtype?: string; isError?: boolean; text?: string; terminal?: string; errors?: string[] }) {
+	// Claude names a conversation by its first turn, in the saved conversation only.
+	if (!fs.readFileSync(transcript(sessionId), "utf8").includes('"ai-title"')) {
+		fs.appendFileSync(
+			transcript(sessionId),
+			`${JSON.stringify({ type: "ai-title", aiTitle: "A stand-in's work", sessionId })}\n`,
+		);
+	}
 	write({
 		type: "result",
 		subtype: fields.subtype ?? "success",
@@ -199,9 +208,10 @@ function result(fields: { subtype?: string; isError?: boolean; text?: string; te
 	});
 }
 
-async function runTurn(text: string, uuid: string | undefined) {
+async function runTurn(text: string, uuid: string | undefined, content: unknown) {
 	taken = uuid ? [uuid] : [];
-	save({ type: "user", uuid: uuid ?? crypto.randomUUID(), message: { role: "user", content: text } });
+	// Kept as it came: words, pictures or both.
+	save({ type: "user", uuid: uuid ?? crypto.randomUUID(), message: { role: "user", content } });
 	write({
 		type: "system",
 		subtype: "init",
@@ -525,7 +535,7 @@ async function runTurn(text: string, uuid: string | undefined) {
 	}
 }
 
-const queue: { text: string; uuid?: string }[] = [];
+const queue: { text: string; uuid?: string; content: unknown }[] = [];
 let running = false;
 
 async function drain() {
@@ -533,7 +543,7 @@ async function drain() {
 	running = true;
 	while (queue.length) {
 		const next = queue.shift();
-		if (next) await runTurn(next.text, next.uuid);
+		if (next) await runTurn(next.text, next.uuid, next.content);
 	}
 	running = false;
 }
@@ -582,15 +592,25 @@ process.stdin.on("data", chunk => {
 						models: [
 							{
 								value: "default",
-								displayName: "Default",
-								description: "Standin",
+								resolvedModel: "claude-standin-1",
+								displayName: "Default (recommended)",
+								description: "Use the default model (currently Standin 1) · $1/$2 per Mtok",
+								supportsEffort: true,
+								supportedEffortLevels: ["low", "medium", "high"],
+							},
+							{
+								value: "standin",
+								resolvedModel: "claude-standin-1",
+								displayName: "Standin",
+								description: "Standin 1 · For everything · $1/$2 per Mtok",
 								supportsEffort: true,
 								supportedEffortLevels: ["low", "medium", "high"],
 							},
 							{
 								value: "claude-standin-2",
+								resolvedModel: "claude-standin-2",
 								displayName: "Standin 2",
-								description: "Faster",
+								description: "Standin 2 · Faster",
 								supportsEffort: false,
 							},
 						],
@@ -638,7 +658,7 @@ process.stdin.on("data", chunk => {
 				turn.steer(text, frame.uuid);
 				continue;
 			}
-			queue.push({ text, uuid: frame.uuid });
+			queue.push({ text, uuid: frame.uuid, content: frame.message.content });
 			void drain();
 		}
 	}

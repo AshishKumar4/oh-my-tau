@@ -4,7 +4,9 @@
  * makes one it does not have, omp's `--resume <id>` does not. Each prompt's first word picks what the run does:
  * `work` (thinking, text, a command whose output grows, an edit with its patch, a subagent in omp, usage), `ask` (an
  * extension's dialog), `wait` (holds until a steer or an abort), `fail` (a provider's limit), `signout` (pi's own
- * sign-in ran out), `key` (tells the key it runs on, and the links of its folder), anything else (one line of text).
+ * sign-in ran out), `key` (tells the key it runs on, the links of its folder, and whether it has a sign-in of Claude
+ * Code), `nostats` (its stats fail once), `crash` (prints a marker every way it can, then exits with 3), anything else
+ * (one line of text).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -70,6 +72,8 @@ function key(): string {
 	const seen = [...args, ...Object.values(process.env)].some(value => value?.includes("token"));
 	return `${auth[session.model.provider]?.key ?? "none"}, links ${links.join(" ")}${seen ? ", in argv or env" : ""}`;
 }
+
+let failStats = false;
 const respond = (id: string | undefined, command: string, data?: unknown) =>
 	write({ id, type: "response", command, success: true, ...(data !== undefined && { data }) });
 
@@ -210,8 +214,17 @@ async function runPrompt(text: string, request: string | undefined) {
 			);
 			break;
 		case "key":
-			say(`Key: ${key()}`);
+			say(`Key: ${key()}${process.env.CLAUDE_CODE_OAUTH_TOKEN === undefined ? "" : ", with Claude Code's sign-in"}`);
 			break;
+		case "nostats":
+			failStats = true;
+			say("No stats.");
+			break;
+		case "crash":
+			process.stdout.write("not json: crash-marker\n");
+			write({ type: "message_end", message: "crash-marker" });
+			process.stderr.write("crash-marker\n");
+			process.exit(3);
 		default:
 			say(`Echo: ${text}`);
 	}
@@ -273,6 +286,11 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type, { messages: session.users });
 				break;
 			case "get_session_stats":
+				if (failStats) {
+					failStats = false;
+					write({ id, type: "response", command: command.type, success: false, error: "No stats now" });
+					break;
+				}
 				respond(id, command.type, { contextUsage: { tokens: 4200, contextWindow: 128000, percent: 3 } });
 				break;
 			case "prompt":

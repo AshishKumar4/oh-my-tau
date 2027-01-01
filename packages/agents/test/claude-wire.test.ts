@@ -86,7 +86,7 @@ describe("Claude Code wire", () => {
 		await using dir = await TempDir.create("@claude-wire-");
 		const run = await startStandin(dir, { account: "ada@example.com", model: "claude-standin-1" });
 		expect(run.client.info.account?.email).toBe("ada@example.com");
-		expect(run.client.info.models?.map(model => model.value)).toEqual(["default", "claude-standin-2"]);
+		expect(run.client.info.models?.map(model => model.value)).toEqual(["default", "standin", "claude-standin-2"]);
 
 		await run.client.send({ text: "work", uuid: "00000000-0000-4000-8000-000000000001" });
 		const turn = await run.turn();
@@ -153,7 +153,7 @@ describe("Claude Code wire", () => {
 	it("starts on a saved conversation, a copy of it, or signed out", async () => {
 		await using dir = await TempDir.create("@claude-wire-");
 		const missing = startStandin(dir, { account: "ada@example.com", resume: "11111111-1111-4111-8111-111111111111" });
-		await expect(missing).rejects.toThrow("No conversation found");
+		await expect(missing).rejects.toThrow();
 		const first = await startStandin(dir, {
 			account: "ada@example.com",
 			sessionId: "11111111-1111-4111-8111-111111111111",
@@ -201,10 +201,10 @@ describe("Claude Code wire", () => {
 		await run.client.close();
 	});
 
-	it("fails to start with what the program said when it cannot run", async () => {
+	it("fails to start when the program cannot run, in Omoi's words and not in what it printed", async () => {
 		await using dir = await TempDir.create("@claude-wire-");
 		const broken = dir.join("claude");
-		await Bun.write(broken, "#!/bin/sh\necho 'claude: cannot read settings' >&2\nexit 3\n");
+		await Bun.write(broken, "#!/bin/sh\necho 'claude: cannot read settings' >&2\necho 'not json either'\nexit 3\n");
 		await Bun.$`chmod 755 ${broken}`;
 		const start = ClaudeClient.start({
 			binary: broken,
@@ -212,6 +212,12 @@ describe("Claude Code wire", () => {
 			onEvent: () => {},
 			onPermission: async () => ({ behavior: "deny", message: "no" }),
 		});
-		await expect(start).rejects.toThrow("cannot read settings");
+		const error = await start.then(
+			() => undefined,
+			(reason: unknown) => reason,
+		);
+		expect(error).toBeInstanceOf(Error);
+		expect(String(error)).not.toContain("cannot read settings");
+		expect(String(error)).not.toContain("not json");
 	});
 });

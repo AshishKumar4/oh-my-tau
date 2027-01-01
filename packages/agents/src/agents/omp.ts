@@ -76,6 +76,10 @@ export const OMP: RpcAgentSpec = {
 		const restored = decode(restoredQueue, await client.request({ type: "abort_and_restore_queue" }), "queue");
 		return restored.steering.length;
 	},
+	// The run is over: nothing is left to abort but the queue to take back.
+	dropQueue: async client => {
+		await client.request({ type: "abort_and_restore_queue" });
+	},
 	framing: "v2",
 	reasoningLevels: ["minimal", "low", "medium", "high", "xhigh"],
 	subagents: true,

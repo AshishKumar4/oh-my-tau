@@ -5,7 +5,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { RpcFrameDecoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { AgentProgram } from "../process";
+import { AgentProgram, frameProblem, programEnvironment } from "../process";
 import {
 	isKnownEvent,
 	type PiEvent,
@@ -27,7 +27,6 @@ export interface PiFault {
 export interface PiExit {
 	type: "exit";
 	code: number;
-	stderr: string;
 }
 
 export type PiClientEvent = PiEvent | PiFault | PiExit;
@@ -67,7 +66,7 @@ export class PiClient {
 		this.#program = new AgentProgram({
 			command: [options.binary, "--mode", "rpc", ...(options.args ?? [])],
 			cwd: options.cwd,
-			env: options.env ?? Bun.env,
+			env: programEnvironment(options.cwd, [], options.env),
 		});
 		this.closed = this.#read();
 		if (options.framing === "v2") {
@@ -117,14 +116,14 @@ export class PiClient {
 			this.#ended = true;
 			for (const pending of this.#pending.values()) pending.reject(this.#exitError());
 			this.#pending.clear();
-			this.#options.onEvent({ type: "exit", code, stderr: this.#program.stderr });
+			this.#options.onEvent({ type: "exit", code });
 		}
 	}
 
 	#receive(frame: Record<string, unknown>): void {
 		if (frame.type === "response") {
 			const response = piResponse(frame);
-			if (response instanceof type.errors) return this.#fault(frame, response.summary);
+			if (response instanceof type.errors) return this.#fault(frame, frameProblem(response));
 			const pending = response.id === undefined ? undefined : this.#pending.get(response.id);
 			if (!pending || response.id === undefined) return;
 			this.#pending.delete(response.id);
@@ -134,13 +133,13 @@ export class PiClient {
 		}
 		if (frame.type === "extension_ui_request") {
 			const request = uiRequest(frame);
-			if (request instanceof type.errors) return this.#fault(frame, request.summary);
+			if (request instanceof type.errors) return this.#fault(frame, frameProblem(request));
 			this.#options.onUiRequest(request);
 			return;
 		}
 		if (!isKnownEvent(frame)) return;
 		const event = piEvent(frame);
-		if (event instanceof type.errors) return this.#fault(frame, event.summary);
+		if (event instanceof type.errors) return this.#fault(frame, frameProblem(event));
 		this.#options.onEvent(event);
 	}
 
@@ -149,8 +148,6 @@ export class PiClient {
 	}
 
 	#exitError(): Error {
-		const stderr = this.#program.stderr;
-		const name = this.#options.name;
-		return new Error(stderr ? `${name} ended: ${stderr.split("\n").at(-1)}` : `${name} ended`);
+		return new Error(`${this.#options.name} ended`);
 	}
 }

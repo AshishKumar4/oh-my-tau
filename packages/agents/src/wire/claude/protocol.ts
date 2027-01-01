@@ -309,6 +309,8 @@ const modelInfo = type({
 	value: "string",
 	displayName: "string",
 	"description?": "string",
+	/** The model it stands for now: `claude-opus-5-6`. */
+	"resolvedModel?": "string",
 	"supportsEffort?": "boolean",
 	"supportedEffortLevels?": "string[]",
 	"supportsAdaptiveThinking?": "boolean",

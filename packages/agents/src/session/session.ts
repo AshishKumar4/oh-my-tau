@@ -13,7 +13,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TakenMessages } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
+import { messageLabel, TakenMessages } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -215,6 +215,7 @@ export class Session implements FollowedSession {
 			this.#line.push(waiting);
 			release();
 		}
+		this.#titleFromFirst();
 		await this.#agent().catch(() => undefined);
 		this.#recovered = true;
 		this.#ready.resolve();
@@ -665,6 +666,22 @@ export class Session implements FollowedSession {
 	#write(waiting: Waiting): void {
 		this.#steps.close();
 		this.sessionManager.appendMessage({ ...waiting.message, timestamp: Date.now() });
+		this.#titleFromFirst();
+	}
+
+	/**
+	 * A session the agent gave no title and the user no name is called by the first line of its first message, as omp's
+	 * lists call an untitled one; the agent's own title replaces it when it comes.
+	 */
+	#titleFromFirst(): void {
+		if (this.sessionManager.getSessionName()) return;
+		for (const entry of this.sessionManager.getBranch()) {
+			if (entry.type !== "message" || entry.message.role !== "user") continue;
+			const words = userWords(entry.message);
+			if (!words.trim()) continue;
+			void this.sessionManager.setSessionName(messageLabel(words), "auto");
+			return;
+		}
 	}
 
 	#onEvent(program: Agent, event: AgentEvent): void {
@@ -709,6 +726,7 @@ export class Session implements FollowedSession {
 					content: userContent(event.text, event.images),
 					timestamp: Date.now(),
 				});
+				this.#titleFromFirst();
 				return;
 			case "text":
 				if (event.subagent === undefined) this.#steps.text(event.delta);
@@ -1028,6 +1046,11 @@ export class Session implements FollowedSession {
 	#emit(event: AgentSessionEvent): void {
 		for (const listener of this.#listeners) listener(event);
 	}
+}
+
+function userWords(message: UserMessage): string {
+	if (typeof message.content === "string") return message.content;
+	return message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
 }
 
 function userContent(text: string, images: readonly ImageContent[] | undefined): UserMessage["content"] {

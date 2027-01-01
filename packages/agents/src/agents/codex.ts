@@ -53,6 +53,7 @@ import {
 	summaryPartAdded,
 	threadEvent,
 	threadListResult,
+	threadNameUpdated,
 	threadResult,
 	tokenUsageUpdated,
 	turnCompleted,
@@ -184,6 +185,7 @@ export class CodexAgent implements Agent {
 				});
 			if (resumed) {
 				this.#thread = resumed.thread.id;
+				if (resumed.thread.name) this.#emit({ type: "title", title: resumed.thread.name });
 				this.#policy = policy;
 				return {
 					id: resumed.thread.id,
@@ -488,6 +490,11 @@ export class CodexAgent implements Agent {
 			case "thread/compacted":
 				if (!(threadEvent(params) instanceof type.errors)) this.#emit({ type: "compaction", phase: "end" });
 				return;
+			case "thread/name/updated": {
+				const decoded = threadNameUpdated(params);
+				if (!(decoded instanceof type.errors) && decoded.threadName) this.#emit({ type: "title", title: decoded.threadName });
+				return;
+			}
 			case "account/rateLimits/updated": {
 				const decoded = rateLimitsUpdated(params);
 				if (decoded instanceof type.errors) return;
