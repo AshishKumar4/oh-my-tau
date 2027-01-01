@@ -11,7 +11,7 @@ import { sessionPath, unifiedDiff } from "../diff";
 import { mcpToolName } from "../mcp";
 import { textBlock, thinkingBlock, toolResultBlock, toolUseBlock } from "../wire/claude/protocol";
 import { branchOf, jsonRecords, type Link, type Step, type TimedEvent, TurnEnds, WentBack } from "../history";
-import { INTERRUPT_MARKERS, typedMessage } from "./claude-transcript";
+import { INTERRUPT_MARKERS, inputId, typedMessage } from "./claude-transcript";
 
 // Tool inputs as Claude Code's own tools take them, for the omp tool each stands for.
 const bashInput = type({ command: "string" });
@@ -310,13 +310,16 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 		turn = undefined;
 	};
 	let reached = after === undefined;
+	// The inputs' places among the conversation's, counted from its start, as `input` tells them live.
+	let position = 0;
 	for await (const record of jsonRecords(file)) {
 		if (typeof record.uuid !== "string" || !branch.has(record.uuid)) continue;
+		const step = claudeStep(record);
+		const place = step === "typed" ? position++ : undefined;
 		if (!reached) {
 			reached = record.uuid === after;
 			continue;
 		}
-		const step = claudeStep(record);
 		ends.take(record.uuid, step);
 		// A message typed: the turn before it is whole.
 		if (step === "typed") yield* ended();
@@ -332,9 +335,17 @@ export async function* claudeHistory(file: string, cwd: string, after?: string):
 		if (step === "typed") {
 			const typed = typedMessage(record);
 			const images = pictures(isRecord(message) ? message.content : undefined);
+			// Its record's uuid, the id it went with when it was ours, and its place.
 			told.push({
 				at: time,
-				event: { type: "user_message", text: typed?.text ?? "", ...(images.length > 0 && { images }) },
+				event: {
+					type: "user_message",
+					text: typed?.text ?? "",
+					...(images.length > 0 && { images }),
+					entry: record.uuid,
+					id: inputId(record.uuid),
+					...(place !== undefined && { position: place }),
+				},
 			});
 		} else if (step === "closes") {
 			turn.reason = "stopped";

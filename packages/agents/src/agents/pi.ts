@@ -8,10 +8,20 @@ import { type } from "@oh-my-pi/omptype";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { readModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
-import { getAgentDir, getModelDbPath, isRecord } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getModelDbPath, isEnoent, isEnotdir, isRecord } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentEvent, AgentStart, AgentToolCall, StartAgent, TurnEndReason } from "../agent";
-import { branchOf, jsonRecords, type Link, type Step, standing, type TimedEvent, TurnEnds, WentBack } from "../history";
-import { findPi, piAgentDir } from "../wire/pi/program";
+import {
+	branchOf,
+	jsonRecords,
+	lastTyped,
+	type Link,
+	type Step,
+	standing,
+	type TimedEvent,
+	TurnEnds,
+	WentBack,
+} from "../history";
+import { findPi, piAgentDir, piSessionsDir } from "../wire/pi/program";
 import { imageParts } from "../images";
 import { textPart } from "../wire/pi/protocol";
 import { callEnd, callStart, decode, errorSentence, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
@@ -73,6 +83,8 @@ export interface PiFolders {
 	readonly homes: string;
 	/** Omoi Agent's models database: what its accounts serve, as it last asked the providers. */
 	readonly models: string;
+	/** pi's conversations: `<sessions>/--<folder>--/<time>_<id>.jsonl`. */
+	readonly sessions: string;
 }
 
 function piFolders(cwd: string): PiFolders {
@@ -80,7 +92,43 @@ function piFolders(cwd: string): PiFolders {
 		own: piAgentDir(cwd),
 		homes: path.join(getAgentDir(), "agents", "pi"),
 		models: getModelDbPath(),
+		sessions: piSessionsDir(cwd),
 	};
+}
+
+/** The file pi keeps the conversation `id` in, in its conversations' folder `sessions`; none before its first answer. */
+export async function piSessionFile(sessions: string, id: string): Promise<string | undefined> {
+	for (const folder of await folderNames(sessions)) {
+		for (const name of await folderNames(path.join(sessions, folder))) {
+			if (name.endsWith(`_${id}.jsonl`)) return path.join(sessions, folder, name);
+		}
+	}
+	return undefined;
+}
+
+async function folderNames(dir: string): Promise<string[]> {
+	try {
+		return await fs.readdir(dir);
+	} catch (error) {
+		// No folder, or a file in its place.
+		if (isEnoent(error) || isEnotdir(error)) return [];
+		throw error;
+	}
+}
+
+/** The provider of the model the conversation in `file` runs on: its branch's last model change or answer names it. */
+async function modelProvider(file: string): Promise<string | undefined> {
+	const branch = await branchOf(file, piLink);
+	let provider: string | undefined;
+	for await (const record of jsonRecords(file)) {
+		if (typeof record.id !== "string" || !branch.has(record.id)) continue;
+		if (record.type === "model_change" && typeof record.provider === "string") provider = record.provider;
+		const { message } = record;
+		if (record.type === "message" && isRecord(message) && message.role === "assistant") {
+			if (typeof message.provider === "string") provider = message.provider;
+		}
+	}
+	return provider;
 }
 
 /**
@@ -186,11 +234,18 @@ const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	},
 	reasoningLevels: ["minimal", "low", "medium", "high"],
 	subagents: false,
-	// pi writes its file once the turn's first answer came.
-	cursor: async file => ((await Bun.file(file).exists()) ? standing(file, piLink, piStep) : undefined),
+	saved: {
+		// pi writes its file once the conversation's first answer came.
+		cursor: async file => ((await Bun.file(file).exists()) ? standing(file, piLink, piStep) : undefined),
+		inputs: async (file, count) => ((await Bun.file(file).exists()) ? lastTyped(file, piLink, piStep, count) : []),
+	},
 	accounts: {
 		providers: ["anthropic", "openai-codex"],
 		prepare: tokens => piOnTokens(folders, tokens),
+		providerOf: async conversation => {
+			const file = await piSessionFile(folders.sessions, conversation);
+			return file && modelProvider(file);
+		},
 		served: provider => servedModels(folders.models, provider),
 	},
 });
@@ -282,7 +337,14 @@ export async function* piHistory(file: string, cwd: string, after?: string): Asy
 		}
 		if (step === "typed") {
 			const { text, images } = userSaid(message.content);
-			at({ type: "user_message", text, ...(images.length > 0 && { images }) });
+			// Its entry, and its place among the conversation's inputs as `input` tells it live.
+			at({
+				type: "user_message",
+				text,
+				...(images.length > 0 && { images }),
+				entry: record.id,
+				position: number - 1,
+			});
 		} else if (message.role === "assistant" && Array.isArray(message.content)) {
 			for (const part of message.content) {
 				const words = textPart(part);

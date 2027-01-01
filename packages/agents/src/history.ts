@@ -3,7 +3,7 @@
  * the time it happened, along the branch the conversation is on, reading on after what an earlier reading took.
  */
 import * as fs from "node:fs/promises";
-import { isRecord, readLines } from "@oh-my-pi/pi-utils";
+import { ConcatSink, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentEvent } from "./agent";
 
 /** An event of a conversation read back, at the time it happened, and where its turn ends. */
@@ -64,18 +64,31 @@ export class TurnEnds {
 	}
 }
 
-/** Each record of a JSONL file, as it reads on; lines the program is writing now are left. */
+/**
+ * Each record of a JSONL file, as it reads on. A last line without its newline is one the program is writing: it is
+ * not there yet.
+ */
 export async function* jsonRecords(file: string): AsyncGenerator<Record<string, unknown>> {
 	const decoder = new TextDecoder();
-	for await (const bytes of readLines(Bun.file(file).stream())) {
-		let value: unknown;
-		try {
-			value = JSON.parse(decoder.decode(bytes));
-		} catch {
-			continue;
+	const lines = new ConcatSink();
+	for await (const chunk of Bun.file(file).stream()) {
+		for (const bytes of lines.appendAndFlushLines(chunk)) {
+			const record = recordOf(decoder.decode(bytes));
+			if (record) yield record;
 		}
-		if (isRecord(value)) yield value;
 	}
+}
+
+function recordOf(line: string): Record<string, unknown> | undefined {
+	if (!line.trim()) return undefined;
+	let value: unknown;
+	try {
+		value = JSON.parse(line);
+	} catch {
+		// A line the program broke off (it stopped while writing it) is no record.
+		return undefined;
+	}
+	return isRecord(value) ? value : undefined;
 }
 
 /** A record's id and its parent's, where it is one of a conversation's branches. */
@@ -102,50 +115,61 @@ export async function branchOf(file: string, link: Link): Promise<Set<string>> {
 /** How much of a conversation file's start and of its end is read to list it. */
 export const WINDOW = 64 * 1024;
 
-/** The records of the start and of the end of a file, each a window long, the end only where it goes past the start. */
+const NEWLINE = 0x0a;
+
+/**
+ * The records of a file's start and of its end, whole lines only. The end goes back from the file's end until it
+ * holds a whole line, however long its last record is; a file read to its start that way is read whole (`whole`), and
+ * then `head` holds all of it and `tail` none. A last line without its newline is being written: it is not there yet.
+ */
 export async function ends(
 	file: string,
-): Promise<{ head: Record<string, unknown>[]; tail: Record<string, unknown>[] }> {
+): Promise<{ head: Record<string, unknown>[]; tail: Record<string, unknown>[]; whole: boolean }> {
 	const handle = await fs.open(file);
 	try {
 		const { size } = await handle.stat();
-		const head = Buffer.alloc(Math.min(size, WINDOW));
-		await handle.read(head, 0, head.length, 0);
-		const tailStart = Math.max(head.length, size - WINDOW);
-		const tail = Buffer.alloc(size - tailStart);
-		await handle.read(tail, 0, tail.length, tailStart);
-		const headLines = head.toString("utf8").split("\n");
-		// A window's cut line is no record: the head's last when the file goes on, the tail's first when it starts within.
-		if (head.length < size) headLines.pop();
-		const tailLines = tail.toString("utf8").split("\n");
-		if (tailStart > head.length) tailLines.shift();
-		return { head: records(headLines), tail: records(tailLines) };
+		const read = async (from: number) => {
+			const bytes = Buffer.alloc(size - from);
+			await handle.read(bytes, 0, bytes.length, from);
+			return bytes;
+		};
+		const whole = async () => ({ head: linesOf(await read(0), 0), tail: [], whole: true });
+		if (size <= 2 * WINDOW) return await whole();
+		const head = Buffer.alloc(WINDOW);
+		await handle.read(head, 0, WINDOW, 0);
+		for (let back = WINDOW; back < size - WINDOW; back *= 2) {
+			const end = await read(size - back);
+			// The window's first line is cut; a whole one follows its newline and ends at a newline of its own.
+			const first = end.indexOf(NEWLINE);
+			if (first >= 0 && end.lastIndexOf(NEWLINE) > first) {
+				return { head: linesOf(head, 0), tail: linesOf(end, first + 1), whole: false };
+			}
+		}
+		return await whole();
 	} finally {
 		await handle.close();
 	}
 }
 
+/** The records of the whole lines of `bytes` from `from` on: up to its last newline. */
+function linesOf(bytes: Buffer, from: number): Record<string, unknown>[] {
+	const to = bytes.lastIndexOf(NEWLINE) + 1;
+	return records(bytes.toString("utf8", from, Math.max(from, to)).split("\n"));
+}
+
 export function records(lines: readonly string[]): Record<string, unknown>[] {
 	return lines.flatMap(line => {
-		if (!line.trim()) return [];
-		try {
-			const value: unknown = JSON.parse(line);
-			return isRecord(value) ? [value] : [];
-		} catch {
-			// The program is writing that line now.
-			return [];
-		}
+		const record = recordOf(line);
+		return record ? [record] : [];
 	});
 }
 
-/**
- * Where a conversation file stands: the last message of its last whole turn, on the branch its last record ends (each
- * record's place by `link`, its part in its turn by `step`). Read from the file's end; all of it when that tells none.
- */
-export async function standing(file: string, link: Link, step: (record: Record<string, unknown>) => Step) {
-	const { head, tail } = await ends(file);
-	// The branch within the end: back from its last record as far as the parents are in it.
-	const linked = (tail.length > 0 ? tail : head).flatMap(record => {
+/** The records of `records` on the branch the last of them ends, as far back as their parents are among them. */
+function branchWithin(
+	records: readonly Record<string, unknown>[],
+	link: Link,
+): { id: string; record: Record<string, unknown> }[] {
+	const linked = records.flatMap(record => {
 		const place = link(record);
 		return place ? [{ ...place, record }] : [];
 	});
@@ -158,14 +182,53 @@ export async function standing(file: string, link: Link, step: (record: Record<s
 	) {
 		branch.add(at.id);
 	}
-	const near = new TurnEnds();
-	for (const place of linked) if (branch.has(place.id)) near.take(place.id, step(place.record));
-	if (near.cursor !== undefined) return near.cursor;
-	const whole = await branchOf(file, link);
-	const all = new TurnEnds();
+	return linked.filter(place => branch.has(place.id));
+}
+
+/** The records of the branch the file's last record ends, in the file's order, read whole. */
+async function* branchRecords(
+	file: string,
+	link: Link,
+): AsyncGenerator<{ id: string; record: Record<string, unknown> }> {
+	const branch = await branchOf(file, link);
 	for await (const record of jsonRecords(file)) {
 		const place = link(record);
-		if (place && whole.has(place.id)) all.take(place.id, step(record));
+		if (place && branch.has(place.id)) yield { id: place.id, record };
 	}
+}
+
+/**
+ * Where a conversation file stands: the last message of its last whole turn, on the branch its last record ends (each
+ * record's place by `link`, its part in its turn by `step`). Read from the file's end; all of it when that tells none:
+ * the file's start never answers for its end.
+ */
+export async function standing(file: string, link: Link, step: (record: Record<string, unknown>) => Step) {
+	const { head, tail, whole } = await ends(file);
+	const near = new TurnEnds();
+	for (const place of branchWithin(whole ? head : tail, link)) near.take(place.id, step(place.record));
+	if (whole || near.cursor !== undefined) return near.cursor;
+	const all = new TurnEnds();
+	for await (const place of branchRecords(file, link)) all.take(place.id, step(place.record));
 	return all.cursor;
+}
+
+/** The records of the last `count` messages typed on the branch the file's last record ends, oldest first. */
+export async function lastTyped(
+	file: string,
+	link: Link,
+	step: (record: Record<string, unknown>) => Step,
+	count: number,
+): Promise<string[]> {
+	const { head, tail, whole } = await ends(file);
+	const near = branchWithin(whole ? head : tail, link)
+		.filter(place => step(place.record) === "typed")
+		.map(place => place.id);
+	if (whole || near.length >= count) return near.slice(-count);
+	const last: string[] = [];
+	for await (const place of branchRecords(file, link)) {
+		if (step(place.record) !== "typed") continue;
+		last.push(place.id);
+		if (last.length > count) last.shift();
+	}
+	return last;
 }

@@ -31,15 +31,26 @@ interface Saved {
 	leaf?: string;
 	/** Its name: the user's, or the one omp gave it. */
 	name?: string;
+	/** pi's session file, once it wrote one. */
+	file?: string;
 }
 
-/** pi's session file, as pi writes it: a header, then each message as it ended, on its branch. */
-const sessionFile = (id: string) => path.join(dir, `${id}.jsonl`);
-function keep(message: Record<string, unknown>) {
+/**
+ * pi's session file, as pi keeps it: `<sessions>/--<folder>--/<time>_<id>.jsonl`, a header, then each message as it
+ * ended, on its branch.
+ */
+function keep(message: Record<string, unknown>, id = crypto.randomUUID().slice(0, 8)) {
 	if (omp) return;
-	const file = sessionFile(session.id);
+	if (!session.file) {
+		const folder = `--${process
+			.cwd()
+			.replace(/^[/\\]/, "")
+			.replace(/[/\\:]/g, "-")}--`;
+		session.file = path.join(dir, folder, `${new Date().toISOString().replace(/[:.]/g, "-")}_${session.id}.jsonl`);
+	}
+	const file = session.file;
 	if (!fs.existsSync(file)) {
-		fs.mkdirSync(dir, { recursive: true });
+		fs.mkdirSync(path.dirname(file), { recursive: true });
 		const header = {
 			type: "session",
 			version: 3,
@@ -49,7 +60,6 @@ function keep(message: Record<string, unknown>) {
 		};
 		fs.writeFileSync(file, `${JSON.stringify(header)}\n`);
 	}
-	const id = crypto.randomUUID().slice(0, 8);
 	const entry = { type: "message", id, parentId: session.leaf ?? null, timestamp: new Date().toISOString(), message };
 	fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
 	session.leaf = id;
@@ -151,9 +161,11 @@ let run: { steers: string[]; aborted: boolean; wake?: () => void } | undefined;
 const uiAnswers = new Map<string, (value: Record<string, unknown>) => void>();
 
 function addUser(text: string, images = 0) {
-	session.users.push({ entryId: crypto.randomUUID().slice(0, 8), text, images });
+	const entryId = crypto.randomUUID().slice(0, 8);
+	session.users.push({ entryId, text, images });
 	save(session);
-	keep({ role: "user", content: content(text, images) });
+	// pi's entries are the same in its file and as it tells them.
+	keep({ role: "user", content: content(text, images) }, entryId);
 	write({ type: "message_start", message: { role: "user", content: content(text, images) } });
 	write({ type: "message_end", message: { role: "user", content: content(text, images) } });
 }
@@ -166,6 +178,8 @@ function say(text: string, stopReason = "stop", errorMessage?: string) {
 	}
 	const message = {
 		role: "assistant",
+		provider: session.model.provider,
+		model: session.model.id,
 		content: [{ type: "text", text }],
 		stopReason,
 		...(errorMessage && { errorMessage }),
@@ -394,7 +408,7 @@ process.stdin.on("data", chunk => {
 					model: session.model,
 					thinkingLevel: session.thinking,
 					isStreaming: run !== undefined,
-					...(fs.existsSync(sessionFile(session.id)) && { sessionFile: sessionFile(session.id) }),
+					...(session.file && fs.existsSync(session.file) && { sessionFile: session.file }),
 					...(session.name && { sessionName: session.name }),
 				});
 				break;
