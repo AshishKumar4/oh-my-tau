@@ -118,4 +118,21 @@ describe("a session on Claude Code's conversation, which also goes on in Claude'
 		const second = await session(file);
 		expect(typed(second)).toEqual(["Start", "Go on", "Go on"]);
 	});
+
+	it("writes once, and sends no more, a message Claude kept before it ended without telling it", async () => {
+		const running = await session();
+		await turn(running, "m1", "one");
+		await running.client.call({ type: "prompt", message: "vanish", submission: "m2" });
+		// Claude started again reads its file: the message is there, so it arrived.
+		await running.client.next(entryOf("m2"));
+		const conversation = running.session.conversation;
+		if (conversation === undefined) throw new Error("No conversation");
+		const again = await session(await closed(running));
+		expect(typed(again)).toEqual(["one", "vanish"]);
+		// Claude holds it once: it went once.
+		const held: string[] = [];
+		for await (const { event } of claudeSaved(await claudeHome()).history(conversation, home.join("project")))
+			if (event.type === "user_message") held.push(event.text);
+		expect(held).toEqual(["one", "vanish"]);
+	});
 });
