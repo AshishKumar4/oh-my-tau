@@ -173,6 +173,21 @@ describe("an agent's session", () => {
 		expect(running.agent().prompts.map(input => input.id)).toEqual(["m1", ...(waitingOf(told) ?? [])]);
 	});
 
+	it("is called by its first message until the agent names it, and by the user's name above all", async () => {
+		const running = await run();
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Fix the login page\nIt breaks on Safari", submission: "m1" });
+		const first = await running.state(state => state.title !== undefined);
+		expect(first.title).toBe("Fix the login page");
+		running.agent().emit({ type: "title", title: "Safari login fix" });
+		const named = await running.state(state => state.title === "Safari login fix");
+		expect(named.title).toBe("Safari login fix");
+		await client.call({ type: "set_session_name", name: "Mine" });
+		running.agent().emit({ type: "title", title: "Another" });
+		await running.state(state => state.title === "Mine");
+		expect(running.session.sessionManager.getSessionName()).toBe("Mine");
+	});
+
 	it("puts a refused message back, tells why, and tries it again only with the user's next message", async () => {
 		const running = await run();
 		const { client } = running;
