@@ -5,7 +5,9 @@
   <img alt="Omoi: familiar tools, shared context" src="assets/omoi-banner-dark.svg">
 </picture>
 
-Omoi (思い, Japanese for a thought or a feeling) builds on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps OMP's tools and integrations while changing how supported models receive instructions and delegate work. The command is `omoi`, or `omp` as before, and there is [an iPhone app](https://github.com/AshishKumar4/omoi-ios) for it.
+Omoi (思い, Japanese for a thought or a feeling) is one place for your coding agents and terminals. They run on your own computers. You reach all of them from [the terminal](docs/home.md), [the Mac and the iPhone](https://github.com/AshishKumar4/omoi-ios), and [Linux](apps/linux).
+
+A session runs the coding agent that comes with Omoi, OMP. I build it on [Oh My Pi](https://github.com/can1357/oh-my-pi) with model profiles, context-sharing subagents, and a Fusion mode inspired by Devin Fusion. It keeps the tools and integrations of Oh My Pi and changes how supported models receive instructions and delegate work.
 
 ## What is different, and why?
 
