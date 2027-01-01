@@ -164,6 +164,44 @@ describe("conversations the programs keep", () => {
 		await ran("mcp", 9001);
 		await ran({ subagent: "review" }, 9002);
 		expect((await codexSaved(codex).list(1)).map(saved => saved.id)).toEqual([thread]);
+
+		// A thread of Codex's app server: its first message is a completed UserMessage item, after instructions long
+		// enough to pass the start read to list it, and before the model's first answer.
+		const served = crypto.randomUUID();
+		const appRollout = path.join(
+			codex,
+			"sessions",
+			"2026",
+			"01",
+			"03",
+			`rollout-2026-01-03T00-00-00-${served}.jsonl`,
+		);
+		await fs.mkdir(path.dirname(appRollout), { recursive: true });
+		const event = (payload: Record<string, unknown>) => JSON.stringify({ type: "event_msg", payload });
+		await Bun.write(
+			appRollout,
+			`${[
+				JSON.stringify({ type: "session_meta", payload: { id: served, cwd: "/work/api", source: "vscode" } }),
+				JSON.stringify({
+					type: "response_item",
+					payload: {
+						type: "message",
+						role: "developer",
+						content: [{ type: "input_text", text: "x".repeat(100_000) }],
+					},
+				}),
+				event({
+					type: "item_completed",
+					item: { type: "UserMessage", content: [{ type: "text", text: "sums.py has a bug" }] },
+				}),
+				JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [] } }),
+				event({ type: "user_message", message: "a later one" }),
+			].join("\n")}\n`,
+		);
+		await fs.utimes(appRollout, new Date(9500), new Date(9500));
+		expect((await codexSaved(codex).list(1)).map(saved => [saved.id, saved.title])).toEqual([
+			[served, "sums.py has a bug"],
+		]);
 		const claudeRoot = dir.join("claude");
 		const project = path.join(claudeRoot, "projects", "-work-web");
 		await fs.mkdir(project, { recursive: true });
