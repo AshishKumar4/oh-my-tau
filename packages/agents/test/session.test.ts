@@ -1,13 +1,14 @@
 /**
  * An agent's session from outside: a stand-in agent, the session process's own parts, and a client on its socket that
  * speaks as the hub and the apps do. Numbered messages go to the agent once, in order, and land in the transcript where
- * the agent took them (CONTRACT 3c, 3e), also across crashes of the program and of the session process.
+ * the agent took them, also across crashes of the program and of the session process.
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { drops, entryOf, run, stops, tells, useHomes } from "./harness";
+import { customOf, drops, entryOf, run, stops, tells, useHomes } from "./harness";
 import type { LimitMove } from "../src/accounts/accounts";
 import type { AccountsInUse } from "../src/accounts/handover";
+import { AGENT_ACCOUNT_ENTRY } from "../src/session/session";
 import { StandInStore } from "./stand-in";
 
 /** Accounts as the store serves them: each limit sets the account aside, and the next serves. */
@@ -56,7 +57,9 @@ class FakeAccounts implements AccountsInUse {
 function waitingOf(frame: Record<string, unknown>): string[] | undefined {
 	const status = frame.type === "status" ? frame.status : undefined;
 	if (!isRecord(status) || !Array.isArray(status.waiting)) return undefined;
-	return status.waiting.flatMap(item => (isRecord(item) && typeof item.submission === "string" ? [item.submission] : []));
+	return status.waiting.flatMap(item =>
+		isRecord(item) && typeof item.submission === "string" ? [item.submission] : [],
+	);
 }
 
 useHomes();
@@ -115,7 +118,9 @@ describe("an agent's session", () => {
 		// The cards of omp's own tools: the command's exit, the file's diff.
 		const results = running.session.sessionManager
 			.getBranch()
-			.flatMap(item => (item.type === "message" && item.message.role === "toolResult" ? [item.message.details] : []));
+			.flatMap(item =>
+				item.type === "message" && item.message.role === "toolResult" ? [item.message.details] : [],
+			);
 		expect(results).toEqual([{ exitCode: 1 }, { perFileResults: [{ path: "src/a.ts", diff }] }]);
 		const status = await client.call({ type: "get_status" });
 		expect(status.answer.data).toMatchObject({ isStreaming: false, agent: "stand-in" });
@@ -239,10 +244,18 @@ describe("an agent's session", () => {
 		await client.next(entryOf("m1"));
 		running.agent().emit({ type: "text", delta: "Running the tests" });
 		running.agent().emit({ type: "tool_start", call: "c1", tool: "bash", args: { command: "bun test" } });
-		const step = await client.next(frame => frame.type === "entry" && isRecord(frame.entry) && isRecord(frame.entry.message) && frame.entry.message.role === "assistant");
+		const step = await client.next(
+			frame =>
+				frame.type === "entry" &&
+				isRecord(frame.entry) &&
+				isRecord(frame.entry.message) &&
+				frame.entry.message.role === "assistant",
+		);
 		const message = isRecord(step.entry) && isRecord(step.entry.message) ? step.entry.message : {};
 		expect(message.stopReason).toBe("toolUse");
-		expect(Array.isArray(message.content) && message.content.find(block => isRecord(block) && block.type === "toolCall")).toMatchObject({
+		expect(
+			Array.isArray(message.content) && message.content.find(block => isRecord(block) && block.type === "toolCall"),
+		).toMatchObject({
 			name: "bash",
 			arguments: { command: "bun test" },
 		});
@@ -260,14 +273,16 @@ describe("an agent's session", () => {
 			const from = client.frames.length;
 			agent.emit({ type: "rate_limited", message: "Limit reached" });
 			agent.end("limit", "Limit reached");
-			if (met < 4) await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("agent-account"), from);
+			if (met < 4) await client.next(customOf(AGENT_ACCOUNT_ENTRY), from);
 		}
 		await running.state(state => state.problem !== undefined);
 		const prompts = running.agents.flatMap(agent => agent.prompts.map(input => input.text));
 		expect(prompts.filter(text => text === "Big job")).toHaveLength(1);
 		expect(prompts).toHaveLength(4);
 		expect(accounts.met).toEqual([1, 2, 3, 4]);
-		expect(running.messages().filter(message => message.role === "user")).toEqual([{ role: "user", text: "Big job", submission: "m1" }]);
+		expect(running.messages().filter(message => message.role === "user")).toEqual([
+			{ role: "user", text: "Big job", submission: "m1" },
+		]);
 	});
 
 	it("asks which account serves each turn: moves between turns, and begins none while none serves", async () => {
@@ -363,9 +378,9 @@ describe("an agent's session", () => {
 		await client.next(entryOf("m1"));
 		const first = running.agent();
 		// The next account's home does not have the conversation: it opens a new one.
-		for (const conversation of [...running.store.conversations.keys()]) running.store.conversations.delete(conversation);
+		running.store.conversations.clear();
 		first.end("limit", "Limit reached");
-		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("agent-account"));
+		await client.next(customOf(AGENT_ACCOUNT_ENTRY));
 		const second = running.agent();
 		expect(second).not.toBe(first);
 		expect(second.prompts.map(input => input.id)).toEqual(["m1"]);
@@ -383,7 +398,7 @@ describe("an agent's session", () => {
 		const asked = await client.next(frame => frame.type === "extension_ui_request" && frame.method === "select");
 		const [, arrived] = Array.isArray(asked.options) ? asked.options : [];
 		client.send({ type: "extension_ui_response", id: asked.id, value: arrived });
-		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("agent-account"));
+		await client.next(customOf(AGENT_ACCOUNT_ENTRY));
 		const second = running.agent();
 		expect(second).not.toBe(first);
 		// It arrived: the turn goes on with the session's own word, not the input again.
@@ -530,7 +545,9 @@ describe("an agent's session", () => {
 		await running.state(state => state.problem === undefined && state.status === "idle");
 		expect(running.agents).toHaveLength(1);
 		// What the program can do now, as the apps offer it.
-		const status = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.can));
+		const status = await client.next(
+			frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.can),
+		);
 		expect(isRecord(status.status) && status.status.can).toEqual(["mode"]);
 	});
 
@@ -540,7 +557,14 @@ describe("an agent's session", () => {
 		const picker = await client.call({ type: "get_model_picker" });
 		expect(picker.answer.data).toEqual({
 			rows: [
-				{ provider: "stand-in", id: "fast", name: "Fast", thinking: ["low", "high"], thinkingLevel: "low", current: true },
+				{
+					provider: "stand-in",
+					id: "fast",
+					name: "Fast",
+					thinking: ["low", "high"],
+					thinkingLevel: "low",
+					current: true,
+				},
 				{ provider: "stand-in", id: "deep", name: "Deep", thinking: ["medium", "xhigh"], thinkingLevel: "medium" },
 			],
 			recent: 0,
@@ -553,7 +577,12 @@ describe("an agent's session", () => {
 		const mode = await client.call({ type: "set_agent_mode", plan: true });
 		expect(mode.answer.data).toEqual({ approval: "ask", plan: true });
 		expect(running.agent().configured.at(-1)?.mode).toEqual({ approval: "ask", plan: true });
-		const set = await client.call({ type: "set_model", provider: "stand-in", modelId: "deep", thinkingLevel: "xhigh" });
+		const set = await client.call({
+			type: "set_model",
+			provider: "stand-in",
+			modelId: "deep",
+			thinkingLevel: "xhigh",
+		});
 		expect(set.answer.success).toBe(true);
 		expect(running.agent().configured.at(-1)).toMatchObject({ model: "deep", effort: "xhigh" });
 		const refused = await client.call({ type: "set_thinking_level", level: "low" });

@@ -7,7 +7,11 @@ import { type } from "@oh-my-pi/omptype";
 import type { IpcConnection } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionFormDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import {
+	MAX_RPC_FRAME_BYTES,
+	MAX_RPC_REASSEMBLED_BYTES,
+	RpcFrameEncoder,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { readRpcInputFrames } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { pageRpcHistory } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import { DEFAULT_MODEL_PICKER_LIMIT } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
@@ -151,7 +155,14 @@ export class SessionClient {
 	/** As {@link showSelect}; rejects too when the answer does not fit the form. */
 	showForm(html: string, signal: AbortSignal): Promise<ExtensionFormDialogResult | undefined> {
 		const format = this.#formFormat;
-		return requestRpcFormDialog(this.#dialogs, this.#output, this.#encoder.maxIntactFrameBytes, html, { signal }, format);
+		return requestRpcFormDialog(
+			this.#dialogs,
+			this.#output,
+			this.#encoder.maxIntactFrameBytes,
+			html,
+			{ signal },
+			format,
+		);
 	}
 
 	#output = (frame: object): void => {
@@ -178,20 +189,7 @@ export class SessionClient {
 			case "follow":
 				// What the session tells is what it settled after a crash: it answers once it did.
 				await session.ready;
-				this.#follower ??= new Follower(
-					session,
-					() => session.status(),
-					{
-						rows: () => session.agentRows(),
-						get onChange() {
-							return session.onAgentsChange;
-						},
-						set onChange(listener) {
-							session.onAgentsChange = listener;
-						},
-					},
-					this.#output,
-				);
+				this.#follower ??= new Follower(session, () => session.status(), session.subagents, this.#output);
 				return rpcSuccess(id, command.type, this.#follower.snapshot(command.after, command.limit));
 			case "get_status":
 			case "get_state":
@@ -236,7 +234,8 @@ export class SessionClient {
 				});
 			}
 			case "get_subagent_messages": {
-				const file = command.subagentId === undefined ? undefined : await session.subagentFile(command.subagentId);
+				const file =
+					command.subagentId === undefined ? undefined : await session.subagents.file(command.subagentId);
 				if (!file) return rpcError(id, command.type, `No subagent ${command.subagentId ?? ""} in this session`);
 				if (command.fromByte !== undefined && !Number.isFinite(command.fromByte))
 					return rpcError(id, command.type, "fromByte must be a finite number");
@@ -245,7 +244,11 @@ export class SessionClient {
 					id,
 					command.type,
 					command.compact
-						? { ...transcript, entries: transcript.entries.filter(isCompactable).map(entry => compactEntry(entry)), messages: [] }
+						? {
+								...transcript,
+								entries: transcript.entries.filter(isCompactable).map(entry => compactEntry(entry)),
+								messages: [],
+							}
 						: transcript,
 				);
 			}
@@ -256,7 +259,8 @@ export class SessionClient {
 			}
 			case "get_model_picker": {
 				const limit = command.limit ?? DEFAULT_MODEL_PICKER_LIMIT;
-				if (!Number.isInteger(limit) || limit < 1) return rpcError(id, command.type, "`limit` must be a positive integer.");
+				if (!Number.isInteger(limit) || limit < 1)
+					return rpcError(id, command.type, "`limit` must be a positive integer.");
 				await session.refreshModels();
 				return rpcSuccess(id, command.type, session.modelPicker(command.query ?? "", limit));
 			}
@@ -268,7 +272,10 @@ export class SessionClient {
 				const model = session.models.find(candidate => candidate.id === command.modelId);
 				if (command.provider !== session.kind || !model)
 					return rpcError(id, command.type, `Model not found: ${command.provider}/${command.modelId}`);
-				const effort = command.thinkingLevel && model.efforts.includes(command.thinkingLevel) ? command.thinkingLevel : undefined;
+				const effort =
+					command.thinkingLevel && model.efforts.includes(command.thinkingLevel)
+						? command.thinkingLevel
+						: undefined;
 				await session.setModel(model.id, effort);
 				return rpcSuccess(id, command.type, { provider: session.kind, id: model.id, name: model.name });
 			}
@@ -344,7 +351,7 @@ export class SessionClient {
 
 	/**
 	 * Takes a message into the session's line, in the order the client sent it, and answers once it is on disk. A
-	 * numbered one goes once (CONTRACT 3c): the session answers a resend of one it has as success and takes nothing.
+	 * numbered one goes once: the session answers a resend of one it has as success and takes nothing.
 	 * One an abort sent after it reached first is not taken.
 	 */
 	#submit(
@@ -356,7 +363,8 @@ export class SessionClient {
 			// A message is taken only once the session settled what it had: a resend of one it had is then known.
 			await this.#session.ready;
 			if (submission !== undefined) {
-				const refusal = numberedRefusal(message) ?? (!message.trim() && !images?.length ? EMPTY_MESSAGE_REFUSAL : undefined);
+				const refusal =
+					numberedRefusal(message) ?? (!message.trim() && !images?.length ? EMPTY_MESSAGE_REFUSAL : undefined);
 				if (refusal) return rpcError(id, type, refusal);
 				if (this.#session.taken.knows(submission)) return rpcSuccess(id, type);
 				if (!this.#gate.isCurrent(command)) return rpcSuccess(id, type, { cancelled: true });
@@ -364,7 +372,12 @@ export class SessionClient {
 				return rpcSuccess(id, type);
 			}
 			assertPromptSession(command, this.#session.sessionManager.getSessionId());
-			await this.#session.submit({ text: message, images: images?.length ? images : undefined, submission, behavior });
+			await this.#session.submit({
+				text: message,
+				images: images?.length ? images : undefined,
+				submission,
+				behavior,
+			});
 			return rpcSuccess(id, type);
 		});
 	}

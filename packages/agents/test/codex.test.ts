@@ -78,7 +78,9 @@ describe("a Codex session", () => {
 		]);
 		const call = running.session.sessionManager
 			.getBranch()
-			.flatMap(entry => (entry.type === "message" && entry.message.role === "assistant" ? entry.message.content : []))
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "assistant" ? entry.message.content : [],
+			)
 			.find(block => block.type === "toolCall");
 		expect(call).toMatchObject({ name: "bash", arguments: { command: "ls" } });
 		const usage = running.session.status();
@@ -91,7 +93,10 @@ describe("a Codex session", () => {
 		// Codex's tries to reach its model: one line of the status that goes away, not a notice each.
 		await client.call({ type: "prompt", message: "flaky", submission: "m0" });
 		const retried = (attempt: number) => (frame: Record<string, unknown>) =>
-			frame.type === "status" && isRecord(frame.status) && isRecord(frame.status.retry) && frame.status.retry.attempt === attempt;
+			frame.type === "status" &&
+			isRecord(frame.status) &&
+			isRecord(frame.status.retry) &&
+			frame.status.retry.attempt === attempt;
 		const first = await client.next(retried(1));
 		const second = await client.next(retried(2));
 		expect(isRecord(first.status) && first.status.retry).toMatchObject({ of: 5, error: "Reconnecting... 1/5" });
@@ -184,7 +189,11 @@ describe("a Codex session", () => {
 
 	it("starts Codex on its own sign-in with its own key alone, and tells its end without what it printed", async () => {
 		const secret = `secret-${crypto.randomUUID()}`;
-		setEnvironment({ CLAUDE_CODE_OAUTH_TOKEN: `claude-${secret}`, CODEX_API_KEY: secret, CODEX_HOME: home.join("codex-home") });
+		setEnvironment({
+			CLAUDE_CODE_OAUTH_TOKEN: `claude-${secret}`,
+			CODEX_API_KEY: secret,
+			CODEX_HOME: home.join("codex-home"),
+		});
 		const running = await codexSession();
 		const names = await startedWith(running.log);
 		expect(names).toContain("CODEX_API_KEY");
@@ -197,7 +206,10 @@ describe("a Codex session", () => {
 	});
 
 	it("starts Codex on an account of Omoi Agent's with no sign-in of the user's shell", async () => {
-		setEnvironment({ CODEX_API_KEY: `codex-${crypto.randomUUID()}`, OPENAI_API_KEY: `openai-${crypto.randomUUID()}` });
+		setEnvironment({
+			CODEX_API_KEY: `codex-${crypto.randomUUID()}`,
+			OPENAI_API_KEY: `openai-${crypto.randomUUID()}`,
+		});
 		const running = await codexSession();
 		const names = await startedWith(running.log);
 		expect(names).not.toContain("CODEX_API_KEY");
@@ -207,7 +219,11 @@ describe("a Codex session", () => {
 
 	it("tells a thread it saved as it told it live, so that it is written the same way", async () => {
 		const live = await codexSession({ mode: { approval: "yolo", plan: false } });
-		for (const [message, submission] of [["hello", "m1"], ["run ls", "m2"], ["edit a.txt", "m3"]]) {
+		for (const [message, submission] of [
+			["hello", "m1"],
+			["run ls", "m2"],
+			["edit a.txt", "m3"],
+		]) {
 			const from = live.client.frames.length;
 			await live.client.call({ type: "prompt", message, submission });
 			await live.client.next(liveEnd, from);
@@ -218,7 +234,11 @@ describe("a Codex session", () => {
 		for (const stop of stops.splice(0)) await stop();
 
 		const binary = await standinProgram(home.path(), "codex");
-		const codex = await CodexAgent.start(binary, { cwd: home.join("project"), home: home.join("codex-home"), onEvent: () => {} });
+		const codex = await CodexAgent.start(binary, {
+			cwd: home.join("project"),
+			home: home.join("codex-home"),
+			onEvent: () => {},
+		});
 		const told = await codex.history(thread);
 		await codex.close();
 		const written: { role: string; text: string }[] = [];
@@ -251,11 +271,20 @@ describe("a Codex session", () => {
 		const { client } = running;
 		const picker = await client.call({ type: "get_model_picker" });
 		expect(isRecord(picker.answer.data) && picker.answer.data.rows).toEqual([
-			{ provider: "codex", id: "gpt-5.5", name: "GPT-5.5", thinking: ["low", "medium", "high"], thinkingLevel: "medium", current: true },
+			{
+				provider: "codex",
+				id: "gpt-5.5",
+				name: "GPT-5.5",
+				thinking: ["low", "medium", "high"],
+				thinkingLevel: "medium",
+				current: true,
+			},
 			{ provider: "codex", id: "gpt-5.5-mini", name: "GPT-5.5 mini", thinking: ["low"], thinkingLevel: "low" },
 		]);
 		const commands = await client.call({ type: "get_available_commands" });
-		expect(commands.answer.data).toEqual({ commands: [{ name: "release", description: "Cut a release", source: "skill" }] });
+		expect(commands.answer.data).toEqual({
+			commands: [{ name: "release", description: "Cut a release", source: "skill" }],
+		});
 		// Codex tells its skills changed: the clients hear the list anew.
 		await client.call({ type: "prompt", message: "skills" });
 		const update = await client.next(frame => frame.type === "available_commands_update");
@@ -269,8 +298,12 @@ describe("a Codex session", () => {
 		const compacted = await client.call({ type: "compact" });
 		expect(compacted.answer.success).toBe(true);
 		expect(isRecord(compacted.answer.data) && compacted.answer.data.firstKeptEntryId).toBeDefined();
-		expect(client.indexOf(frame => isRecord(frame.status) && frame.status.compacting === true, from)).toBeGreaterThan(-1);
-		expect(client.indexOf(frame => isRecord(frame.entry) && frame.entry.type === "compaction", from)).toBeGreaterThan(-1);
+		expect(client.indexOf(frame => isRecord(frame.status) && frame.status.compacting === true, from)).toBeGreaterThan(
+			-1,
+		);
+		expect(client.indexOf(frame => isRecord(frame.entry) && frame.entry.type === "compaction", from)).toBeGreaterThan(
+			-1,
+		);
 
 		const log = await running.log();
 		expect(requestsOf(log, "thread/compact/start")).toEqual([{ threadId: running.session.conversation }]);
@@ -281,7 +314,9 @@ describe("a Codex session", () => {
 		]);
 		const details = running.session.sessionManager
 			.getBranch()
-			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.details] : []));
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.details] : [],
+			);
 		expect(details).toContainEqual({
 			perFileResults: [
 				{ path: "a.txt", diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new" },
@@ -296,7 +331,9 @@ describe("a Codex session", () => {
 		const running = await codexSession({ mode: { approval: "yolo", plan: false } });
 		const { client } = running;
 		await client.call({ type: "prompt", message: "plan", submission: "m1" });
-		const todos = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.todos));
+		const todos = await client.next(
+			frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.todos),
+		);
 		expect(isRecord(todos.status) && todos.status.todos).toEqual([
 			{
 				name: "Plan",
@@ -309,11 +346,13 @@ describe("a Codex session", () => {
 		]);
 		await client.next(liveEnd);
 		await client.call({ type: "prompt", message: "helper", submission: "m2" });
-		const agents = await client.next(frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.agents));
+		const agents = await client.next(
+			frame => frame.type === "status" && isRecord(frame.status) && Array.isArray(frame.status.agents),
+		);
 		expect(isRecord(agents.status) && agents.status.agents).toEqual([
 			expect.objectContaining({ name: "Codex", task: "Look at the tests", call: "collab-1" }),
 		]);
 		await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("The helper is done."));
-		expect(running.session.agentRows()).toEqual([expect.objectContaining({ status: "completed", tools: 1 })]);
+		expect(running.session.subagents.rows()).toEqual([expect.objectContaining({ status: "completed", tools: 1 })]);
 	});
 });

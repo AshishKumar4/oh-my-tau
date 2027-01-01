@@ -88,6 +88,9 @@ export const entryOf = (submission: string) => (frame: Frame) =>
 	frame.type === "entry" && isRecord(frame.entry) && isRecord(frame.entry.message)
 		? frame.entry.message.submission === submission
 		: false;
+/** A frame with an entry of the custom type `type`. */
+export const customOf = (type: string) => (frame: Frame) =>
+	frame.type === "entry" && isRecord(frame.entry) && frame.entry.customType === type;
 
 const ASK: AgentMode = { approval: "ask", plan: false };
 
@@ -115,7 +118,8 @@ export let home: TempDir;
 export function childEnvironment(extra: Record<string, string> = {}): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [name, value] of Object.entries(Bun.env)) {
-		if (value !== undefined && !/^(PI|OMP)_/.test(name) && !/^XDG_(DATA|STATE|CACHE|CONFIG)_HOME$/.test(name)) env[name] = value;
+		if (value !== undefined && !/^(PI|OMP)_/.test(name) && !/^XDG_(DATA|STATE|CACHE|CONFIG)_HOME$/.test(name))
+			env[name] = value;
 	}
 	return { ...env, HOME: home.path(), ...extra };
 }
@@ -236,11 +240,11 @@ export async function run(
 					{
 						role: message.role,
 						text,
-						...(message.role === "user" && message.submission !== undefined && { submission: message.submission }),
+						...(message.role === "user" &&
+							message.submission !== undefined && { submission: message.submission }),
 						...(message.role === "assistant" && { stopReason: message.stopReason }),
 					},
 				];
 			}),
 	};
 }
-

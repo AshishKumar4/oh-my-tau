@@ -1,0 +1,538 @@
+/**
+ * The way of the user's messages to the agent: the line they wait in, what is on its way, what is in doubt, and the
+ * record of it all in the transcript (see line.ts). Every taking, change, removal, stop and send goes through one
+ * queue, whole, its record on disk before anyone hears of it; after a crash what was outstanding is taken up again
+ * and settled by the one comparison with the conversation as it opens, before the session serves anyone.
+ */
+import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { queueChipText } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { TakenMessages } from "@oh-my-pi/pi-coding-agent/session/taken-messages";
+import type { Agent, AgentConversation, AgentInput } from "../agent";
+import {
+	agreed,
+	LINE_ENTRY,
+	LINE_VERSION,
+	type LineMessage,
+	type LineRecord,
+	outstanding,
+	settle,
+	type Words,
+} from "./line";
+import type { Steps } from "./steps";
+import { userContent } from "./steps";
+
+/** A message that waits for the agent, or is on its way there; `input.id` is its number. */
+export interface Waiting {
+	readonly input: AgentInput;
+	readonly kind: "steering" | "followUp";
+	/** The client's number, where it gave one. */
+	readonly submission?: string;
+	readonly sentBy?: string;
+	message: UserMessage;
+}
+
+export interface Submission {
+	readonly text: string;
+	readonly images?: readonly ImageContent[];
+	readonly submission?: string;
+	readonly sentBy?: string;
+	/** `steer`: into the running turn where the agent can; `followUp`: after it. */
+	readonly behavior: "steer" | "followUp";
+}
+
+/** The running turn; `steers` false once it refused a steer, which then goes as the next turn's. */
+export interface Turn {
+	id: string | undefined;
+	steers?: false;
+}
+
+/** A message sent and not yet settled. */
+interface Held {
+	readonly waiting: Waiting;
+	readonly release: () => void;
+}
+
+/** A message begun on its way: the call settles in {@link Delivery.sent}. */
+export interface Sent {
+	readonly waiting: Waiting;
+	readonly steers: boolean;
+	readonly call: Promise<boolean>;
+}
+
+/** What the way of the messages needs of the session. */
+export interface DeliveryHost {
+	readonly sessionManager: SessionManager;
+	readonly taken: TakenMessages;
+	readonly steps: Steps;
+	/** Whether the message `label` names arrived, as the user tells (see `Dialogs.doubt`). */
+	doubt(label: string, signal: AbortSignal): Promise<"again" | "arrived" | undefined>;
+	/** The program that runs now. */
+	program(): Agent | undefined;
+	/** The running turn, which a send begins and the agent's events end. */
+	turn(): Turn | undefined;
+	setTurn(turn: Turn | undefined): void;
+	/** A turn begins with the input about to go: what the session keeps of a turn begins anew. */
+	turnBegins(): void;
+	/** The line, or what waits in it, changed. */
+	changed(): void;
+	/** Why the agent did not take a message, as the session's problem. */
+	refused(problem: string): void;
+	/** A user entry was written. */
+	written(): void;
+	closed(): boolean;
+	/** Something may go now. */
+	pump(): void;
+}
+
+export class Delivery {
+	readonly #host: DeliveryHost;
+	/** The line: what waits for the agent, in the order it was taken. */
+	#line: Waiting[] = [];
+	/** What was sent and not yet taken, by input id; each keeps its place in `taken` until it is written or back in line. */
+	readonly #sending = new Map<string, Held>();
+	/** Messages a crash left on their way: whether they arrived is read from the conversation when it opens again. */
+	#inDoubt: Held[] = [];
+	/**
+	 * Messages nothing tells of whether they arrived: the user is asked, and until they answer the line waits and each
+	 * keeps its place in `taken`, so that no client sends it again by itself.
+	 */
+	readonly #doubts = new Map<string, Held & { asking?: AbortController }>();
+	/** Inputs the session sends in its own name, until the agent took them: the words it goes on with, or one sent again. */
+	readonly #own = new Map<string, AgentInput>();
+	/** The input the agent took last in the running turn, as the record knows it. */
+	#lastTaken: { id: string; position?: number; input: AgentInput } | undefined;
+	/** What was outstanding when the session started is settled: until then it serves nobody and sends nothing. */
+	#recovered = false;
+	readonly #ready = Promise.withResolvers<void>();
+	#queue: Promise<unknown> = Promise.resolve();
+	/** The user stopped the agent: what waits goes with their next message. Noted on disk, so a restart keeps it. */
+	#held = false;
+
+	constructor(host: DeliveryHost) {
+		this.#host = host;
+	}
+
+	/** Settles once what was outstanding at the start is settled: no client is served before. */
+	get ready(): Promise<void> {
+		return this.#ready.promise;
+	}
+
+	get recovered(): boolean {
+		return this.#recovered;
+	}
+
+	/** Whether the user's stop holds the line. */
+	get held(): boolean {
+		return this.#held;
+	}
+
+	/** Whether the line may go to the agent now, as far as the messages go. */
+	get sends(): boolean {
+		return this.#recovered && !this.#held && this.#doubts.size === 0;
+	}
+
+	/** Whether the program is needed: something waits, or what was on its way is to be settled. */
+	get needed(): boolean {
+		return this.#line.length > 0 || this.#inDoubt.length > 0;
+	}
+
+	get waiting(): boolean {
+		return this.#line.length > 0;
+	}
+
+	/** The input the agent took last in the running turn, as the record knows it. */
+	get lastTaken(): { id: string; position?: number; input: AgentInput } | undefined {
+		return this.#lastTaken;
+	}
+
+	/** The messages `taken` looks into: in the line, on their way, and left on their way by a crash. */
+	queued(): UserMessage[] {
+		return [
+			...this.#line.map(waiting => waiting.message),
+			...[...this.#sending.values()].map(({ waiting }) => waiting.message),
+			...this.#inDoubt.map(({ waiting }) => waiting.message),
+		];
+	}
+
+	/** What waits, in the order it goes: steering first, into the running turn or as the next one, then the rest. */
+	ordered(): Waiting[] {
+		return [
+			...this.#line.filter(item => item.kind === "steering"),
+			...this.#line.filter(item => item.kind === "followUp"),
+		];
+	}
+
+	/** What waits as omp's session tells it. */
+	waitingMessages(): { message: AgentMessage; kind: "steering" | "followUp" }[] {
+		return this.ordered().map(({ message, kind }) => ({ message, kind }));
+	}
+
+	/** The labels of what waits of `kind`, in the order it goes. */
+	labels(kind: Waiting["kind"]): string[] {
+		return this.#line.filter(item => item.kind === kind).map(item => queueChipText(item.message));
+	}
+
+	/** Takes up what the transcript's record left outstanding: the line as it was, what was on its way, the doubts. */
+	restore(): void {
+		const { items, held } = outstanding(this.#host.sessionManager.getBranch());
+		this.#held = held;
+		for (const { message, standing } of items) {
+			const waiting = waitingOf(message);
+			const release =
+				message.submission === undefined ? () => {} : this.#host.taken.take(message.submission, message.text);
+			if (standing === "sent") this.#inDoubt.push({ waiting, release });
+			else if (standing === "doubt") this.#doubts.set(waiting.input.id, { waiting, release });
+			else {
+				this.#line.push(waiting);
+				release();
+			}
+		}
+	}
+
+	/** What was outstanding is settled as far as it can be: the session serves from now on. */
+	recover(): void {
+		this.#recovered = true;
+		this.#ready.resolve();
+		this.#host.changed();
+		this.askDoubts();
+	}
+
+	/** A copy of another session's transcript: what its line held stays with it. */
+	async dropLine(): Promise<void> {
+		const { items } = outstanding(this.#host.sessionManager.getBranch());
+		for (const { message } of items) await this.#note({ op: "remove", id: message.id });
+	}
+
+	/**
+	 * Takes a message into the line; it goes to the agent as soon as the agent can take it. It is on disk when this
+	 * settles, before the client hears it was taken. A numbered one is taken once: one the session has, in the line,
+	 * on its way or in the transcript, is not taken again; one without a number gets one of the session's own.
+	 */
+	async submit(submission: Submission): Promise<void> {
+		await this.serial(async () => {
+			const { taken } = this.#host;
+			if (submission.submission !== undefined && taken.knows(submission.submission)) return;
+			const message: LineMessage = {
+				id: submission.submission ?? crypto.randomUUID(),
+				text: submission.text,
+				kind: submission.behavior === "steer" ? "steering" : "followUp",
+				...(submission.images && { images: submission.images }),
+				...(submission.submission !== undefined && { submission: submission.submission }),
+				...(submission.sentBy !== undefined && { sentBy: submission.sentBy }),
+			};
+			await this.#note({ op: "take", message });
+			const waiting = waitingOf(message);
+			const release = message.submission === undefined ? () => {} : taken.take(message.submission, message.text);
+			this.#line.push(waiting);
+			release();
+			this.#held = false;
+			this.#host.changed();
+		});
+		this.#host.pump();
+	}
+
+	/** Changes a waiting numbered message where it stands; false once the agent has it. */
+	edit(submission: string, text: string, images: readonly ImageContent[] | undefined): Promise<boolean> {
+		return this.serial(async () => {
+			const waiting = this.#line.find(item => item.submission === submission);
+			if (!waiting) return false;
+			const input: AgentInput = { id: waiting.input.id, text, images: images ?? waiting.input.images };
+			await this.#note({ op: "edit", id: input.id, text, ...(input.images && { images: input.images }) });
+			const replaced: Waiting = { ...waiting, input, message: userMessage(input, input.id, waiting.sentBy) };
+			this.#line = this.#line.map(item => (item === waiting ? replaced : item));
+			this.#host.taken.relabel(submission, text);
+			this.#host.changed();
+			return true;
+		});
+	}
+
+	/** Takes a waiting numbered message out of the line: its words, or undefined once the agent has it. */
+	remove(submission: string): Promise<{ text: string; images?: ImageContent[] } | undefined> {
+		return this.serial(async () => {
+			const waiting = this.#line.find(item => item.submission === submission);
+			if (!waiting) return undefined;
+			await this.#note({ op: "remove", id: waiting.input.id });
+			this.#line = this.#line.filter(item => item !== waiting);
+			this.#host.taken.check();
+			this.#host.changed();
+			return { text: waiting.input.text, images: waiting.input.images ? [...waiting.input.images] : undefined };
+		});
+	}
+
+	/** The user stopped the agent: nothing goes until their next message, across a restart too. */
+	async hold(): Promise<void> {
+		await this.#note({ op: "hold" });
+		this.#held = true;
+	}
+
+	/**
+	 * Runs `operation` after every one queued before it, whole, its record on disk included: what clients ask of the
+	 * line and what the session sends from it happen one after another, in the order they came.
+	 */
+	serial<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.#queue.then(operation);
+		this.#queue = run.catch(() => undefined);
+		return run;
+	}
+
+	/** Writes a step of a message's way in the transcript, on disk before the caller goes on. */
+	async #note(record: LineRecord): Promise<void> {
+		this.#noteNow(record);
+		await this.durable();
+	}
+
+	/** Writes a step of a message's way now; it reaches the disk with the next write that waits for it. */
+	#noteNow(record: LineRecord): void {
+		this.#host.sessionManager.appendCustomEntry(LINE_ENTRY, { ...record, v: LINE_VERSION });
+	}
+
+	/** What the transcript holds is on disk: the file is made on the first need, and each write reaches it. */
+	async durable(): Promise<void> {
+		const { sessionManager } = this.#host;
+		await sessionManager.ensureOnDisk();
+		sessionManager.flushSync();
+	}
+
+	/**
+	 * Asks the user of each message in doubt that nobody is asked of now: at the start, whenever a client comes, and
+	 * again at once when the user put the question away unanswered, as the line waits for the answer.
+	 */
+	askDoubts(): void {
+		for (const [id, doubt] of this.#doubts) {
+			if (doubt.asking || this.#host.closed()) continue;
+			const asking = new AbortController();
+			doubt.asking = asking;
+			void this.#host
+				.doubt(queueChipText(doubt.waiting.message), asking.signal)
+				.catch(() => undefined)
+				.then(answer =>
+					this.serial(async () => {
+						doubt.asking = undefined;
+						if (answer === undefined || this.#host.closed() || this.#doubts.get(id) !== doubt) return;
+						this.#doubts.delete(id);
+						if (answer === "arrived") {
+							// The user says it arrived; where it stands in the conversation the next comparison finds by its words.
+							this.#write(doubt.waiting);
+							this.#noteNow({ op: "took", ...wordsOf(doubt.waiting.input) });
+						} else {
+							await this.#note({ op: "again", id });
+							this.#line.unshift(doubt.waiting);
+							this.#held = false;
+						}
+						doubt.release();
+						this.#host.changed();
+					}),
+				)
+				.then(() => {
+					this.askDoubts();
+					this.#host.pump();
+				});
+		}
+	}
+
+	/** The session ends: nobody is asked any more. */
+	stopAsking(): void {
+		for (const doubt of this.#doubts.values()) doubt.asking?.abort();
+	}
+
+	/**
+	 * The program does not start: what was on its way stays unsettled, and the user is asked of it rather than left
+	 * waiting for a program that may not come.
+	 */
+	async doubtWhatWasSent(): Promise<void> {
+		const doubts = this.#inDoubt;
+		this.#inDoubt = [];
+		for (const doubt of doubts) {
+			await this.#note({ op: "doubt", id: doubt.waiting.input.id });
+			this.#doubts.set(doubt.waiting.input.id, doubt);
+		}
+		if (doubts.length > 0 && this.#recovered) this.askDoubts();
+	}
+
+	/**
+	 * What a crash left between the agent taking a message and the transcript noting it, settled by the one comparison
+	 * with the conversation as it opened (see `settle`): what was on its way and what was in doubt from before alike.
+	 * What the conversation holds is written; what it lacks waits in line again; where nothing tells, the user is asked.
+	 */
+	async reconcile(opened: AgentConversation): Promise<void> {
+		const asked = [...this.#doubts.values()];
+		for (const doubt of asked) doubt.asking?.abort();
+		this.#doubts.clear();
+		const doubts = [...this.#inDoubt, ...asked.map(({ waiting, release }) => ({ waiting, release }))];
+		this.#inDoubt = [];
+		const recorded = new Set(asked.map(doubt => doubt.waiting.input.id));
+		const byId = new Map(doubts.map(doubt => [doubt.waiting.input.id, doubt]));
+		const settled = settle(
+			opened,
+			agreed(this.#host.sessionManager.getBranch()),
+			doubts.map(({ waiting }) => wordsOf(waiting.input)),
+		);
+		for (const input of settled.inputs) {
+			const at = { ...(input.position !== undefined && { position: input.position }) };
+			if ("arrived" in input) {
+				const doubt = byId.get(input.arrived);
+				if (!doubt) continue;
+				this.#write(doubt.waiting);
+				this.#noteNow({ op: "took", id: input.arrived, ...at });
+				doubt.release();
+			} else if ("placed" in input) {
+				this.#noteNow({ op: "took", id: input.placed, ...at });
+			} else {
+				// Typed in the agent's own window while the session did not hear it.
+				this.#host.steps.user({ role: "user", content: input.typed.text, timestamp: Date.now() });
+				this.#noteNow({ op: "took", ...(input.typed.id !== undefined && { id: input.typed.id }), ...at });
+			}
+		}
+		for (const id of settled.lacking) {
+			const doubt = byId.get(id);
+			if (!doubt) continue;
+			await this.#note({ op: "back", id });
+			this.#line.unshift(doubt.waiting);
+			doubt.release();
+		}
+		for (const id of settled.unknown) {
+			const doubt = byId.get(id);
+			if (!doubt) continue;
+			if (!recorded.has(id)) await this.#note({ op: "doubt", id });
+			this.#doubts.set(id, doubt);
+		}
+		if (doubts.length > 0) this.#host.changed();
+		if (this.#recovered) this.askDoubts();
+	}
+
+	/**
+	 * In the queue: the next message goes, noted on disk first, once nothing holds the line. The call is begun here and
+	 * settled in {@link sent}.
+	 */
+	async next(program: Agent, sends: boolean): Promise<Sent | undefined> {
+		if (!sends || this.#host.program() !== program) return undefined;
+		const turn = this.#host.turn();
+		if (turn && (!program.capabilities.steer || turn.steers === false)) return undefined;
+		const waiting = turn ? this.#line.find(item => item.kind === "steering") : this.ordered()[0];
+		if (!waiting) return undefined;
+		const steers = turn !== undefined;
+		const { id } = waiting.input;
+		await this.#note({ op: "send", id });
+		const release = this.#host.taken.hold(waiting.submission);
+		this.#line = this.#line.filter(item => item !== waiting);
+		this.#sending.set(id, { waiting, release });
+		this.#host.changed();
+		if (!steers) {
+			this.#host.setTurn({ id: undefined });
+			this.#lastTaken = undefined;
+			this.#host.turnBegins();
+		}
+		const call = steers ? program.steer(waiting.input) : program.prompt(waiting.input).then(() => true);
+		return { waiting, steers, call };
+	}
+
+	/**
+	 * The agent took the message once it tells `input`: from then on a turn that fails keeps it. One it did not take
+	 * waits again where it stood: refused, with the reason as the session's problem until the user's next message; a
+	 * refusal after the user's stop is the stop; a steer the turn ended before goes as the next turn's. One the program
+	 * had when it ended is settled when it opens again.
+	 */
+	async sent(program: Agent, sent: Sent): Promise<void> {
+		const { waiting, steers } = sent;
+		const { id } = waiting.input;
+		let error: unknown;
+		let taken = true;
+		try {
+			taken = await sent.call;
+		} catch (failure) {
+			error = failure;
+		}
+		await this.serial(async () => {
+			const unsent = this.#sending.get(id);
+			if (!unsent) return;
+			this.#sending.delete(id);
+			if (this.#host.program() !== program) {
+				this.#inDoubt.push(unsent);
+				return;
+			}
+			await this.#note({ op: "back", id });
+			this.#line.unshift(waiting);
+			unsent.release();
+			if (!steers && this.#host.turn()?.id === undefined) this.#host.setTurn(undefined);
+			if (error !== undefined && !this.#held) {
+				this.#host.refused(
+					`${program.name} did not take the message: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				await this.hold();
+			} else if (error === undefined && !taken) {
+				const turn = this.#host.turn();
+				if (turn) turn.steers = false;
+			}
+			this.#host.changed();
+		});
+	}
+
+	/**
+	 * The agent took the input `id`, at `position` where it counts: a message of the line is written, one of the
+	 * session's own is not; the record notes it either way.
+	 */
+	took(id: string, position: number | undefined): void {
+		const sent = this.#sending.get(id);
+		const own = this.#own.get(id);
+		const input = sent?.waiting.input ?? own;
+		if (!input) return;
+		if (sent) {
+			this.#sending.delete(id);
+			this.#write(sent.waiting);
+			sent.release();
+		}
+		this.#own.delete(id);
+		this.#noteNow({ op: "took", id, ...(position !== undefined && { position }) });
+		this.#lastTaken = { id, input, ...(position !== undefined && { position }) };
+	}
+
+	/** An input typed in the agent's own window, at `position` where it counts. */
+	typed(position: number | undefined): void {
+		if (position !== undefined) this.#noteNow({ op: "took", position });
+	}
+
+	/** The session sends `input` in its own name: its taking writes no user entry. */
+	own(input: AgentInput): void {
+		this.#own.set(input.id, input);
+	}
+
+	/** The agent took `waiting`: its entry goes after what the agent wrote before it. */
+	#write(waiting: Waiting): void {
+		this.#host.steps.user(waiting.message);
+		this.#host.written();
+	}
+}
+
+/** An input as the program may hold it without its id. */
+function wordsOf(input: AgentInput): Words {
+	return { id: input.id, text: input.text, images: input.images?.length ?? 0 };
+}
+
+function waitingOf(message: LineMessage): Waiting {
+	const input: AgentInput = { id: message.id, text: message.text, images: message.images };
+	return {
+		input,
+		kind: message.kind,
+		submission: message.submission,
+		sentBy: message.sentBy,
+		// Its entry carries its number, the client's or the session's own: the number settles its way (see line.ts).
+		message: userMessage(input, message.id, message.sentBy),
+	};
+}
+
+/** The user entry of `input`. */
+export function userMessage(
+	input: AgentInput,
+	submission: string | undefined,
+	sentBy: string | undefined,
+): UserMessage {
+	return {
+		role: "user",
+		content: userContent(input.text, input.images),
+		...(submission !== undefined && { submission }),
+		...(sentBy !== undefined && { sentBy }),
+		timestamp: Date.now(),
+	};
+}

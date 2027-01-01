@@ -6,6 +6,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { AgentConversation, HeldInput } from "../agent";
 
 /** The custom entry of one step of a message's way. */
 export const LINE_ENTRY = "agent-line";
@@ -37,15 +38,31 @@ export type LineRecord =
 	| { readonly op: "hold" }
 	/**
 	 * The program has an input in its conversation: one the session sent (`id`), or one typed in its own window; at
-	 * `position` where the program counts its inputs.
+	 * `position` where the program counts its inputs. `text` and `images`: its words and pictures, where the user told
+	 * it arrived and its place is not known yet: the next comparison places it by them.
 	 */
-	| { readonly op: "took"; readonly id?: string; readonly position?: number };
+	| {
+			readonly op: "took";
+			readonly id?: string;
+			readonly position?: number;
+			readonly text?: string;
+			readonly images?: number;
+	  };
 
 /** Where the record and the program's conversation are known to agree: the inputs it took, by id and by place. */
 export interface Agreed {
 	readonly ids: ReadonlySet<string>;
 	/** The last place the program told of an input it took. */
 	readonly position?: number;
+	/** Inputs it took whose place is not known, in the order taken: each is placed by its words. */
+	readonly unplaced: readonly Words[];
+}
+
+/** An input as the program may hold it without its id: its words and how many pictures. */
+export interface Words {
+	readonly id: string;
+	readonly text: string;
+	readonly images: number;
 }
 
 /**
@@ -55,6 +72,7 @@ export interface Agreed {
 export function agreed(branch: readonly SessionEntry[]): Agreed {
 	const ids = new Set<string>();
 	let position: number | undefined;
+	const unplaced = new Map<string, Words>();
 	for (const entry of branch) {
 		if (entry.type === "message" && entry.message.role === "user" && entry.message.submission !== undefined) {
 			ids.add(entry.message.submission);
@@ -65,8 +83,111 @@ export function agreed(branch: readonly SessionEntry[]): Agreed {
 		if (record?.op !== "took") continue;
 		if (record.id !== undefined) ids.add(record.id);
 		if (record.position !== undefined) position = Math.max(position ?? record.position, record.position);
+		if (record.id === undefined) continue;
+		if (record.text !== undefined && record.position === undefined) {
+			unplaced.set(record.id, { id: record.id, text: record.text, images: record.images ?? 0 });
+		} else if (record.position !== undefined) {
+			unplaced.delete(record.id);
+		}
 	}
-	return { ids, ...(position !== undefined && { position }) };
+	return { ids, ...(position !== undefined && { position }), unplaced: [...unplaced.values()] };
+}
+
+/**
+ * An input the conversation holds that the record lacked, in the conversation's order, with its place: one that was
+ * on its way, one the record took without knowing its place, or one nobody sent (typed in the program's own window).
+ */
+export type Settled = { readonly position?: number } & (
+	| { readonly arrived: string }
+	| { readonly placed: string }
+	| { readonly typed: HeldInput }
+);
+
+/** How the reopened conversation stands to what the record knows was sent. */
+export interface Settlement {
+	readonly inputs: readonly Settled[];
+	/** What was on its way and the conversation is told to lack. */
+	readonly lacking: readonly string[];
+	/** What was on its way and nothing tells of. */
+	readonly unknown: readonly string[];
+}
+
+/**
+ * The one comparison of the record with a conversation as it opened again: the held inputs after the last one both
+ * know, by id where the program keeps ids, else by the program's own place, are what the record lacks. Among them,
+ * one that was on its way is known by its id; by its words only where it was the single one on its way and the
+ * program keeps no ids, and after those the record took without knowing their place.
+ */
+export function settle(opened: AgentConversation, record: Agreed, onWay: readonly Words[]): Settlement {
+	const held = opened.inputs;
+	const fresh = held && freshInputs(held, opened.inputsFrom, record);
+	if (!held || !fresh) return { inputs: [], lacking: [], unknown: onWay.map(item => item.id) };
+	const keepsNumbers = held.some(input => input.id !== undefined);
+	const waiting = new Map(onWay.map(item => [item.id, item]));
+	let byWords = !keepsNumbers && onWay.length === 1 ? onWay[0] : undefined;
+	const unplaced = [...record.unplaced];
+	const inputs: Settled[] = [];
+	for (const { input, position } of fresh) {
+		const at = { ...(position !== undefined && { position }) };
+		if (input.id !== undefined && waiting.has(input.id)) {
+			waiting.delete(input.id);
+			inputs.push({ arrived: input.id, ...at });
+			continue;
+		}
+		const known = input.id === undefined ? unplaced.findIndex(item => sameWords(input, item)) : -1;
+		const item = known >= 0 ? unplaced.splice(known, 1)[0] : undefined;
+		if (item) {
+			inputs.push({ placed: item.id, ...at });
+			continue;
+		}
+		if (byWords && input.id === undefined && sameWords(input, byWords)) {
+			waiting.delete(byWords.id);
+			inputs.push({ arrived: byWords.id, ...at });
+			byWords = undefined;
+			continue;
+		}
+		inputs.push({ typed: input, ...at });
+	}
+	const lacks = keepsNumbers || onWay.length === 1;
+	const left = [...waiting.keys()];
+	return { inputs, lacking: lacks ? left : [], unknown: lacks ? [] : left };
+}
+
+/**
+ * The held inputs the record lacks, each with its place where the program counts: those after the last one both know,
+ * by id where the program keeps ids, else by the program's own place. Undefined when nothing places them.
+ */
+function freshInputs(
+	held: readonly HeldInput[],
+	from: number | undefined,
+	record: Agreed,
+): { input: HeldInput; position?: number }[] | undefined {
+	const placed = held.map((input, index) => ({ input, ...(from !== undefined && { position: from + index }) }));
+	const last = held.findLastIndex(input => input.id !== undefined && record.ids.has(input.id));
+	if (last >= 0) return placed.slice(last + 1);
+	if (from !== undefined)
+		return placed.filter(({ position }) => position !== undefined && position > (record.position ?? -1));
+	return record.ids.size === 0 && record.position === undefined ? placed : undefined;
+}
+
+/**
+ * Whether the conversation holds the input the record knows the program took last: by its id, else by its place;
+ * undefined when nothing tells.
+ */
+export function holdsInput(opened: AgentConversation, last: { id: string; position?: number }): boolean | undefined {
+	const held = opened.inputs;
+	if (!held) return undefined;
+	if (held.some(input => input.id === last.id)) return true;
+	if (last.position !== undefined && opened.inputsFrom !== undefined)
+		return opened.inputsFrom + held.length > last.position;
+	// A program that keeps ids, or a conversation told whole that holds no input at all, lacks it.
+	if (held.some(input => input.id !== undefined) || (opened.inputsFrom === 0 && held.length === 0)) return false;
+	return undefined;
+}
+
+/** Whether a held input without an id has the words and pictures of `words`. */
+function sameWords(held: HeldInput, words: Words): boolean {
+	return held.text === words.text && (held.images ?? 0) === words.images;
 }
 
 /** Where a message stands that the record holds and the conversation does not. */
@@ -142,6 +263,8 @@ function lineRecord(data: unknown): LineRecord | undefined {
 			op: "took",
 			...(typeof data.id === "string" && { id: data.id }),
 			...(typeof data.position === "number" && { position: data.position }),
+			...(typeof data.text === "string" && { text: data.text }),
+			...(typeof data.images === "number" && { images: data.images }),
 		};
 	}
 	if (data.op === "take") {
@@ -178,5 +301,7 @@ function lineRecord(data: unknown): LineRecord | undefined {
 }
 
 function isImage(value: unknown): value is ImageContent {
-	return isRecord(value) && value.type === "image" && typeof value.data === "string" && typeof value.mimeType === "string";
+	return (
+		isRecord(value) && value.type === "image" && typeof value.data === "string" && typeof value.mimeType === "string"
+	);
 }

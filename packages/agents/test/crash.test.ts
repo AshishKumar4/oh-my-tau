@@ -20,7 +20,11 @@ class SessionProcess {
 	#wake = Promise.withResolvers<void>();
 
 	constructor(
-		options: { file?: string; fork?: string; standIn?: StandInOptions & { slowOpen?: boolean; startFails?: boolean } } = {},
+		options: {
+			file?: string;
+			fork?: string;
+			standIn?: StandInOptions & { slowOpen?: boolean; startFails?: boolean };
+		} = {},
 	) {
 		const config = {
 			cwd: home.join("project"),
@@ -118,7 +122,9 @@ function savedConversations(): string[][] {
 	const saved: unknown = JSON.parse(fs.readFileSync(home.join("stand-in-store.json"), "utf8"));
 	if (!isRecord(saved) || !isRecord(saved.conversations)) return [];
 	return Object.values(saved.conversations).map(inputs =>
-		Array.isArray(inputs) ? inputs.flatMap(input => (isRecord(input) && typeof input.id === "string" ? [input.id] : [])) : [],
+		Array.isArray(inputs)
+			? inputs.flatMap(input => (isRecord(input) && typeof input.id === "string" ? [input.id] : []))
+			: [],
 	);
 }
 
@@ -135,7 +141,9 @@ const isSelect = (frame: Frame) => frame.type === "extension_ui_request" && fram
 /** The numbers a follow's snapshot tells as taken. */
 function takenIn(answer: Frame): string[] {
 	const status = isRecord(answer.data) && isRecord(answer.data.status) ? answer.data.status : {};
-	return Array.isArray(status.taken) ? status.taken.flatMap(item => (isRecord(item) && typeof item.submission === "string" ? [item.submission] : [])) : [];
+	return Array.isArray(status.taken)
+		? status.taken.flatMap(item => (isRecord(item) && typeof item.submission === "string" ? [item.submission] : []))
+		: [];
 }
 
 /** A frame that brings the entry of `submission`: its own, or the answer to a follow whose page holds it. */
@@ -242,7 +250,9 @@ describe("a session process killed while a message is on its way", () => {
 		const again = await asked.next(frame => isSelect(frame) && frame.id !== question.id);
 		const [sendAgain] = Array.isArray(again.options) ? again.options : [];
 		asked.send({ type: "extension_ui_response", id: again.id, value: sendAgain });
-		await asked.next(frame => isRecord(frame.status) && Array.isArray(frame.status.waiting) && frame.status.waiting.length === 1);
+		await asked.next(
+			frame => isRecord(frame.status) && Array.isArray(frame.status.waiting) && frame.status.waiting.length === 1,
+		);
 		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(0);
 	});
 
@@ -252,7 +262,8 @@ describe("a session process killed while a message is on its way", () => {
 		await client.call({ type: "follow" });
 		await client.call({ type: "prompt", message: "Long job", submission: "m1" });
 		await client.next(entryOf("m1"));
-		for (const submission of ["a", "b", "c", "d"]) await client.call({ type: "follow_up", message: submission, submission });
+		for (const submission of ["a", "b", "c", "d"])
+			await client.call({ type: "follow_up", message: submission, submission });
 		await client.call({ type: "remove_waiting_message", submission: "a" });
 		await client.call({ type: "remove_waiting_message", submission: "b" });
 		await client.call({ type: "follow_up", message: "e", submission: "e" });
@@ -477,5 +488,37 @@ describe("a session process killed while a message is on its way", () => {
 		expect(last.indexOf(isSelect)).toBe(-1);
 		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(1);
 		expect(takenByProgram()).toEqual(["m1"]);
+	});
+	it("places by its words a message the user said arrived, once the program is back", async () => {
+		const standIn = { keepsNoIds: true };
+		const first = new SessionProcess({ standIn });
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "first", submission: "m0" });
+		await client.next(entryOf("m0"));
+		await first.tell({ end: true });
+		await first.tell({ mishap: "hangs" });
+		await client.call({ type: "prompt", message: "saved", submission: "m1" });
+		await first.line(hung("m1"));
+		const file = await first.file();
+		await first.kill();
+
+		// The program cannot start; the user says the message arrived.
+		const second = new SessionProcess({ file, standIn: { ...standIn, startFails: true } });
+		const asked = await second.client();
+		await asked.call({ type: "follow" });
+		const question = await asked.next(isSelect);
+		const [, arrived] = Array.isArray(question.options) ? question.options : [];
+		asked.send({ type: "extension_ui_response", id: question.id, value: arrived });
+		await asked.next(entryOf("m1"));
+		await second.kill();
+
+		// The program is back, holding it without its id: it is the message the user said arrived, written once.
+		const third = new SessionProcess({ file, standIn });
+		const last = await third.client();
+		await last.call({ type: "follow" });
+		await last.call({ type: "prompt", message: "next", submission: "m2" });
+		await last.next(brings("m2"));
+		expect(written(file).map(message => message.text)).toEqual(["first", "saved", "next"]);
 	});
 });
