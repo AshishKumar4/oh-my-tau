@@ -41,6 +41,7 @@ import type {
 	TurnEndReason,
 } from "../agent";
 import { diffTexts, sessionPath } from "../diff";
+import { TurnLife } from "../turn";
 import { AcpClient } from "../wire/acp/client";
 
 /** How a turn ended, as the agent's own words told it where ACP has no field for it. */
@@ -90,14 +91,13 @@ const TURN_UPDATES: Record<string, true> = {
 };
 
 interface Turn {
-	id: string;
+	/**
+	 * Begins once the agent took the first prompt: at the first update of the turn, a request of it, or the prompt's
+	 * answer; ends once.
+	 */
+	life: TurnLife;
 	/** The prompt whose answer ends the turn: the last one sent into it. */
 	prompt: number;
-	/**
-	 * Begins the turn once the agent took its first prompt: at the first update of the turn, a request of it, or the
-	 * prompt's answer. Undefined once begun.
-	 */
-	begin?: () => void;
 	/** The last line of text the agent wrote. */
 	line: string;
 	reason?: TurnEndReason;
@@ -235,13 +235,18 @@ class AcpAgent implements Agent {
 			id: this.#session,
 			...(model?.type === "select" && { model: model.currentValue }),
 			...(effort?.type === "select" && { effort: effort.currentValue }),
-			...(inputs && { inputs }),
+			// agy tells the whole conversation again as it loads it.
+			...(inputs && { inputs, inputsFrom: 0 }),
 		};
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
 		if (this.#turn) throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
-		const turn: Turn = { id: crypto.randomUUID(), prompt: 0, line: "" };
+		const turn: Turn = {
+			life: new TurnLife(crypto.randomUUID(), input.id, event => this.#emit(event)),
+			prompt: 0,
+			line: "",
+		};
 		this.#turn = turn;
 		const outcome = await this.#send(turn, input);
 		if (outcome === "refused") throw new Error(`${this.#spec.name} did not take the prompt now`);
@@ -380,8 +385,8 @@ class AcpAgent implements Agent {
 
 	/**
 	 * Sends `input` as the turn's prompt. Resolves `taken` once the agent took it (`input` told): for the turn's first
-	 * prompt when the turn begins ({@link Turn.begin}), for a steer when the prompt it replaced answers. `refused`
-	 * when the agent would not take it now; the error when it will not.
+	 * prompt when the turn begins ({@link Turn.life}), for a steer when the prompt it replaced answers. `refused` when
+	 * the agent would not take it now; the error when it will not.
 	 */
 	#send(turn: Turn, input: AgentInput): Promise<"taken" | "refused" | Error> {
 		const { connection } = this.#open();
@@ -393,19 +398,17 @@ class AcpAgent implements Agent {
 			{ type: "text", text: input.text },
 		];
 		const outcome = Promise.withResolvers<"taken" | "refused" | Error>();
-		const taken = () => {
-			this.#emit({ type: "input", id: input.id });
-			outcome.resolve("taken");
-		};
 		if (replaced === 0) {
-			turn.begin = () => {
-				turn.begin = undefined;
-				this.#emit({ type: "turn_start", turn: turn.id });
-				taken();
-			};
+			turn.life.taken.then(
+				() => outcome.resolve("taken"),
+				(error: unknown) => outcome.resolve(error instanceof Error ? error : new Error(String(error))),
+			);
 		} else {
 			this.#replacements.set(replaced, {
-				taken,
+				taken: () => {
+					this.#emit({ type: "input", id: input.id });
+					outcome.resolve("taken");
+				},
 				failed: () => outcome.resolve(new Error(`The turn ended before ${this.#spec.name} took it`)),
 			});
 		}
@@ -422,15 +425,8 @@ class AcpAgent implements Agent {
 					if (this.#turn !== turn || turn.prompt !== prompt) return;
 					const signedOut = this.#spec.isSignedOut(error);
 					if (signedOut) this.#emit({ type: "signed_out", message: this.#spec.signIn });
-					const message = signedOut ? this.#spec.signIn : said.message;
-					if (turn.begin) {
-						// Refused before the agent took it: no turn began, and the prompt's caller hears why.
-						turn.begin = undefined;
-						this.#turn = undefined;
-						outcome.resolve(new Error(message));
-						return;
-					}
-					this.#endTurn(signedOut ? "signed_out" : "failed", message);
+					// Refused before the agent took it, no turn began: the prompt's caller hears why.
+					this.#endTurn(signedOut ? "signed_out" : "failed", signedOut ? this.#spec.signIn : said.message);
 				}),
 		);
 		return outcome.promise;
@@ -444,7 +440,7 @@ class AcpAgent implements Agent {
 			return;
 		}
 		if (this.#turn !== turn || turn.prompt !== prompt) return;
-		turn.begin?.();
+		turn.life.begin();
 		const usage = response.usage;
 		if (usage) {
 			this.#emit({
@@ -490,7 +486,7 @@ class AcpAgent implements Agent {
 		for (const replacement of this.#replacements.values()) replacement.failed();
 		this.#replacements.clear();
 		this.#calls.clear();
-		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
+		turn.life.end(reason, error);
 	}
 
 	async #update({ update }: SessionNotification): Promise<void> {
@@ -498,7 +494,7 @@ class AcpAgent implements Agent {
 			this.#load(update);
 			return;
 		}
-		if (Object.hasOwn(TURN_UPDATES, update.sessionUpdate)) this.#turn?.begin?.();
+		if (Object.hasOwn(TURN_UPDATES, update.sessionUpdate)) this.#turn?.life.begin();
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 				if (update.content.type === "text" && update.content.text) {
@@ -611,7 +607,7 @@ class AcpAgent implements Agent {
 		// The updates told before the request come first: the call it is for among them.
 		await this.#work;
 		// A request of the turn says the agent took its prompt.
-		this.#turn?.begin?.();
+		this.#turn?.life.begin();
 		const pick = (kinds: readonly string[]): RequestPermissionResponse => {
 			for (const kind of kinds) {
 				const option = request.options.find(candidate => candidate.kind === kind);
@@ -643,7 +639,7 @@ class AcpAgent implements Agent {
 		signal: AbortSignal | undefined,
 	): Promise<CreateElicitationResponse> {
 		await this.#work;
-		this.#turn?.begin?.();
+		this.#turn?.life.begin();
 		const properties = "requestedSchema" in request ? request.requestedSchema?.properties : undefined;
 		if (request.mode !== "form" || !properties) {
 			const url = "url" in request ? request.url : undefined;

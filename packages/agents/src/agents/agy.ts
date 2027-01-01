@@ -61,12 +61,14 @@ export const startAgy: StartAgent = async start => {
 /** agy at `program`, found beforehand, in the home `start` names or agy's own. */
 export function agyAgent(start: AgentStart, program: string): Promise<Agent> {
 	const home = start.home ?? agyGeminiDir();
+	// An account Omoi Agent added: its sign-in in its home, no credential of the shell beside it.
+	const onAccount = path.dirname(home) === agyAccountsDir();
 	return startAcpAgent(
 		{
 			kind: "agy",
 			name: "Antigravity CLI",
 			command: [program, "acp", "--gemini-dir", home],
-			env: agyLaunchEnv(home, programEnvironment(start.cwd)),
+			env: agyLaunchEnv(home, programEnvironment(start.cwd, { onAccount })),
 			tool: update => {
 				const { call } = nativeCall(update);
 				return { tool: call.name, args: call.arguments };
@@ -79,10 +81,9 @@ export function agyAgent(start: AgentStart, program: string): Promise<Agent> {
 				error instanceof RequestError &&
 				/not logged in|unauthenticated|authentication required/i.test(error.message),
 			// In Omoi Agent's words: an added account signs in again there, agy's own in agy.
-			signIn:
-				path.dirname(home) === agyAccountsDir()
-					? `Antigravity CLI is not signed in to ${path.basename(home)}. Add that account again with /login antigravity-cli.`
-					: `Antigravity CLI is not signed in. ${agySignInHint(program)}`,
+			signIn: onAccount
+				? `Antigravity CLI is not signed in to ${path.basename(home)}. Add that account again with /login antigravity-cli.`
+				: `Antigravity CLI is not signed in. ${agySignInHint(program)}`,
 			turnNotice,
 			// agy's homes share its conversations (Omoi Agent's agy accounts).
 			movesAccounts: true,

@@ -3,13 +3,11 @@
  * questions. A turn is one run of pi, until it settles.
  */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import type { Agent, AgentStart, AgentToolCall, StartAgent } from "../agent";
-import { findPi } from "../wire/pi/program";
-import { programEnvironment } from "../wire/process";
+import { findPi, piAgentDir } from "../wire/pi/program";
 import { decode, type RpcAccountRun, type RpcAgentSpec, rpcAgent } from "./rpc";
 
 const pathInput = type({ path: "string", "offset?": "number", "limit?": "number" });
@@ -71,7 +69,7 @@ export interface PiFolders {
 
 function piFolders(cwd: string): PiFolders {
 	return {
-		own: programEnvironment(cwd).PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent"),
+		own: piAgentDir(cwd),
 		homes: path.join(getAgentDir(), "agents", "pi"),
 	};
 }
@@ -131,10 +129,10 @@ const piSpec = (folders: PiFolders): RpcAgentSpec => ({
 	// The exact conversation, made when it has no message yet.
 	resume: conversation => ["--session-id", conversation],
 	tool: ompTool,
-	userMessages: "get_fork_messages",
 	commands: "get_commands",
 	endsAt: "agent_settled",
 	forkCuts: "before",
+	copyWhole: "clone",
 	// pi's Esc: take the queued steers back, then stop.
 	stop: async client => {
 		const cleared = decode(clearedQueue, await client.request({ type: "clear_queue" }), "queue");

@@ -55,9 +55,6 @@ const HOST_SESSION_VARIABLES = [
 	"CLAUDE_AGENT_SDK_VERSION",
 ];
 
-/** Credentials Claude Code would take from its environment before a token the host gives. */
-const OTHER_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
-
 /** A frame Claude Code wrote that this client knows by its type but could not read: that Claude Code changed it. */
 export interface ClaudeFault {
 	type: "fault";
@@ -411,19 +408,16 @@ function claudeArguments(options: ClaudeStartOptions): string[] {
 }
 
 function claudeEnvironment(options: ClaudeStartOptions): Record<string, string | undefined> {
-	const env: Record<string, string | undefined> = programEnvironment(
-		options.cwd,
-		["CLAUDE_CODE_OAUTH_TOKEN"],
-		options.env,
-	);
+	// On the account the host chose, no other credential of the environment goes first.
+	const env: Record<string, string | undefined> = programEnvironment(options.cwd, {
+		own: ["CLAUDE_CODE_OAUTH_TOKEN"],
+		onAccount: options.oauthToken !== undefined,
+		...(options.env && { env: options.env }),
+	});
 	for (const name of HOST_SESSION_VARIABLES) delete env[name];
 	if (options.configDir) env.CLAUDE_CONFIG_DIR = options.configDir;
 	if (options.fileCheckpoints) env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING = "true";
-	if (options.oauthToken !== undefined) {
-		// The account the host chose is the one that runs: no other credential of the environment goes first.
-		for (const name of OTHER_CREDENTIALS) delete env[name];
-		env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = "3";
-	}
+	if (options.oauthToken !== undefined) env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR = "3";
 	if (options.onTokenRefresh) env.CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH = "1";
 	return env;
 }

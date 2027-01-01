@@ -68,10 +68,10 @@ export const OMP: RpcAgentSpec = {
 	},
 	resume: conversation => ["--resume", conversation],
 	tool: (name, args) => ({ tool: name, args }),
-	userMessages: "get_branch_messages",
 	commands: "get_available_commands",
 	endsAt: "prompt_result",
 	forkCuts: "after",
+	copyWhole: "fork",
 	stop: async client => {
 		const restored = decode(restoredQueue, await client.request({ type: "abort_and_restore_queue" }), "queue");
 		return restored.steering.length;
