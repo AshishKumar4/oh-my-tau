@@ -6,7 +6,44 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { drops, entryOf, run, stops, tells, useHomes } from "./harness";
+import type { LimitMove } from "../src/accounts/accounts";
+import type { AccountsInUse } from "../src/accounts/handover";
 import { StandInStore } from "./stand-in";
+
+/** Accounts as the store serves them: each limit sets the account aside, and the next serves. */
+class FakeAccounts implements AccountsInUse {
+	readonly met: number[] = [];
+	readonly secrets: readonly string[];
+	serving: "same" | "other" | "none" = "same";
+	#at = 1;
+	readonly #count: number;
+
+	constructor(count: number) {
+		this.#count = count;
+		this.secrets = [`token-${crypto.randomUUID()}`];
+	}
+
+	get current(): { id: number; label: string } {
+		return { id: this.#at, label: `account-${this.#at}@example.test` };
+	}
+
+	get renewAt(): undefined {
+		return undefined;
+	}
+
+	async serves(): Promise<"same" | "other" | "none"> {
+		return this.serving;
+	}
+
+	async reached(): Promise<LimitMove> {
+		this.met.push(this.#at);
+		if (this.#at >= this.#count) return { moved: false, until: Date.now() + 3_600_000 };
+		this.#at++;
+		return { moved: true };
+	}
+
+	renew(): void {}
+}
 
 /** The numbers of what waits, in the order a status frame tells them. */
 function waitingOf(frame: Record<string, unknown>): string[] | undefined {
@@ -153,7 +190,7 @@ describe("an agent's session", () => {
 		const messages = running.messages();
 		expect(messages.slice(0, 3)).toEqual([
 			{ role: "user", text: "Long job", submission: "m1" },
-			{ role: "assistant", text: "Working", stopReason: "aborted" },
+			{ role: "assistant", text: "Working", stopReason: "toolUse" },
 			{ role: "toolResult", text: "(interrupted before it finished)" },
 		]);
 	});
@@ -186,6 +223,91 @@ describe("an agent's session", () => {
 		running.agent().emit({ type: "title", title: "Another" });
 		await running.state(state => state.title === "Mine");
 		expect(running.session.sessionManager.getSessionName()).toBe("Mine");
+	});
+
+	it("writes a step when its call begins, with what the call runs on", async () => {
+		const running = await run();
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Test it", submission: "m1" });
+		await client.next(entryOf("m1"));
+		running.agent().emit({ type: "text", delta: "Running the tests" });
+		running.agent().emit({ type: "tool_start", call: "c1", tool: "bash", args: { command: "bun test" } });
+		const step = await client.next(frame => frame.type === "entry" && isRecord(frame.entry) && isRecord(frame.entry.message) && frame.entry.message.role === "assistant");
+		const message = isRecord(step.entry) && isRecord(step.entry.message) ? step.entry.message : {};
+		expect(message.stopReason).toBe("toolUse");
+		expect(Array.isArray(message.content) && message.content.find(block => isRecord(block) && block.type === "toolCall")).toMatchObject({
+			name: "bash",
+			arguments: { command: "bun test" },
+		});
+		expect(running.messages().at(-1)).toMatchObject({ role: "assistant", text: "Running the tests" });
+	});
+
+	it("goes around four accounts' limits in one turn with its own word, and stops at the last", async () => {
+		const accounts = new FakeAccounts(4);
+		const running = await run({ accounts, standIn: { capabilities: { movesAccounts: true } } });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Big job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		for (let met = 1; met <= 4; met++) {
+			const agent = running.agent();
+			const from = client.frames.length;
+			agent.emit({ type: "rate_limited", message: "Limit reached" });
+			agent.end("limit", "Limit reached");
+			if (met < 4) await client.next(frame => frame.type === "entry" && JSON.stringify(frame.entry).includes("agent-account"), from);
+		}
+		await running.state(state => state.problem !== undefined);
+		const prompts = running.agents.flatMap(agent => agent.prompts.map(input => input.text));
+		expect(prompts.filter(text => text === "Big job")).toHaveLength(1);
+		expect(prompts).toHaveLength(4);
+		expect(accounts.met).toEqual([1, 2, 3, 4]);
+		expect(running.messages().filter(message => message.role === "user")).toEqual([{ role: "user", text: "Big job", submission: "m1" }]);
+	});
+
+	it("asks which account serves each turn: moves between turns, and begins none while none serves", async () => {
+		const accounts = new FakeAccounts(2);
+		const running = await run({ accounts });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "First", submission: "m1" });
+		await client.next(entryOf("m1"));
+		running.agent().end();
+		accounts.serving = "other";
+		await client.call({ type: "prompt", message: "Second", submission: "m2" });
+		await client.next(entryOf("m2"));
+		expect(running.agents).toHaveLength(2);
+		expect(running.agents[0]?.closed).toBe(true);
+		running.agent().end();
+		accounts.serving = "none";
+		await client.call({ type: "prompt", message: "Third", submission: "m3" });
+		await running.state(state => state.problem !== undefined);
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m2"]);
+		accounts.serving = "same";
+		await client.call({ type: "prompt", message: "Fourth", submission: "m4" });
+		await client.next(entryOf("m3"));
+		expect(running.agent().prompts.map(input => input.id)).toEqual(["m2", "m3"]);
+	});
+
+	it("writes no token it handed the program, whatever the program prints", async () => {
+		const accounts = new FakeAccounts(1);
+		const [secret] = accounts.secrets;
+		const running = await run({ accounts });
+		const { client } = running;
+		await client.call({ type: "prompt", message: "Show it", submission: "m1" });
+		await client.next(entryOf("m1"));
+		const agent = running.agent();
+		agent.emit({ type: "text", delta: `The token is ${secret}` });
+		agent.emit({ type: "tool_start", call: "c1", tool: "bash", args: { command: `echo ${secret}` } });
+		agent.emit({ type: "tool_output", call: "c1", delta: `${secret}\n` });
+		agent.emit({ type: "tool_end", call: "c1", output: `${secret}\n`, isError: false });
+		agent.emit({ type: "notice", level: "error", message: `failed with ${secret}` });
+		agent.end("failed", `refused ${secret}`);
+		agent.emit({ type: "exit", error: `died holding ${secret}` });
+		await running.state(state => state.problem !== undefined);
+		const file = running.session.sessionManager.getSessionFile();
+		if (!file) throw new Error("The session keeps no file");
+		await running.session.sessionManager.flush();
+		expect(await Bun.file(file).text()).not.toContain(String(secret));
+		expect(JSON.stringify(running.states)).not.toContain(String(secret));
+		expect(JSON.stringify(client.frames)).not.toContain(String(secret));
 	});
 
 	it("puts a refused message back, tells why, and tries it again only with the user's next message", async () => {

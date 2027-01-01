@@ -37,6 +37,24 @@ const requestsOf = (log: Record<string, unknown>[], method: string) =>
 
 const liveEnd = (frame: Record<string, unknown>) => frame.type === "live" && frame.phase === "end";
 
+/** Sets variables of this process for one test, as they were after it. */
+function setEnvironment(values: Record<string, string>): void {
+	const before = Object.keys(values).map((name): [string, string | undefined] => [name, Bun.env[name]]);
+	Object.assign(Bun.env, values);
+	stops.push(async () => {
+		for (const [name, value] of before) {
+			if (value === undefined) delete Bun.env[name];
+			else Bun.env[name] = value;
+		}
+	});
+}
+
+/** The names of the variables the stand-in Codex started with. */
+async function startedWith(log: () => Promise<Record<string, unknown>[]>): Promise<unknown[]> {
+	const started = (await log()).find(line => Array.isArray(line.environment));
+	return Array.isArray(started?.environment) ? started.environment : [];
+}
+
 describe("a Codex session", () => {
 	it("asks before a command, shows its output as it runs, and writes omp's cards", async () => {
 		const running = await codexSession({ mode: ASK });
@@ -163,24 +181,11 @@ describe("a Codex session", () => {
 		expect(requestsOf(log, "turn/start").map(params => params.threadId)).toEqual([thread, thread]);
 	});
 
-	it("starts Codex without other agents' sign-ins and tells its end without what it printed", async () => {
+	it("starts Codex on its own sign-in with its own key alone, and tells its end without what it printed", async () => {
 		const secret = `secret-${crypto.randomUUID()}`;
-		const before = { claude: Bun.env.CLAUDE_CODE_OAUTH_TOKEN, codex: Bun.env.CODEX_API_KEY };
-		Bun.env.CLAUDE_CODE_OAUTH_TOKEN = `claude-${secret}`;
-		Bun.env.CODEX_API_KEY = secret;
-		stops.push(async () => {
-			const restore: [string, string | undefined][] = [
-				["CLAUDE_CODE_OAUTH_TOKEN", before.claude],
-				["CODEX_API_KEY", before.codex],
-			];
-			for (const [name, value] of restore) {
-				if (value === undefined) delete Bun.env[name];
-				else Bun.env[name] = value;
-			}
-		});
+		setEnvironment({ CLAUDE_CODE_OAUTH_TOKEN: `claude-${secret}`, CODEX_API_KEY: secret, CODEX_HOME: home.join("codex-home") });
 		const running = await codexSession();
-		const started = (await running.log()).find(line => Array.isArray(line.environment));
-		const names = Array.isArray(started?.environment) ? started.environment : [];
+		const names = await startedWith(running.log);
 		expect(names).toContain("CODEX_API_KEY");
 		expect(names).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
 
@@ -188,6 +193,15 @@ describe("a Codex session", () => {
 		const ended = await running.state(state => state.problem !== undefined);
 		expect(ended.problem).not.toContain(secret);
 		expect(JSON.stringify(running.client.frames)).not.toContain(secret);
+	});
+
+	it("starts Codex on an account of Omoi Agent's with no sign-in of the user's shell", async () => {
+		setEnvironment({ CODEX_API_KEY: `codex-${crypto.randomUUID()}`, OPENAI_API_KEY: `openai-${crypto.randomUUID()}` });
+		const running = await codexSession();
+		const names = await startedWith(running.log);
+		expect(names).not.toContain("CODEX_API_KEY");
+		expect(names).not.toContain("OPENAI_API_KEY");
+		expect(names).toContain("CODEX_SQLITE_HOME");
 	});
 
 	it("offers Codex's models and skills, compacts, and shows a file change with its diff", async () => {
@@ -217,7 +231,12 @@ describe("a Codex session", () => {
 		const details = running.session.sessionManager
 			.getBranch()
 			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message.details] : []));
-		expect(details).toContainEqual({ perFileResults: [{ path: "a.txt", diff: "@@ -1 +1 @@\n-old\n+new" }] });
+		expect(details).toContainEqual({
+			perFileResults: [
+				{ path: "a.txt", diff: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new" },
+				{ path: "new.txt", diff: "--- a/new.txt\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+hello" },
+			],
+		});
 		const status = running.session.status();
 		expect(status.can).toEqual(["compact", "fork", "mode"]);
 	});

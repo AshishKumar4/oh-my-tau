@@ -1,7 +1,7 @@
 /**
  * How each program takes the session's account: Codex in a home of the account's own, agy in the home Omoi Agent
- * signed the account in, every other one by the access token it asks for. The account is picked again at each start,
- * so a start after a limit, or after the token ran out, runs on what the store serves then.
+ * signed the account in, every other one by the access token it asks for. The store is asked again before every turn
+ * and at each start, so the program runs on what the store serves then: its holds, blocks and limits hold here too.
  */
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { agyAccountHome } from "@oh-my-pi/pi-ai/providers/antigravity-cli/accounts";
@@ -11,23 +11,27 @@ import { codexHomeFor } from "./codex";
 
 /** What the session asks of its accounts. */
 export interface AccountsInUse {
-	/** Who the program runs on since it last started; undefined on its own sign-in. */
-	readonly current: string | undefined;
+	/** The account the program runs on since it last started, by its row; undefined on its own sign-in. */
+	readonly current: { readonly id: number; readonly label: string } | undefined;
 	/** When the program has to start again on a renewed token, epoch ms; undefined when it renews by itself. */
 	readonly renewAt: number | undefined;
+	/**
+	 * Which account the store serves the next turn of `model` now: the one the program runs on, another one (the
+	 * program starts again on it), or none while the store keeps accounts of the program's provider.
+	 */
+	serves(model: string | undefined): Promise<"same" | "other" | "none">;
 	/** The account the program runs on met its limit. */
 	reached(message: string, until: number | undefined): Promise<LimitMove>;
 	/** The next start takes a renewed token: ahead of the token's end, or in place of one the provider refused. */
 	renew(refused: boolean): void;
+	/** Every token handed to the program so far: the session cuts each out of whatever it writes or tells. */
+	readonly secrets: readonly string[];
 }
 
 export interface Handover extends AccountsInUse {
 	/** What the program starts with: the account's home, or the tokens it asks for. */
 	start(): Promise<Pick<AgentStart, "home" | "credentials">>;
 }
-
-/** The provider each program runs on where it has one; the others ask by provider. */
-const PROVIDERS: Partial<Record<AgentKind, string>> = { codex: "openai-codex", agy: "antigravity-cli" };
 
 /** The session `sessionId`'s accounts for `kind`, from Omoi Agent's store. */
 export function handover(kind: AgentKind, auth: AuthStorage, sessionId: string): Handover {
@@ -40,13 +44,10 @@ export function handover(kind: AgentKind, auth: AuthStorage, sessionId: string):
 		}
 		return found;
 	};
-	const provider = PROVIDERS[kind];
 	// Codex runs on a sign-in, agy on the account its stored marker names: anything else leaves the program its own.
-	if (provider === "openai-codex") {
-		return new HomeHandover(of(provider), async account => (isSignIn(account) ? codexHomeFor(account) : undefined), true);
-	}
-	if (provider === "antigravity-cli") {
-		return new HomeHandover(of(provider), async account => (isSignIn(account) ? undefined : agyAccountHome(account.secret)), false);
+	if (kind === "codex") return new HomeHandover(of("openai-codex"), isSignIn, codexHomeFor, true);
+	if (kind === "agy") {
+		return new HomeHandover(of("antigravity-cli"), account => !isSignIn(account), async account => agyAccountHome(account.secret), false);
 	}
 	return new TokenHandover(of);
 }
@@ -54,13 +55,19 @@ export function handover(kind: AgentKind, auth: AuthStorage, sessionId: string):
 abstract class AccountHandover implements Handover {
 	protected account: Account | undefined;
 	#renewal: Renewal | undefined;
+	readonly #secrets = new Set<string>();
 
-	get current(): string | undefined {
-		return this.account?.label;
+	get current(): { id: number; label: string } | undefined {
+		return this.account && { id: this.account.id, label: this.account.label };
+	}
+
+	get secrets(): readonly string[] {
+		return [...this.#secrets];
 	}
 
 	abstract get renewAt(): number | undefined;
 	abstract start(): Promise<Pick<AgentStart, "home" | "credentials">>;
+	abstract serves(model: string | undefined): Promise<"same" | "other" | "none">;
 	protected abstract accountsOf(account: Account): SessionAccounts;
 
 	renew(refused: boolean): void {
@@ -74,6 +81,18 @@ abstract class AccountHandover implements Handover {
 		return renewal;
 	}
 
+	/** The program gets `account`'s token: from now on it is a secret of the session's. */
+	protected hand(account: Account): void {
+		if (isSignIn(account)) this.#secrets.add(account.secret);
+	}
+
+	/** How `served` stands to the account the program runs on. */
+	protected compare(served: Account | undefined, accounts: SessionAccounts): "same" | "other" | "none" {
+		if (served) return served.id === this.account?.id ? "same" : "other";
+		if (accounts.keeps()) return "none";
+		return this.account ? "other" : "same";
+	}
+
 	async reached(message: string, until: number | undefined): Promise<LimitMove> {
 		const account = this.account;
 		if (!account) return { moved: false, ...(until !== undefined && { until }) };
@@ -84,13 +103,20 @@ abstract class AccountHandover implements Handover {
 /** A program that reads its account from its home: the home is made ready before each start. */
 class HomeHandover extends AccountHandover {
 	readonly #accounts: SessionAccounts;
-	readonly #home: (account: Account) => Promise<string | undefined>;
+	readonly #takes: (account: Account) => boolean;
+	readonly #home: (account: Account) => Promise<string>;
 	/** The program reads the token from its home only at its start: a renewed one needs a new start. */
 	readonly #renews: boolean;
 
-	constructor(accounts: SessionAccounts, home: (account: Account) => Promise<string | undefined>, renews: boolean) {
+	constructor(
+		accounts: SessionAccounts,
+		takes: (account: Account) => boolean,
+		home: (account: Account) => Promise<string>,
+		renews: boolean,
+	) {
 		super();
 		this.#accounts = accounts;
+		this.#takes = takes;
 		this.#home = home;
 		this.#renews = renews;
 	}
@@ -104,11 +130,22 @@ class HomeHandover extends AccountHandover {
 		return this.#accounts;
 	}
 
+	async #served(model: string | undefined, renewal?: Renewal): Promise<Account | undefined> {
+		const account = await this.#accounts.pick(renewal, model);
+		return account && this.#takes(account) ? account : undefined;
+	}
+
+	async serves(model: string | undefined): Promise<"same" | "other" | "none"> {
+		return this.compare(await this.#served(model), this.#accounts);
+	}
+
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
-		const account = await this.#accounts.pick(this.takeRenewal());
-		const home = account && (await this.#home(account));
-		this.account = home === undefined ? undefined : account;
-		return home === undefined ? {} : { home };
+		const account = await this.#served(undefined, this.takeRenewal());
+		if (!account && this.#accounts.keeps()) throw new Error("No account of Omoi Agent serves this agent now");
+		this.account = account;
+		if (!account) return {};
+		this.hand(account);
+		return { home: await this.#home(account) };
 	}
 }
 
@@ -129,6 +166,14 @@ class TokenHandover extends AccountHandover {
 		return this.#of(account.provider);
 	}
 
+	async serves(model: string | undefined): Promise<"same" | "other" | "none"> {
+		const provider = this.account?.provider;
+		if (provider === undefined) return "same";
+		const accounts = this.#of(provider);
+		const served = await accounts.pick(undefined, model);
+		return this.compare(served && isSignIn(served) ? served : undefined, accounts);
+	}
+
 	async start(): Promise<Pick<AgentStart, "home" | "credentials">> {
 		return {
 			credentials: {
@@ -138,6 +183,7 @@ class TokenHandover extends AccountHandover {
 					// A stored key is not a sign-in: such a program runs on its own.
 					if (!account || !isSignIn(account)) return undefined;
 					this.account = account;
+					this.hand(account);
 					return account.secret;
 				},
 			},

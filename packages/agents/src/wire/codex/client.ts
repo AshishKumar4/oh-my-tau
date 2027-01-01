@@ -22,6 +22,8 @@ export interface CodexStartOptions {
 	readonly env?: Record<string, string>;
 	/** Options of `codex app-server`. */
 	readonly args?: readonly string[];
+	/** It runs on an account of Omoi Agent's: no other sign-in of the user's shell reaches it. */
+	readonly onAccount?: boolean;
 	readonly onNotification: (method: string, params: unknown) => void;
 	/** Answers a request of Codex's; a rejection answers it with an error. */
 	readonly onRequest: (method: string, params: unknown, id: string | number) => Promise<object>;
@@ -67,7 +69,7 @@ export class CodexClient {
 			command: [options.binary, "app-server", ...(options.args ?? [])],
 			cwd: options.cwd,
 			env: {
-				...programEnvironment(options.cwd, ["CODEX_API_KEY"]),
+				...programEnvironment(options.cwd, { own: ["CODEX_API_KEY"], onAccount: options.onAccount }),
 				...options.env,
 				...(options.home !== undefined && { CODEX_HOME: options.home }),
 			},

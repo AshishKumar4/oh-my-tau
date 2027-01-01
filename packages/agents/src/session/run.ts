@@ -3,6 +3,7 @@
  * until its program can no longer be started or the process is told to stop. The service starts it in a window of
  * its own; the apps reach it through the hub at its socket.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { canonicalProjectDir } from "@oh-my-pi/pi-coding-agent/daemon/paths";
@@ -13,6 +14,7 @@ import {
 	tellAgentSession,
 } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { discoverSessionAuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
+import { readSessionHeaderIdSync } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -29,8 +31,28 @@ export interface AgentSessionArgs {
 	readonly resume?: string;
 }
 
+/**
+ * Variables that name the terminal a process sits in (Omoi Agent's `getTerminalId` falls back to them): an agent
+ * session has none.
+ */
+const TERMINAL_VARIABLES = /^(ZELLIJ_.*|TMUX_PANE|CMUX_SURFACE_ID|KITTY_WINDOW_ID|WEZTERM_PANE|TERM_SESSION_ID|WT_SESSION)$/;
+
+/**
+ * An agent session is no terminal's session, though the service runs it in a window: it reads no input there, and
+ * nothing names that terminal, so no terminal's `--continue` ever finds its transcript, and the programs it starts do
+ * not think they sit there. The service finds the window by the controlling terminal, which stays.
+ */
+function leaveTerminal(): void {
+	fs.closeSync(0);
+	fs.openSync("/dev/null", "r");
+	// The stream read its flag when fd 0 was the terminal: it tells the truth again.
+	process.stdin.isTTY = false;
+	for (const name of Object.keys(process.env)) if (TERMINAL_VARIABLES.test(name)) delete process.env[name];
+}
+
 /** Serves the session until the process is stopped. */
 export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
+	leaveTerminal();
 	const known = knownAgent(args.agent);
 	// A program that is missing or too old is the session's problem to tell, not a reason to end.
 	const start = await known.load();
@@ -105,9 +127,18 @@ export async function serveSession(served: ServedSession): Promise<{ session: Se
 /** The saved session `id` of `agent`, in whichever project folder it lies. */
 async function openSaved(agent: string, id: string): Promise<SessionManager> {
 	const root = agentTranscripts(agent);
-	for await (const file of new Bun.Glob(`*/*_${id}.jsonl`).scan(root)) {
-		const saved = path.join(root, file);
-		return SessionManager.open(saved, path.dirname(saved), undefined, { throwIfMissing: true });
-	}
+	for await (const file of new Bun.Glob(`*/*_${id}.jsonl`).scan(root)) return openConversation(path.join(root, file));
 	throw new Error(`No saved session ${id} of ${agent} is on this computer.`);
+}
+
+/**
+ * Opens the saved session at `file` for this process alone: it owns the session's lease, as an Omoi Agent session
+ * does, from before it reads it until it ends; two processes would each deliver what its line holds.
+ */
+export async function openConversation(file: string): Promise<SessionManager> {
+	const storage = new FileSessionStorage();
+	const id = readSessionHeaderIdSync(file);
+	if (id === undefined) throw new Error(`${file} is no saved session`);
+	if (!storage.claimSession(id, file)) throw new Error("This conversation is open already");
+	return SessionManager.open(file, path.dirname(file), storage, { throwIfMissing: true });
 }

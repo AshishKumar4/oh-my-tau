@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { isRecord, readLines } from "@oh-my-pi/pi-utils";
-import { Client, entryOf, type Frame, home, stops, useHomes } from "./harness";
+import { Client, childEnvironment, entryOf, type Frame, home, stops, useHomes } from "./harness";
 import type { Mishap, StandInOptions } from "./stand-in";
 
 setDefaultTimeout(30_000);
@@ -31,7 +31,7 @@ class SessionProcess {
 		fs.mkdirSync(config.cwd, { recursive: true });
 		this.#child = Bun.spawn(["bun", path.join(import.meta.dir, "session-process.ts"), JSON.stringify(config)], {
 			cwd: config.cwd,
-			env: { ...Bun.env, HOME: home.path() },
+			env: childEnvironment(),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "inherit",
@@ -82,6 +82,11 @@ class SessionProcess {
 		await this.line(line => line.told === id);
 	}
 
+	/** The process's exit code, once it ended. */
+	exited(): Promise<number> {
+		return this.#child.exited;
+	}
+
 	/** Kills the process at once, as a crash does: nothing of it runs on. */
 	async kill(): Promise<void> {
 		this.#child.kill("SIGKILL");
@@ -113,6 +118,13 @@ function takenByProgram(): string[] {
 }
 
 const hung = (id: string) => (line: Record<string, unknown>) => line.hung === id;
+const isSelect = (frame: Frame) => frame.type === "extension_ui_request" && frame.method === "select";
+
+/** The numbers a follow's snapshot tells as taken. */
+function takenIn(answer: Frame): string[] {
+	const status = isRecord(answer.data) && isRecord(answer.data.status) ? answer.data.status : {};
+	return Array.isArray(status.taken) ? status.taken.flatMap(item => (isRecord(item) && typeof item.submission === "string" ? [item.submission] : [])) : [];
+}
 
 /** A frame that brings the entry of `submission`: its own, or the answer to a follow whose page holds it. */
 const brings = (submission: string) => (frame: Frame) =>
@@ -167,8 +179,9 @@ describe("a session process killed while a message is on its way", () => {
 		expect(takenByProgram()).toEqual(["m1", "m2"]);
 	});
 
-	it("leaves to the user a message the program cannot tell of", async () => {
-		const first = new SessionProcess({ standIn: { tellsNoInputs: true } });
+	it("asks the user of a message the program cannot tell of, until they answer, across a restart", async () => {
+		const standIn = { tellsNoInputs: true };
+		const first = new SessionProcess({ standIn });
 		const client = await first.client();
 		await client.call({ type: "follow" });
 		await first.tell({ mishap: "hangs" });
@@ -177,14 +190,93 @@ describe("a session process killed while a message is on its way", () => {
 		const file = await first.file();
 		await first.kill();
 
-		const second = new SessionProcess({ file, standIn: { tellsNoInputs: true } });
-		const again = await second.client();
-		const followed = await again.call({ type: "follow" });
-		const snapshot = isRecord(followed.answer.data) ? followed.answer.data : {};
-		// Neither in the conversation nor taken: the app shows it taken back, and the user decides.
-		expect(isRecord(snapshot.status) && snapshot.status.taken).toEqual([]);
-		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(0);
+		// Asked, and kept in `taken` so that no client sends it again by itself.
+		const second = new SessionProcess({ file, standIn });
+		const asked = await second.client();
+		const followed = await asked.call({ type: "follow" });
+		expect(takenIn(followed.answer)).toEqual(["m1"]);
+		await asked.next(isSelect);
+		await second.kill();
+
+		// Still asked after another restart; the answer settles it.
+		const third = new SessionProcess({ file, standIn });
+		const last = await third.client();
+		await last.call({ type: "follow" });
+		const question = await last.next(isSelect);
+		const [, arrived] = Array.isArray(question.options) ? question.options : [];
+		last.send({ type: "extension_ui_response", id: question.id, value: arrived });
+		await last.next(entryOf("m1"));
+		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(1);
 		expect(takenByProgram()).toEqual(["m1"]);
+	});
+
+	it("takes a message two clients send at once only once, and keeps the change told last", async () => {
+		const first = new SessionProcess({ standIn: { slowOpen: true } });
+		const one = await first.client();
+		const two = await first.client();
+		// Both send the same message while the session settles; only one is taken.
+		one.send({ id: "a", type: "prompt", message: "Once", submission: "m1" });
+		two.send({ id: "b", type: "prompt", message: "Once", submission: "m1" });
+		await first.tell({ open: true });
+		await one.next(answerTo("a"));
+		await two.next(answerTo("b"));
+		await one.call({ type: "follow" });
+		await one.next(brings("m1"));
+		await two.call({ type: "follow_up", message: "Draft", submission: "m2" });
+		one.send({ id: "c", type: "edit_queued_message", submission: "m2", message: "First change" });
+		two.send({ id: "d", type: "edit_queued_message", submission: "m2", message: "Second change" });
+		await one.next(answerTo("c"));
+		await two.next(answerTo("d"));
+		const told = await one.call({ type: "get_status" });
+		const file = await first.file();
+		await first.kill();
+
+		const second = new SessionProcess({ file });
+		const again = await second.client();
+		await again.call({ type: "follow" });
+		await again.next(brings("m2"));
+		const words = written(file).find(message => message.submission === "m2")?.text;
+		expect(JSON.stringify(told.answer)).toContain(String(words));
+		expect(written(file).filter(message => message.submission === "m1")).toHaveLength(1);
+		expect(takenByProgram()).toEqual(["m1", "m2"]);
+	});
+
+	it("keeps the user's stop across a restart: what waited goes with their next message", async () => {
+		const first = new SessionProcess();
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "Long job", submission: "m1" });
+		await client.next(entryOf("m1"));
+		await client.call({ type: "follow_up", message: "Later", submission: "m2" });
+		await client.call({ type: "abort" });
+		const file = await first.file();
+		await first.kill();
+
+		const second = new SessionProcess({ file });
+		const again = await second.client();
+		await again.call({ type: "follow" });
+		await again.call({ type: "prompt", message: "Now", submission: "m3" });
+		await again.next(brings("m3"));
+		await second.tell({ end: true });
+		await again.next(brings("m2"));
+		expect(takenByProgram()).toEqual(["m1", "m3", "m2"]);
+	});
+
+	it("opens a conversation in one process alone", async () => {
+		const first = new SessionProcess();
+		const client = await first.client();
+		await client.call({ type: "follow" });
+		await client.call({ type: "prompt", message: "Mine", submission: "m1" });
+		await client.next(entryOf("m1"));
+		const file = await first.file();
+
+		const second = new SessionProcess({ file });
+		await second.line(line => typeof line.refused === "string");
+		expect(await second.exited()).not.toBe(0);
+		// The first goes on.
+		await client.call({ type: "follow_up", message: "Still here", submission: "m2" });
+		await first.tell({ end: true });
+		await client.next(entryOf("m2"));
 	});
 
 	it("answers a client that comes while it settles what the crash left only once it settled it", async () => {

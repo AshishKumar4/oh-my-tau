@@ -86,6 +86,7 @@ export const skillsListResult = type({ data: type({ cwd: "string", skills: skill
 
 const fileChangeKind = type({ type: "'add' | 'delete' | 'update'", "move_path?": "string | null" });
 const fileUpdate = type({ path: "string", kind: fileChangeKind, diff: "string" });
+export type CodexFileChange = typeof fileUpdate.infer;
 
 export const item = type({
 	type: "string",
