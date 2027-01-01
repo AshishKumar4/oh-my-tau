@@ -1,0 +1,665 @@
+/**
+ * An ACP agent as an agent of Omoi: agy, or any program that speaks ACP over stdio. One process runs the agent's
+ * conversations. What differs between ACP agents (their command, their tools' names, steering, how they say a turn
+ * failed) comes in an {@link AcpAgentSpec}; everything else is here once.
+ */
+import { isRecord } from "@oh-my-pi/pi-utils";
+import {
+	type AvailableCommand,
+	type ContentBlock,
+	type CreateElicitationRequest,
+	type CreateElicitationResponse,
+	type ElicitationContentValue,
+	type ElicitationPropertySchema,
+	type PromptResponse,
+	type RequestPermissionRequest,
+	type RequestPermissionResponse,
+	type SessionConfigOption,
+	type SessionModeState,
+	type SessionNotification,
+	type SessionUpdate,
+	type ToolCall,
+	type ToolCallContent,
+	type ToolCallUpdate,
+	type ToolKind,
+} from "@oh-my-pi/pi-utils/acp";
+import type {
+	Agent,
+	AgentCapabilities,
+	AgentCommand,
+	AgentConversation,
+	AgentEvent,
+	AgentInput,
+	AgentModel,
+	AgentReply,
+	AgentSettings,
+	AgentStart,
+	AgentToolCall,
+	FileChange,
+	HeldInput,
+	Question,
+	TurnEndReason,
+} from "../agent";
+import { diffTexts } from "../diff";
+import { AcpClient } from "../wire/acp/client";
+
+/** How a turn ended, as the agent's own words told it where ACP has no field for it. */
+export type AcpTurnNotice = { kind: "limit"; message: string; until?: number } | { kind: "failed"; message: string };
+
+/** What sets one ACP agent apart from another. */
+export interface AcpAgentSpec {
+	readonly kind: string;
+	readonly name: string;
+	/** The program and its environment, for the account's home (`AgentStart.home`). */
+	readonly command: readonly string[];
+	readonly env: Record<string, string | undefined>;
+	/** The omp tool a call stands for; `update` carries what the agent told of it so far. */
+	tool(update: ToolCall): AgentToolCall;
+	/** A prompt sent during a turn goes into that turn, which then answers for both (agy). */
+	readonly steersByPrompt: boolean;
+	/** The agent refused a steer because it waits for the user's answer: it goes again once answered. */
+	isBusy(error: unknown): boolean;
+	/** The error says the agent is signed out. */
+	isSignedOut(error: unknown): boolean;
+	/** Reads the last line the agent wrote in a turn for how the turn ended. */
+	turnNotice(lastLine: string): AcpTurnNotice | undefined;
+	/** Every account's home sees the same conversations. */
+	readonly movesAccounts: boolean;
+}
+
+interface Tracked {
+	call: ToolCall;
+	/** The output told so far. */
+	output: string;
+}
+
+interface Ask {
+	resolve(reply: AgentReply): void;
+}
+
+interface Turn {
+	id: string;
+	/** The prompt whose answer ends the turn: the last one sent into it. */
+	prompt: number;
+	/** The last line of text the agent wrote. */
+	line: string;
+	reason?: TurnEndReason;
+	error?: string;
+}
+
+function textOfContent(content: readonly ToolCallContent[] | null | undefined): string {
+	return (content ?? [])
+		.map(item => (item.type === "content" && item.content.type === "text" ? item.content.text : ""))
+		.join("");
+}
+
+const ACTIONS: Partial<Record<ToolKind, "command" | "edit" | "fetch" | "plan">> = {
+	execute: "command",
+	edit: "edit",
+	delete: "edit",
+	move: "edit",
+	fetch: "fetch",
+	switch_mode: "plan",
+};
+
+/** Starts the program and answers the agent once it took ACP's handshake. */
+export async function startAcpAgent(spec: AcpAgentSpec, start: AgentStart): Promise<Agent> {
+	const agent = new AcpAgent(spec, start);
+	await agent.begin();
+	return agent;
+}
+
+class AcpAgent implements Agent {
+	readonly #spec: AcpAgentSpec;
+	readonly #start: AgentStart;
+	#client: AcpClient | undefined;
+	#session: string | undefined;
+	#settings: AgentSettings = { mode: { approval: "ask", plan: false } };
+	#config: SessionConfigOption[] = [];
+	#modes: SessionModeState | undefined;
+	#turn: Turn | undefined;
+	#prompts = 0;
+	/** The user's words the conversation held when it was loaded. */
+	#loading: HeldInput[] | undefined;
+	readonly #calls = new Map<string, Tracked>();
+	readonly #asks = new Map<string, Ask>();
+	/** Resolves when no question or permission waits for the user. */
+	#answered = Promise.withResolvers<void>();
+	/** The agent's cost so far, in US dollars, as its usage updates tell it. */
+	#cost: number | undefined;
+	/** Updates and prompt answers, handled one after the other in the order they came. */
+	#work: Promise<void> = Promise.resolve();
+	/** Prompts a steer replaced: the agent took the steer when the replaced one answers. */
+	readonly #replacements = new Map<number, { taken(): void; failed(): void }>();
+	/** The message the last user words of a loading conversation belong to. */
+	#loadingMessage: string | undefined;
+	#capabilities: AgentCapabilities | undefined;
+	#commands: AvailableCommand[] = [];
+
+	constructor(spec: AcpAgentSpec, start: AgentStart) {
+		this.#spec = spec;
+		this.#start = start;
+		this.#answered.resolve();
+	}
+
+	get kind(): string {
+		return this.#spec.kind;
+	}
+
+	get name(): string {
+		return this.#spec.name;
+	}
+
+	get capabilities(): AgentCapabilities {
+		if (!this.#capabilities) throw new Error(`${this.#spec.name} has not started`);
+		// Its modes come with a conversation.
+		return { ...this.#capabilities, plan: this.#modes?.availableModes.some(mode => mode.id === "plan") ?? false };
+	}
+
+	async begin(): Promise<void> {
+		this.#client = await AcpClient.start({
+			command: this.#spec.command,
+			cwd: this.#start.cwd,
+			env: this.#spec.env,
+			onUpdate: notification => this.#queue(() => this.#update(notification)),
+			onPermission: (request, signal) => this.#permission(request, signal),
+			onElicitation: (request, signal) => this.#elicitation(request, signal),
+			onExit: (code, stderr) =>
+				this.#queue(async () => {
+					const error = code === 0 ? undefined : stderr || `${this.#spec.name} exited with code ${code}`;
+					if (this.#turn) this.#endTurn("failed", error ?? `${this.#spec.name} ended during the turn`);
+					this.#client = undefined;
+					this.#emit({ type: "exit", ...(error && { error }) });
+				}),
+		});
+		const info = this.#client.info.agentCapabilities ?? {};
+		const sessions = isRecord(info.sessionCapabilities) ? info.sessionCapabilities : {};
+		const prompts = isRecord(info.promptCapabilities) ? info.promptCapabilities : {};
+		this.#capabilities = {
+			steer: this.#spec.steersByPrompt,
+			resume: info.loadSession === true,
+			fork: isRecord(sessions.fork),
+			rewind: false,
+			images: prompts.image === true,
+			// ACP tells models and efforts as a session's options; every ACP session may offer them.
+			models: true,
+			efforts: true,
+			movesAccounts: this.#spec.movesAccounts,
+			compact: false,
+			plan: false,
+			approvals: true,
+		};
+	}
+
+	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
+		const { connection } = this.#open();
+		this.#settings = settings;
+		const setup = { cwd: this.#start.cwd, mcpServers: [] };
+		if (conversation) {
+			this.#loading = [];
+			const loaded = await this.#call(() => connection.loadSession({ ...setup, sessionId: conversation }));
+			// Updates told while loading are queued before the answer.
+			await this.#work;
+			this.#session = conversation;
+			this.#config = loaded.configOptions ?? [];
+			this.#modes = loaded.modes ?? undefined;
+		} else {
+			const created = await this.#call(() => connection.newSession(setup));
+			this.#session = created.sessionId;
+			this.#config = created.configOptions ?? [];
+			this.#modes = created.modes ?? undefined;
+		}
+		const inputs = this.#loading;
+		this.#loading = undefined;
+		await this.#configure(settings);
+		const model = this.#option("model");
+		const effort = this.#option("thought_level");
+		return {
+			id: this.#session,
+			...(model?.type === "select" && { model: model.currentValue }),
+			...(effort?.type === "select" && { effort: effort.currentValue }),
+			...(inputs && { inputs }),
+		};
+	}
+
+	async prompt(input: AgentInput): Promise<void> {
+		if (this.#turn) throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
+		const turn: Turn = { id: crypto.randomUUID(), prompt: 0, line: "" };
+		this.#turn = turn;
+		this.#emit({ type: "turn_start", turn: turn.id });
+		this.#send(turn, input);
+	}
+
+	async steer(input: AgentInput): Promise<boolean> {
+		if (!this.#spec.steersByPrompt) throw new Error(`${this.#spec.name} takes no input during a turn`);
+		for (;;) {
+			const turn = this.#turn;
+			if (!turn) return false;
+			// The agent refuses a prompt while it waits for the user's answer.
+			await this.#answered.promise;
+			if (this.#turn !== turn) return false;
+			const outcome = await this.#send(turn, input);
+			if (outcome !== "refused") return outcome === "taken";
+			// It asks for the prompt again once the answer it waited on reached it.
+			await Bun.sleep(STEER_AGAIN_MS);
+		}
+	}
+
+	async stop(): Promise<void> {
+		if (!this.#turn || !this.#session) return;
+		await this.#open().connection.cancel({ sessionId: this.#session });
+	}
+
+	answer(request: string, reply: AgentReply): void {
+		const ask = this.#asks.get(request);
+		if (!ask) return;
+		this.#asks.delete(request);
+		if (this.#asks.size === 0) this.#answered.resolve();
+		ask.resolve(reply);
+	}
+
+	async configure(settings: AgentSettings): Promise<void> {
+		this.#settings = settings;
+		await this.#configure(settings);
+	}
+
+	async models(): Promise<readonly AgentModel[]> {
+		const model = this.#option("model");
+		if (model?.type !== "select") return [];
+		const effort = this.#option("thought_level");
+		const efforts = effort?.type === "select" ? effort.options.map(option => option.value) : [];
+		return model.options.map(option => ({
+			id: option.value,
+			name: option.name,
+			efforts,
+			...(effort?.type === "select" && { defaultEffort: effort.currentValue }),
+			images: this.capabilities.images,
+			isDefault: option.value === model.currentValue,
+		}));
+	}
+
+	async commands(): Promise<readonly AgentCommand[]> {
+		return this.#commands.map(command => ({ name: command.name, description: command.description }));
+	}
+
+	async compact(): Promise<void> {
+		throw new Error(`${this.#spec.name} compacts its conversation by itself`);
+	}
+
+	async fork(turn: string | undefined): Promise<string> {
+		if (turn !== undefined) throw new Error(`${this.#spec.name} copies a conversation only whole`);
+		const { connection } = this.#open();
+		const forked = await this.#call(() =>
+			connection.unstable_forkSession({ sessionId: this.#conversation(), cwd: this.#start.cwd, mcpServers: [] }),
+		);
+		return forked.sessionId;
+	}
+
+	async rewind(): Promise<void> {
+		throw new Error(`${this.#spec.name} cannot go back to a turn`);
+	}
+
+	async close(): Promise<void> {
+		for (const request of this.#asks.keys()) this.answer(request, { type: "cancel" });
+		const client = this.#client;
+		this.#client = undefined;
+		await client?.close();
+	}
+
+	#open(): AcpClient {
+		if (!this.#client) throw new Error(`${this.#spec.name} is not running`);
+		return this.#client;
+	}
+
+	#conversation(): string {
+		if (!this.#session) throw new Error("No conversation is open");
+		return this.#session;
+	}
+
+	#emit(event: AgentEvent): void {
+		this.#start.onEvent(event);
+	}
+
+	#queue(work: () => Promise<void> | void): void {
+		this.#work = this.#work.then(work).catch(error => {
+			this.#emit({ type: "notice", level: "error", message: `${this.#spec.name}: ${String(error)}` });
+		});
+	}
+
+	/** Runs a request; a signed-out agent says so. */
+	async #call<T>(request: () => Promise<T>): Promise<T> {
+		try {
+			return await request();
+		} catch (error) {
+			if (this.#spec.isSignedOut(error)) this.#emit({ type: "signed_out", message: String(error) });
+			throw error;
+		}
+	}
+
+	#option(category: "model" | "thought_level"): SessionConfigOption | undefined {
+		return this.#config.find(option => (option.category ?? option.id) === category);
+	}
+
+	async #configure(settings: AgentSettings): Promise<void> {
+		const { connection } = this.#open();
+		const sessionId = this.#conversation();
+		for (const [category, value] of [
+			["model", settings.model],
+			["thought_level", settings.effort],
+		] as const) {
+			const option = this.#option(category);
+			if (value === undefined || option?.type !== "select" || option.currentValue === value) continue;
+			const response = await connection.setSessionConfigOption({ sessionId, configId: option.id, value });
+			this.#config = response.configOptions;
+		}
+		const plan = this.#modes?.availableModes.find(mode => mode.id === "plan");
+		const wanted = settings.mode.plan ? plan?.id : this.#modes?.availableModes.find(mode => mode.id !== "plan")?.id;
+		if (this.#modes && wanted && this.#modes.currentModeId !== wanted) {
+			await connection.setSessionMode({ sessionId, modeId: wanted });
+			this.#modes = { ...this.#modes, currentModeId: wanted };
+		}
+	}
+
+	/**
+	 * Sends `input` as the turn's prompt. Resolves `taken` once the agent took it (`input` told): at once for the
+	 * turn's first prompt, and for a steer when the prompt it replaced answers. `refused` when the agent would not
+	 * take it now, `failed` when it will not.
+	 */
+	#send(turn: Turn, input: AgentInput): Promise<"taken" | "refused" | "failed"> {
+		const { connection } = this.#open();
+		const prompt = ++this.#prompts;
+		const replaced = turn.prompt;
+		turn.prompt = prompt;
+		const blocks: ContentBlock[] = [
+			...(input.images ?? []).map(image => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
+			{ type: "text", text: input.text },
+		];
+		const outcome = Promise.withResolvers<"taken" | "refused" | "failed">();
+		const taken = () => {
+			this.#emit({ type: "input", id: input.id });
+			outcome.resolve("taken");
+		};
+		if (replaced === 0) taken();
+		else this.#replacements.set(replaced, { taken, failed: () => outcome.resolve("failed") });
+		connection.prompt({ sessionId: this.#conversation(), prompt: blocks }).then(
+			response => this.#queue(() => this.#answeredPrompt(turn, prompt, response)),
+			error =>
+				this.#queue(() => {
+					if (replaced !== 0 && this.#replacements.delete(replaced)) {
+						turn.prompt = replaced;
+						outcome.resolve(this.#spec.isBusy(error) ? "refused" : "failed");
+						return;
+					}
+					if (this.#turn !== turn || turn.prompt !== prompt) return;
+					const signedOut = this.#spec.isSignedOut(error);
+					if (signedOut) this.#emit({ type: "signed_out", message: String(error) });
+					this.#endTurn(signedOut ? "signed_out" : "failed", String(error));
+				}),
+		);
+		return outcome.promise;
+	}
+
+	async #answeredPrompt(turn: Turn, prompt: number, response: PromptResponse): Promise<void> {
+		const replacement = this.#replacements.get(prompt);
+		if (replacement) {
+			this.#replacements.delete(prompt);
+			replacement.taken();
+			return;
+		}
+		if (this.#turn !== turn || turn.prompt !== prompt) return;
+		const usage = response.usage;
+		if (usage) {
+			this.#emit({
+				type: "usage",
+				spent: {
+					input: usage.inputTokens,
+					output: usage.outputTokens,
+					cacheRead: usage.cachedReadTokens ?? 0,
+					cacheWrite: usage.cachedWriteTokens ?? 0,
+					...(usage.thoughtTokens != null && { reasoning: usage.thoughtTokens }),
+				},
+			});
+		}
+		const notice = this.#spec.turnNotice(turn.line);
+		if (notice?.kind === "limit") {
+			this.#emit({ type: "rate_limited", message: notice.message, ...(notice.until && { until: notice.until }) });
+			this.#endTurn("limit", notice.message);
+			return;
+		}
+		if (notice) {
+			this.#endTurn("failed", notice.message);
+			return;
+		}
+		const reason: TurnEndReason =
+			response.stopReason === "cancelled"
+				? "stopped"
+				: response.stopReason === "max_tokens"
+					? "length"
+					: response.stopReason === "end_turn"
+						? "done"
+						: "failed";
+		this.#endTurn(reason, reason === "failed" ? `${this.#spec.name} stopped: ${response.stopReason}` : undefined);
+	}
+
+	#endTurn(reason: TurnEndReason, error: string | undefined): void {
+		const turn = this.#turn;
+		if (!turn) return;
+		this.#turn = undefined;
+		for (const request of this.#asks.keys()) {
+			this.#emit({ type: "request_closed", request });
+			this.answer(request, { type: "cancel" });
+		}
+		for (const replacement of this.#replacements.values()) replacement.failed();
+		this.#replacements.clear();
+		this.#calls.clear();
+		this.#emit({ type: "turn_end", turn: turn.id, reason, ...(error && { error }) });
+	}
+
+	async #update({ update }: SessionNotification): Promise<void> {
+		if (this.#loading) {
+			this.#load(update);
+			return;
+		}
+		switch (update.sessionUpdate) {
+			case "agent_message_chunk":
+				if (update.content.type === "text" && update.content.text) {
+					if (this.#turn) this.#turn.line = lastLine(this.#turn.line + update.content.text);
+					this.#emit({ type: "text", delta: update.content.text });
+				}
+				return;
+			case "agent_thought_chunk":
+				if (update.content.type === "text" && update.content.text) {
+					this.#emit({ type: "thinking", delta: update.content.text });
+				}
+				return;
+			case "tool_call":
+				this.#calls.set(update.toolCallId, { call: update, output: "" });
+				this.#emit({ type: "tool_start", call: update.toolCallId, ...this.#spec.tool(update) });
+				await this.#progress(update.toolCallId, update);
+				return;
+			case "tool_call_update":
+				await this.#progress(update.toolCallId, update);
+				return;
+			case "plan":
+				this.#emit({
+					type: "plan",
+					todos: update.entries.map(entry => ({ text: entry.content, status: entry.status })),
+				});
+				return;
+			case "usage_update": {
+				const cost = update.cost?.currency === "USD" ? update.cost.amount : undefined;
+				const spent = cost !== undefined && this.#cost !== undefined ? Math.max(0, cost - this.#cost) : undefined;
+				if (cost !== undefined) this.#cost = cost;
+				this.#emit({
+					type: "usage",
+					contextTokens: update.used,
+					contextWindow: update.size,
+					...(spent !== undefined && { cost: spent }),
+				});
+				return;
+			}
+			case "config_option_update":
+				this.#config = update.configOptions;
+				return;
+			case "available_commands_update":
+				this.#commands = update.availableCommands;
+				return;
+			case "current_mode_update":
+				if (this.#modes) this.#modes = { ...this.#modes, currentModeId: update.currentModeId };
+				return;
+			default:
+				return;
+		}
+	}
+
+	/** While a conversation loads, the agent tells it again: only the user's words are kept, for `inputs`. */
+	#load(update: SessionUpdate): void {
+		if (update.sessionUpdate !== "user_message_chunk" || update.content.type !== "text") return;
+		const inputs = this.#loading;
+		if (!inputs) return;
+		const last = inputs.at(-1);
+		// Chunks of one message share its id, where the agent tells one.
+		if (last && update.messageId && this.#loadingMessage === update.messageId) {
+			inputs[inputs.length - 1] = { text: last.text + update.content.text };
+		} else {
+			inputs.push({ text: update.content.text });
+		}
+		this.#loadingMessage = update.messageId;
+	}
+
+	async #progress(id: string, update: ToolCallUpdate): Promise<void> {
+		const tracked = this.#calls.get(id);
+		if (!tracked) return;
+		const output = textOfContent(update.content);
+		if (output.startsWith(tracked.output) && output.length > tracked.output.length) {
+			this.#emit({ type: "tool_output", call: id, delta: output.slice(tracked.output.length) });
+		}
+		if (update.content) tracked.output = output;
+		if (update.status !== "completed" && update.status !== "failed") return;
+		this.#calls.delete(id);
+		const changes: FileChange[] = [];
+		for (const item of update.content ?? []) {
+			if (item.type !== "diff") continue;
+			changes.push({
+				path: item.path,
+				kind: item.oldText == null ? "add" : "update",
+				diff: await diffTexts(item.path, item.oldText ?? "", item.newText),
+			});
+		}
+		const raw = update.rawOutput;
+		this.#emit({
+			type: "tool_end",
+			call: id,
+			output: tracked.output || (typeof raw === "string" ? raw : raw == null ? "" : JSON.stringify(raw)),
+			isError: update.status === "failed",
+			...(changes.length > 0 && { changes }),
+		});
+	}
+
+	async #permission(
+		request: RequestPermissionRequest,
+		signal: AbortSignal | undefined,
+	): Promise<RequestPermissionResponse> {
+		// The updates told before the request come first: the call it is for among them.
+		await this.#work;
+		const pick = (kinds: readonly string[]): RequestPermissionResponse => {
+			for (const kind of kinds) {
+				const option = request.options.find(candidate => candidate.kind === kind);
+				if (option) return { outcome: { outcome: "selected", optionId: option.optionId } };
+			}
+			return { outcome: { outcome: "cancelled" } };
+		};
+		const kind = request.toolCall.kind ?? "other";
+		const action = ACTIONS[kind] ?? "other";
+		if (this.#settings.mode.approval === "yolo" && action !== "plan") return pick(["allow_once", "allow_always"]);
+		const id = crypto.randomUUID();
+		const known = this.#calls.get(request.toolCall.toolCallId);
+		this.#emit({
+			type: "permission",
+			request: id,
+			...(known && { call: request.toolCall.toolCallId }),
+			action,
+			title: request.toolCall.title ?? known?.call.title ?? this.#spec.name,
+		});
+		const reply = await this.#ask(id, signal);
+		if (reply.type === "allow")
+			return pick(reply.always ? ["allow_always", "allow_once"] : ["allow_once", "allow_always"]);
+		if (reply.type === "deny") return pick(["reject_once", "reject_always"]);
+		return { outcome: { outcome: "cancelled" } };
+	}
+
+	async #elicitation(
+		request: CreateElicitationRequest,
+		signal: AbortSignal | undefined,
+	): Promise<CreateElicitationResponse> {
+		await this.#work;
+		const properties = "requestedSchema" in request ? request.requestedSchema?.properties : undefined;
+		if (request.mode !== "form" || !properties) {
+			const url = "url" in request ? request.url : undefined;
+			this.#emit({ type: "notice", level: "info", message: url ? `${request.message} ${url}` : request.message });
+			return { action: "decline" };
+		}
+		const questions = Object.entries(properties).map(([key, schema]) => question(key, schema, request.message));
+		const id = crypto.randomUUID();
+		this.#emit({ type: "question", request: id, questions });
+		const reply = await this.#ask(id, signal);
+		if (reply.type !== "answers") return { action: reply.type === "deny" ? "decline" : "cancel" };
+		const content: Record<string, ElicitationContentValue> = {};
+		for (const [key, schema] of Object.entries(properties)) {
+			const answer = reply.answers[key];
+			if (!answer?.length) continue;
+			content[key] =
+				schema.type === "array"
+					? [...answer]
+					: schema.type === "boolean"
+						? answer[0] === "Yes"
+						: schema.type === "number" || schema.type === "integer"
+							? Number(answer[0])
+							: (answer[0] ?? "");
+		}
+		return { action: "accept", content };
+	}
+
+	#ask(id: string, signal: AbortSignal | undefined): Promise<AgentReply> {
+		const { promise, resolve } = Promise.withResolvers<AgentReply>();
+		if (this.#asks.size === 0) this.#answered = Promise.withResolvers<void>();
+		this.#asks.set(id, { resolve });
+		signal?.addEventListener(
+			"abort",
+			() => {
+				if (!this.#asks.has(id)) return;
+				this.#emit({ type: "request_closed", request: id });
+				this.answer(id, { type: "cancel" });
+			},
+			{ once: true },
+		);
+		return promise;
+	}
+}
+
+/** After the agent refused a steer because it waited on an answer, time for that answer to reach it. */
+const STEER_AGAIN_MS = 50;
+
+function lastLine(text: string): string {
+	const trimmed = text.trimEnd();
+	return trimmed.slice(trimmed.lastIndexOf("\n") + 1);
+}
+
+/** One field of an agent's form as a question: its choices, a yes or no, or the user's own words. */
+function question(key: string, schema: ElicitationPropertySchema, message: string): Question {
+	const items = isRecord(schema.items) ? schema.items : undefined;
+	const choices = Array.isArray(schema.enum) ? schema.enum : Array.isArray(items?.enum) ? items.enum : undefined;
+	const options =
+		schema.type === "boolean"
+			? [{ label: "Yes" }, { label: "No" }]
+			: (choices ?? []).flatMap(choice => (typeof choice === "string" ? [{ label: choice }] : []));
+	return {
+		id: key,
+		...(schema.title && { header: schema.title }),
+		question: schema.description ?? schema.title ?? message,
+		options,
+		multiple: schema.type === "array",
+		other: options.length === 0,
+		secret: schema.format === "password",
+	};
+}

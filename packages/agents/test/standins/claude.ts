@@ -224,7 +224,7 @@ async function runTurn(text: string, uuid: string | undefined) {
 		type: "message_start",
 		message: { id: "msg", model, usage: { input_tokens: 120, cache_read_input_tokens: 1000 } },
 	});
-	const word = text.trim().split(/\s+/)[0];
+	const word = text.trim().split(/\s+/)[0]?.replace(/^\//, "");
 	switch (word) {
 		case "work": {
 			block(0, { type: "thinking", thinking: "Let me look at the files." });
@@ -573,6 +573,10 @@ process.stdin.on("data", chunk => {
 							},
 						],
 						account: email ? { email, subscriptionType: "max" } : {},
+						commands: [
+							{ name: "compact", description: "Compact the conversation", argumentHint: "" },
+							{ name: "review", description: "Review the changes", argumentHint: "" },
+						],
 						claude_code_version: "2.1.354",
 					};
 					break;

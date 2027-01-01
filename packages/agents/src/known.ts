@@ -36,14 +36,6 @@ export const KNOWN_AGENTS: readonly KnownAgent[] = [
 		load: () => import("./agents/agy").then(({ startAgy }) => startAgy),
 	},
 ];
-=======
-		kind: "codex",
-		name: "Codex",
-		find: () => import("./wire/codex/program").then(({ findCodex }) => findCodex()),
-		load: () => import("./agents/codex").then(({ startCodex }) => startCodex),
->>>>>>> agents/a
-	},
-];
 
 /** An agent as the apps offer it. */
 export interface AgentOffer {

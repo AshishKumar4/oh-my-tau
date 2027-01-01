@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import type {
 	Agent,
 	AgentCapabilities,
+	AgentCommand,
 	AgentConversation,
 	AgentEvent,
 	AgentInput,
@@ -23,6 +24,7 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
+import { unifiedDiff } from "../diff";
 import { type ClaudeEvent, ClaudeClient, type ClaudeStartOptions } from "../wire/claude/client";
 import { findClaude } from "../wire/claude/program";
 import {
@@ -50,6 +52,9 @@ const CAPABILITIES: AgentCapabilities = {
 	efforts: true,
 	// Each account's config folder links the user's conversations (see the Claude homes).
 	movesAccounts: true,
+	compact: true,
+	plan: true,
+	approvals: true,
 };
 
 const CLAUDE_EFFORTS: Record<string, ClaudeEffort> = {
@@ -186,15 +191,6 @@ function ompTool(name: string, input: Record<string, unknown>): AgentToolCall {
 	return { tool: name, args: input };
 }
 
-/** A unified diff of Claude's structured patch. */
-function unifiedDiff(file: string, hunks: (typeof patched.infer)["structuredPatch"]): string {
-	const lines = [`--- a/${file}`, `+++ b/${file}`];
-	for (const hunk of hunks) {
-		lines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`, ...hunk.lines);
-	}
-	return lines.join("\n");
-}
-
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
@@ -259,6 +255,8 @@ interface Ask {
 
 interface Turn {
 	id: string;
+	/** A turn of the agent's own command (`/compact`): the session sees its effects, not a turn. */
+	quiet?: true;
 	/** What ended it, once known: a limit, a sign-out. */
 	reason?: TurnEndReason;
 	error?: string;
@@ -278,6 +276,8 @@ class ClaudeAgent implements Agent {
 	/** Settings that wait for the running turn's end. */
 	#nextSettings: AgentSettings | undefined;
 	#turn: Turn | undefined;
+	/** Commands of Claude's own sent without a turn of the session's (`/compact`), oldest first. */
+	readonly #quiet: string[] = [];
 	/** Inputs sent and not taken yet, by the uuid they went with, oldest first. */
 	readonly #pending = new Map<string, Pending>();
 	readonly #asks = new Map<string, Ask>();
@@ -359,6 +359,27 @@ class ClaudeAgent implements Agent {
 			return;
 		}
 		await this.#apply(settings);
+	}
+
+	async commands(): Promise<readonly AgentCommand[]> {
+		const probe = this.#client ? undefined : await this.#run({}, false);
+		const client = this.#client ?? probe;
+		try {
+			return (client?.info.commands ?? []).map(command => ({
+				name: command.name,
+				...(command.description && { description: command.description }),
+			}));
+		} finally {
+			await probe?.close();
+		}
+	}
+
+	async compact(): Promise<void> {
+		const client = this.#open();
+		if (this.#turn) throw new Error("Claude Code is in a turn; compact after it");
+		const uuid = crypto.randomUUID();
+		this.#quiet.push(uuid);
+		await client.send({ text: "/compact", uuid });
 	}
 
 	async models(): Promise<readonly AgentModel[]> {
@@ -673,6 +694,11 @@ class ClaudeAgent implements Agent {
 				this.#results(message);
 				return;
 			case "result": {
+				if (this.#turn?.quiet) {
+					this.#costSoFar = message.total_cost_usd ?? this.#costSoFar;
+					this.#turn = undefined;
+					return;
+				}
 				const window = this.#model ? message.modelUsage?.[this.#model]?.contextWindow : undefined;
 				const total = message.total_cost_usd ?? this.#costSoFar;
 				const spent = message.usage;
@@ -744,7 +770,9 @@ class ClaudeAgent implements Agent {
 			case "init": {
 				this.#model = message.model;
 				if (this.#conversation !== message.session_id) this.#conversation = message.session_id;
-				if (!this.#turn) {
+				if (!this.#turn && this.#quiet.length > 0 && this.#pending.size === 0) {
+					this.#turn = { id: this.#quiet.shift() ?? crypto.randomUUID(), quiet: true };
+				} else if (!this.#turn) {
 					const first = this.#pending.keys().next();
 					this.#turn = { id: first.done ? crypto.randomUUID() : first.value };
 					this.#emit({ type: "turn_start", turn: this.#turn.id });
