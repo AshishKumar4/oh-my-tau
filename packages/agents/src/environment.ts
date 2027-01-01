@@ -131,8 +131,46 @@ function stampOf(files: readonly string[]): string {
 		.join("\n");
 }
 
+/**
+ * The user's shell: `$SHELL` of `base`, else the login shell their account names (the system's account entry: `getent`
+ * on Linux, the directory service on macOS), else `/bin/sh`. A process started bare has no `$SHELL`, and the runtime
+ * reads no account entry.
+ */
+export function userShell(base: Environment): string {
+	if (base.SHELL) return base.SHELL;
+	return accountShell() ?? "/bin/sh";
+}
+
+function accountShell(): string | undefined {
+	const uid = process.getuid?.();
+	if (uid === undefined) return undefined;
+	if (process.platform === "darwin") {
+		const said = commandOutput(["dscl", ".", "-read", `/Users/${os.userInfo().username}`, "UserShell"]);
+		return said?.match(/^UserShell:\s*(\S+)/m)?.[1];
+	}
+	const entry = commandOutput(["getent", "passwd", String(uid)]) ?? passwdEntry(uid);
+	const shell = entry?.trim().split(":")[6];
+	return shell || undefined;
+}
+
+/** The account entry of `uid` in `/etc/passwd`, where no `getent` tells it. */
+function passwdEntry(uid: number): string | undefined {
+	const text = fs.existsSync("/etc/passwd") ? fs.readFileSync("/etc/passwd", "utf8") : "";
+	return text.split("\n").find(line => line.split(":")[2] === String(uid));
+}
+
+/** What `command` prints where it succeeds; undefined where it is missing or fails. */
+function commandOutput(command: string[]): string | undefined {
+	try {
+		const ran = Bun.spawnSync(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+		return ran.success ? ran.stdout.toString() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export interface ShellOptions {
-	/** The shell: `$SHELL` of `base`, else the user's login shell. */
+	/** The shell: see {@link userShell}. */
 	readonly shell?: string;
 	/** The home the shell runs in; `base.HOME`, else the user's. */
 	readonly home?: string;
@@ -153,7 +191,7 @@ export async function readShellEnvironment(
 	options: ShellOptions,
 ): Promise<{ env: Environment } | { failed: Failure; shell: string }> {
 	const { base } = options;
-	const shell = options.shell ?? (base.SHELL || os.userInfo().shell || "/bin/sh");
+	const shell = options.shell ?? userShell(base);
 	const kind = shellKind(shell);
 	if (!kind) return { failed: "is not one Omoi reads", shell };
 	const home = options.home ?? base.HOME ?? os.homedir();
@@ -222,6 +260,7 @@ export class ShellEnvironment {
 	readonly #options: ShellOptions;
 	#read: { stamp: string; env: Promise<Environment> } | undefined;
 	#last: Environment | undefined;
+	#shell: string | undefined;
 
 	constructor(options: ShellOptions) {
 		this.#options = options;
@@ -230,7 +269,8 @@ export class ShellEnvironment {
 	/** The environment as the shell's files are now. */
 	get(): Promise<Environment> {
 		const { base } = this.#options;
-		const shell = this.#options.shell ?? (base.SHELL || os.userInfo().shell || "/bin/sh");
+		this.#shell ??= this.#options.shell ?? userShell(base);
+		const shell = this.#shell;
 		const kind = shellKind(shell);
 		const home = this.#options.home ?? base.HOME ?? os.homedir();
 		const stamp = kind ? stampOf(shellFiles(kind, home, base)) : "";

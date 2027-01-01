@@ -7,7 +7,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { readShellEnvironment, ShellEnvironment } from "../src/environment";
+import { readShellEnvironment, ShellEnvironment, userShell } from "../src/environment";
 import { findProgram } from "../src/wire/find";
 
 const BASH = "/usr/bin/bash";
@@ -86,6 +86,21 @@ describe("the user's shell's environment", () => {
 		const { dir, base } = await homeWith({ ".profile": "export TOOL_HOME=$HOME/.tools\n" });
 		try {
 			expect((await new ShellEnvironment({ shell: SH, base }).get()).TOOL_HOME).toBe(dir.join(".tools"));
+		} finally {
+			await dir.remove();
+		}
+	});
+
+	it("is read from the shell the user's account names where the process has no $SHELL", async () => {
+		const { dir, base } = await homeWith({
+			".bash_profile": "export TOOL_HOME=$HOME/.tools\n",
+			".profile": "export TOOL_HOME=$HOME/.tools\n",
+			".zprofile": "export TOOL_HOME=$HOME/.tools\n",
+			".config/fish/config.fish": "set -gx TOOL_HOME $HOME/.tools\n",
+		});
+		try {
+			expect(userShell(base)).not.toBe("/bin/sh");
+			expect((await new ShellEnvironment({ base }).get()).TOOL_HOME).toBe(dir.join(".tools"));
 		} finally {
 			await dir.remove();
 		}

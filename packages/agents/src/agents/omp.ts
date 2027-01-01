@@ -45,10 +45,21 @@ export async function findOmp(
 ): Promise<FoundProgram> {
 	if (options.where !== undefined) return findProgram(OMP_PROGRAM, options);
 	const env = options.env ?? (await programsEnvironment());
+	// Of the copies that are not Omoi, the first that works with Omoi; else the first one's problem.
+	let first: FoundProgram | undefined;
 	for (const candidate of $whichAll("omp", { PATH: env.PATH ?? "" })) {
-		if (!(await isOmoi(candidate))) return findProgram(OMP_PROGRAM, { ...options, where: candidate });
+		if (await isOmoi(candidate)) continue;
+		const checked = await findProgram(OMP_PROGRAM, { env, where: candidate });
+		if (checked.found) return checked;
+		first ??= checked;
 	}
-	return { found: false, reason: "missing", message: `${OMP_PROGRAM.name} is not installed: ${OMP_PROGRAM.install}` };
+	return (
+		first ?? {
+			found: false,
+			reason: "missing",
+			message: `${OMP_PROGRAM.name} is not installed: ${OMP_PROGRAM.install}`,
+		}
+	);
 }
 
 export const OMP: RpcAgentSpec = {

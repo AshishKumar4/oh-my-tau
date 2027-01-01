@@ -65,6 +65,20 @@ export function frameProblem(errors: InstanceType<typeof type.errors>): string {
 		.join("; ");
 }
 
+/**
+ * `env` for the program at `binary`: its folder first on PATH, so that what it starts of itself by name (a helper of
+ * its own) is the same copy, whichever comes first on the PATH it was given.
+ */
+function withOwnFolderFirst(
+	binary: string | undefined,
+	env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+	if (binary === undefined || !path.isAbsolute(binary)) return env;
+	const folder = path.dirname(binary);
+	const rest = (env.PATH ?? "").split(path.delimiter).filter(dir => dir && dir !== folder);
+	return { ...env, PATH: [folder, ...rest].join(path.delimiter) };
+}
+
 /** How long a program has to exit after its input ends, then after SIGTERM, before it is killed. */
 const EXIT_GRACE_MS = 5_000;
 
@@ -91,7 +105,7 @@ export class AgentProgram {
 	constructor(options: ProgramOptions) {
 		const child = Bun.spawn([...options.command], {
 			cwd: options.cwd,
-			env: options.env,
+			env: withOwnFolderFirst(options.command[0], options.env),
 			stdio: ["pipe", "pipe", "ignore", options.secret === undefined ? "ignore" : "pipe"],
 		});
 		if (!child.stdin || typeof child.stdin === "number" || !child.stdout || typeof child.stdout === "number") {

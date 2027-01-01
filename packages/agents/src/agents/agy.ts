@@ -11,7 +11,7 @@ import {
 	resolveAgyBinary,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/binary";
 import { nativeCall } from "@oh-my-pi/pi-ai/providers/antigravity-cli/native-tools";
-import { $which, getAntigravityCliDir } from "@oh-my-pi/pi-utils";
+import { getAntigravityCliDir } from "@oh-my-pi/pi-utils";
 import { RequestError } from "@oh-my-pi/pi-utils/acp";
 import type { Agent, AgentStart, StartAgent } from "../agent";
 import { type FoundProgram, findProgram, type ProgramSpec } from "../wire/find";
@@ -35,10 +35,11 @@ export const AGY_PROGRAM: ProgramSpec = {
  */
 export async function findAgy(given?: Record<string, string | undefined>): Promise<FoundProgram> {
 	const env = given ?? (await programsEnvironment());
-	const chosen = env.PI_AGY_PATH || $which("agy", { PATH: env.PATH ?? "" });
-	if (chosen) return findProgram(AGY_PROGRAM, { where: chosen, env });
+	if (env.PI_AGY_PATH) return findProgram(AGY_PROGRAM, { where: env.PI_AGY_PATH, env });
+	const onPath = await findProgram(AGY_PROGRAM, { env });
+	if (onPath.found || onPath.path !== undefined) return onPath;
 	const installed = await Bun.file(path.join(getAntigravityCliDir(), "bin", "install.json")).exists();
-	return findProgram(AGY_PROGRAM, { env, ...(installed && { where: await resolveAgyBinary() }) });
+	return installed ? findProgram(AGY_PROGRAM, { env, where: await resolveAgyBinary() }) : onPath;
 }
 
 // The official heads of agy's final quota warning; its other final errors are failures, not an exhausted quota.

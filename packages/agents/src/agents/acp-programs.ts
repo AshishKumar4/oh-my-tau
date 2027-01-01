@@ -5,11 +5,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { $which, getConfigRootDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import type { StartAgent } from "../agent";
 import { type FoundProgram, findProgram } from "../wire/find";
 import { frameProblem, programEnvironment } from "../wire/process";
-import { programsEnvironment } from "../environment";
 
 /** An agent that speaks ACP: its id, its name, the command that starts it in ACP, and how one signs in to it. */
 export interface AcpProgram {
@@ -52,12 +51,11 @@ export const ACP_PROGRAMS: readonly AcpProgram[] = [
 /** The program of an agent that speaks ACP: on PATH, or where its command names it. */
 export async function findAcpProgram(
 	program: AcpProgram,
-	given?: Record<string, string | undefined>,
+	env?: Record<string, string | undefined>,
 ): Promise<FoundProgram> {
-	const env = given ?? (await programsEnvironment());
 	const [command] = program.command;
-	const where = path.isAbsolute(command) ? command : ($which(command, { PATH: env.PATH ?? "" }) ?? undefined);
-	return findProgram({ name: program.name, command, install: program.install }, { ...(where && { where }), env });
+	const spec = { name: program.name, command, install: program.install };
+	return findProgram(spec, { ...(path.isAbsolute(command) && { where: command }), ...(env && { env }) });
 }
 
 /** What starts an agent that speaks ACP, at `binary`, on its own sign-in; ACP itself is loaded once it starts. */

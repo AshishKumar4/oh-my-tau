@@ -4,7 +4,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { $which, compareVersions, isEnoent } from "@oh-my-pi/pi-utils";
+import { $whichAll, compareVersions, isEnoent } from "@oh-my-pi/pi-utils";
 import { programsEnvironment } from "../environment";
 
 /** The oldest version of a program that works with Omoi, how its version reads, and how it is updated. */
@@ -42,18 +42,31 @@ export type FoundProgram =
 const versions = new Map<string, { stamp: string; version: string | undefined; output: string }>();
 
 /**
- * Looks for the program at `where` (a setting), or on the PATH of `env`, and checks its version. A found program's
- * path is absolute, so the bytes checked are the ones started.
+ * Looks for the program at `where` (a setting), else on the PATH of `env`, and checks its version. Of several copies
+ * on the PATH the first that works with Omoi is taken, whichever comes first; where none does, the first one's problem
+ * is told. A found program's path is absolute, so the bytes checked are the ones started.
  */
 export async function findProgram(
 	spec: ProgramSpec,
 	options: { where?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<FoundProgram> {
 	const env = options.env ?? (await programsEnvironment());
-	const chosen = options.where ?? $which(spec.command, { PATH: env.PATH ?? "" });
-	if (!chosen) {
-		return { found: false, reason: "missing", message: `${spec.name} is not installed: ${spec.install}` };
+	if (options.where !== undefined) return checkProgram(spec, options.where, env);
+	let first: FoundProgram | undefined;
+	for (const candidate of $whichAll(spec.command, { PATH: env.PATH ?? "" })) {
+		const checked = await checkProgram(spec, candidate, env);
+		if (checked.found) return checked;
+		first ??= checked;
 	}
+	return first ?? { found: false, reason: "missing", message: `${spec.name} is not installed: ${spec.install}` };
+}
+
+/** The program at `chosen`, as far as it works with Omoi. */
+async function checkProgram(
+	spec: ProgramSpec,
+	chosen: string,
+	env: Record<string, string | undefined>,
+): Promise<FoundProgram> {
 	const binary = path.resolve(chosen);
 	const stat = await fs.stat(binary).catch(error => {
 		if (isEnoent(error)) return undefined;
