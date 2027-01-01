@@ -1031,8 +1031,10 @@ export function promptTexts(blocks: readonly ContentBlock[]): string[] {
 export interface BesideInput {
 	/** What the transcript gained without agy, as it reads beside less or more of the input, which it leaves room for. */
 	updates: readonly (readonly string[])[];
-	/** The result of the call agy waits for. */
-	results: readonly (readonly string[])[];
+	/** The result of the call agy waits for, as a late result tells it. */
+	result: readonly string[];
+	/** The images of that result, which go ahead of its text. */
+	images: readonly string[];
 }
 
 /** What OMP writes beside the input of `plan`. */
@@ -1045,10 +1047,14 @@ export function besideInputOf({ foreign, toolResult, input }: TurnPlan & { kind:
 						promptTexts(updatePrompt(foreign, fresh.slice(0, count).flatMap(inputBlocks)).blocks),
 					)
 				: [],
-		results: toolResult
-			? [promptTexts(lateToolResultPrompt(toolResult)), promptTexts(toolResultImagesPrompt(toolResult))]
-			: [],
+		result: toolResult ? promptTexts(lateToolResultPrompt(toolResult)) : [],
+		images: toolResult ? promptTexts(toolResultImagesPrompt(toolResult)) : [],
 	};
+}
+
+/** The user's own words, not a notice of OMP's or another agent's. */
+function isUserWords(message: InputMessage): boolean {
+	return message.role === "user" && message.attribution !== "agent";
 }
 
 /** What agy still lacks of a request an exit or a failure cut off. */
@@ -1056,7 +1062,7 @@ export interface OwedInput {
 	input: InputMessage[];
 	/** agy has the request's update. */
 	updated: boolean;
-	/** agy has the result of the call it waited for. */
+	/** agy has the whole result of the call it waited for. */
 	answered: boolean;
 }
 
@@ -1064,8 +1070,8 @@ export interface OwedInput {
  * What of `input` agy still lacks, given the text blocks it replayed from its saved conversation: a step an exit or a
  * failure cut short sent the rest. The blocks past the `recorded` ones must be the first messages of that input, apart
  * from continue prompts, what OMP writes `beside` it, and restated words the step held back ({@link promptInput}: they go
- * whole or wait), which agy still lacks. Their order may differ: steers go out as they were queued, and the transcript
- * can record the notices among them before the user's words. Anything else is input the transcript lacks, such as turns
+ * whole or wait), which agy still lacks. Notices may stand elsewhere among the user's words: all go out as they were
+ * queued, and the transcript can record the notices first. Anything else is input the transcript lacks, such as turns
  * a rollback dropped or another fork's, and the result is undefined. An older build's record does not tell its own
  * sections from the ones sent after it (`beside` undefined), or counts no blocks at all: agy then received the longest
  * leading part of `input` that ends its replay.
@@ -1089,6 +1095,7 @@ export function owedInput(
 	}
 	const sections = besideInput(replayed);
 	const taken = new Set<number>();
+	let lastOfUser = -1;
 	let updated = false;
 	let answered = false;
 	for (let at = recorded; at < replayed.length;) {
@@ -1097,11 +1104,10 @@ export function owedInput(
 				at++;
 				continue;
 			}
-			const update = beside.updates.find(blocks => stands(blocks, at));
-			const section = update ?? beside.results.find(blocks => stands(blocks, at));
+			const section = [...beside.updates, beside.result, beside.images].find(blocks => stands(blocks, at));
 			if (!section) return undefined;
-			if (update) updated = true;
-			else answered = true;
+			if (section === beside.result) answered = true;
+			else if (section !== beside.images) updated = true;
 			at += section.length;
 			continue;
 		}
@@ -1109,6 +1115,10 @@ export function owedInput(
 		if (index >= 0) {
 			// A prompt that carries new input carries the update too.
 			if (beside && beside.updates.length > 0 && !updated) return undefined;
+			if (isUserWords(input[index]!)) {
+				if (index < lastOfUser) return undefined;
+				lastOfUser = index;
+			}
 			taken.add(index);
 			at += texts[index]!.length;
 		} else if (replayed[at] === CONTINUE_PROMPT) at++;

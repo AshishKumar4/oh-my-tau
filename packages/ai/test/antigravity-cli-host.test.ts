@@ -28,6 +28,7 @@ import {
 	promptTexts,
 	type SentBlocks,
 	sentAfter,
+	toolResultImagesPrompt,
 	updatePrompt,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
@@ -76,6 +77,7 @@ const model = buildModel({
 });
 const tools: Tool[] = [{ name: "lsp", description: "Read a file", parameters: type({ path: "string" }) }];
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
+const notice = (text: string): Message => ({ role: "user", content: text, attribution: "agent", timestamp: 0 });
 
 /** agy's conversation store, shared by every fake process: the prompts sent to each conversation, in runs. */
 const savedConversations = new Map<string, string[][]>();
@@ -2203,14 +2205,18 @@ describe("several agy accounts", () => {
 	});
 
 	it.each([
-		["ack", "has"],
-		["ack", "lacks"],
-		["reject", "has"],
-		["reject", "lacks"],
+		["ack", "has", "next"],
+		["ack", "lacks", "next"],
+		["reject", "has", "next"],
+		["reject", "lacks", "next"],
+		["reject", "has", "one after a refused"],
+		["reject", "lacks", "one after a refused"],
 	] as const)(
-		"has agy read a steer on its way when the quota runs out once: cancel %s, the copy %s it",
-		async (cancelMode, copy) => {
-			const state = await pool(["/accounts/alice", "/accounts/bob"]);
+		"has agy read a steer on its way when the quota runs out once: cancel %s, the copy %s it, on the %s account",
+		async (cancelMode, copy, account) => {
+			const state = await pool(["/accounts/alice", "/accounts/bob", "/accounts/carol"]);
+			const refused = account !== "next";
+			if (refused) state.refuse.add("/accounts/bob");
 			const steering = new Steering();
 			const asked = user("check the runs");
 			const run = step(state.host, [asked], {}, undefined, { ...state.options, liveSteering: steering });
@@ -2227,28 +2233,33 @@ describe("several agy accounts", () => {
 			alice.text(
 				`⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 127h.\n`,
 			);
-			const bob = await state.started.next();
-			const resumed = await bob.prompts.next();
-			expect(bob.loads).toEqual([alice.created[0]]);
-			bob.text("Noted.");
-			bob.usage();
+			if (refused) await state.started.next();
+			const agy = await state.started.next();
+			const resumed = await agy.prompts.next();
+			expect(agy.loads).toEqual([alice.created[0]]);
+			agy.text("Noted.");
+			agy.usage();
 			await Bun.sleep(5);
 			resumed.response.resolve({ stopReason: "end_turn" });
 			await run.done;
 			// Taken or not, the transcript has the message after the reply: its queue brings back one that was refused.
 			expect(steering.settled).toHaveLength(1);
+			// The reply names what agy took of it, once: the transcript then has it once after the reply.
+			const taken = cancelMode === "ack" || copy === "has";
+			const record = run.writer.output.providerPayload;
+			expect(record?.type === "antigravityCli" && record.steered?.length).toBe(taken ? 1 : undefined);
 			const next = step(
 				state.host,
 				[asked, run.writer.output, user("job 7 finished"), user("and the loss?")],
 				{},
 				undefined,
-				{ ...state.options, accountHome: "/accounts/bob" },
+				{ ...state.options, accountHome: refused ? "/accounts/carol" : "/accounts/bob" },
 			);
-			const last = await bob.prompts.next();
-			bob.text("0.3.");
+			const last = await agy.prompts.next();
+			agy.text("0.3.");
 			last.response.resolve({ stopReason: "end_turn" });
 			await next.done;
-			const sent = bob.promptHistory.map(({ request }) => textOf(request.prompt)).join("\n");
+			const sent = agy.promptHistory.map(({ request }) => textOf(request.prompt)).join("\n");
 			expect(sent.split("job 7 finished").length - 1).toBe(copy === "has" ? 0 : 1);
 			expect(sent.endsWith("and the loss?")).toBe(true);
 		},
@@ -2940,6 +2951,13 @@ describe("steering a running agy turn", () => {
 		timestamp: 1,
 	};
 	const lateResult = promptTexts(lateToolResultPrompt(RESULT));
+	const SCREENSHOT: ToolResultMessage = {
+		...RESULT,
+		content: [
+			{ type: "text", text: "the page is broken" },
+			{ type: "image", data: "aGk=", mimeType: "image/png" },
+		],
+	};
 
 	/** A conversation whose record is read after a restart. */
 	interface Restart {
@@ -2996,7 +3014,7 @@ describe("steering a running agy turn", () => {
 		expect(agy.loads).toEqual([id]);
 		if (gets) {
 			expect(agy.created).toEqual([]);
-			expect(next.request.prompt).toEqual(gets.map(text => ({ type: "text", text })));
+			expect(promptTexts(next.request.prompt)).toEqual(gets);
 		} else {
 			expect(agy.created).toHaveLength(1);
 			expect(textOf(next.request.prompt)).toContain("<handoff>");
@@ -3069,7 +3087,7 @@ describe("steering a running agy turn", () => {
 			{
 				sent: ["hello"],
 				held: ["hello", "stop that", "job 7 finished"],
-				asks: [user("job 7 finished"), user("stop that"), user("and then?")],
+				asks: [notice("job 7 finished"), user("stop that"), user("and then?")],
 				gets: ["and then?"],
 			},
 		],
@@ -3080,6 +3098,16 @@ describe("steering a running agy turn", () => {
 				held: ["hello", ...update("what changed?", longWork), "what changed?"],
 				asks: [...longWork, user("what changed?"), user(paste)],
 				gets: [paste],
+			},
+		],
+		[
+			"the images of the result its last reply waits for, and not the text that goes after them",
+			{
+				sent: ["hello"],
+				held: ["hello", ...promptTexts(toolResultImagesPrompt(SCREENSHOT))],
+				parked: SCREENSHOT,
+				asks: [SCREENSHOT],
+				gets: promptTexts(lateToolResultPrompt(SCREENSHOT)),
 			},
 		],
 	])("after a restart, goes on with a copy that holds %s", (_, restart) => restarted(restart));
@@ -3153,6 +3181,10 @@ describe("steering a running agy turn", () => {
 		[
 			"not a late tool result it was sent, which no message of the user's brings again",
 			{ sent: ["set it up"], prompts: [["set it up"], lateResult], held: ["set it up"] },
+		],
+		[
+			"its next words in another order",
+			{ sent: ["hello"], held: ["hello", "go ahead", "stop"], asks: [user("stop"), user("go ahead")] },
 		],
 	])("after a restart, starts over on a copy that holds %s", (_, restart) => restarted(restart));
 

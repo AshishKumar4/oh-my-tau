@@ -1128,8 +1128,8 @@ export class AgyHost implements ProviderSessionState {
 		if (!copy || copy.received < replayed.length) return undefined;
 		conversation.sent = sentBySaved(replayed);
 		// A steer the copy holds was taken after all: the next request, which its queue brings it with, skips it.
-		steered.push(...unconfirmed.filter(message => !copy.unsaved.includes(message)));
-		this.#unconfirmed = [];
+		const held = (message: InputMessage) => !copy.unsaved.includes(message) && !steered.includes(message);
+		steered.push(...unconfirmed.filter(held));
 		return this.#again(
 			conversation.id,
 			copy.unsaved.filter(message => !unconfirmed.includes(message)),
