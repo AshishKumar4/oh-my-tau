@@ -14,7 +14,7 @@ import {
 	tellAgentSession,
 } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { discoverSessionAuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
-import { readSessionHeaderIdSync } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
+import { readSessionHeaderIdSync, readSessionHeaderPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -30,6 +30,8 @@ export interface AgentSessionArgs {
 	readonly agent: string;
 	/** The id of a saved session of this agent to go on with. */
 	readonly resume?: string;
+	/** The id of a saved session of this agent to copy: the new session goes on in a copy of its conversation. */
+	readonly fork?: string;
 }
 
 /**
@@ -61,10 +63,12 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 	const cwd = process.cwd();
 	const sessionManager = args.resume
 		? await openSaved(args.agent, args.resume)
-		: SessionManager.create(
-				cwd,
-				await computeDefaultSessionDirAsync(cwd, new FileSessionStorage(), agentTranscripts(args.agent)),
-			);
+		: args.fork
+			? await forkSaved(args.agent, args.fork)
+			: SessionManager.create(
+					cwd,
+					await computeDefaultSessionDirAsync(cwd, new FileSessionStorage(), agentTranscripts(args.agent)),
+				);
 	// The program runs on the accounts of Omoi Agent, picked as for one of its own sessions.
 	const auth = await discoverSessionAuthStorage(undefined, { settings, cwd: sessionManager.getCwd() });
 	const accounts = handover(known.kind, auth, sessionManager.getSessionId());
@@ -82,6 +86,7 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 			settings: { mode: { approval: cfgToolsApprovalMode.get(settings) === "yolo" ? "yolo" : "ask", plan: false } },
 			start: async onEvent => start({ cwd: sessionManager.getCwd(), onEvent, ...(await accounts.start()) }),
 			accounts,
+			forks: args.fork !== undefined,
 		},
 	});
 	// Its window shows what it is and does, and where it is opened.
@@ -128,11 +133,33 @@ export async function serveSession(served: ServedSession): Promise<{ session: Se
 	};
 }
 
-/** The saved session `id` of `agent`, in whichever project folder it lies. */
-async function openSaved(agent: string, id: string): Promise<SessionManager> {
+/** The file of the saved session `id` of `agent`, in whichever project folder it lies. */
+async function savedFile(agent: string, id: string): Promise<string> {
 	const root = agentTranscripts(agent);
-	for await (const file of new Bun.Glob(`*/*_${id}.jsonl`).scan(root)) return openConversation(path.join(root, file));
+	for await (const file of new Bun.Glob(`*/*_${id}.jsonl`).scan(root)) return path.join(root, file);
 	throw new Error(`No saved session ${id} of ${agent} is on this computer.`);
+}
+
+async function openSaved(agent: string, id: string): Promise<SessionManager> {
+	return openConversation(await savedFile(agent, id));
+}
+
+async function forkSaved(agent: string, id: string): Promise<SessionManager> {
+	return forkConversation(await savedFile(agent, id));
+}
+
+/**
+ * A new session beside the saved one at `file`, its transcript a copy of that one's as it stands, read without
+ * disturbing a process that runs it: a step it is still writing is left out, a call it still runs is cut off. The
+ * session then copies the agent's conversation (see the `forks` option).
+ */
+export async function forkConversation(file: string): Promise<SessionManager> {
+	const cwd = (await readSessionHeaderPrefix(file))?.header.cwd;
+	if (cwd === undefined) throw new Error(`${file} is no saved session`);
+	return SessionManager.forkFrom(file, cwd, path.dirname(file), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+		repairInterruptedTail: true,
+	});
 }
 
 /**

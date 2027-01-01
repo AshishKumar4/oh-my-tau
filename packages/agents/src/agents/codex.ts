@@ -402,15 +402,33 @@ export class CodexAgent implements Agent {
 		];
 	}
 
-	async fork(turn: string | undefined): Promise<string> {
+	async fork(conversation: string, turn?: string): Promise<string> {
+		// Read from what Codex saved, not resumed here: another app-server may run a turn of it now.
+		const through = turn ?? (await this.#lastFinished(conversation));
 		const forked = await this.#client.request(
 			"thread/fork",
-			{ threadId: this.#requireThread(), excludeTurns: true, ...(turn !== undefined && { lastTurnId: turn }) },
+			{ threadId: conversation, excludeTurns: true, ...(through !== undefined && { lastTurnId: through }) },
 			threadResult,
 		);
 		// The fork is another session's: this app-server lets go of it.
 		await this.#client.request("thread/unsubscribe", { threadId: forked.thread.id }, type("object"));
 		return forked.thread.id;
+	}
+
+	/** The thread's newest turn that ended, as Codex saved it; undefined for a thread with none. */
+	async #lastFinished(thread: string): Promise<string | undefined> {
+		let cursor: string | null | undefined;
+		do {
+			const page: CodexTurns = await this.#client.request(
+				"thread/turns/list",
+				{ threadId: thread, cursor: cursor ?? null, limit: TURNS_PAGE, sortDirection: "desc", itemsView: "notLoaded" },
+				turnsListResult,
+			);
+			const ended = page.data.find(listed => listed.status !== undefined && listed.status !== "inProgress");
+			if (ended) return ended.id;
+			cursor = page.nextCursor;
+		} while (cursor);
+		return undefined;
 	}
 
 	async rewind(turn: string): Promise<void> {

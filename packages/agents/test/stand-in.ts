@@ -20,7 +20,8 @@ import type {
 
 /**
  * What the stand-in program keeps: its conversations and the inputs each holds; in a file too, where it is given one,
- * so that it outlives the session's process as a program's own store does.
+ * so that it outlives the session's process as a program's own store does. Each change is read from the file and
+ * written back whole, so that two processes of the program share it as one store.
  */
 export class StandInStore {
 	readonly conversations = new Map<string, HeldInput[]>();
@@ -30,30 +31,55 @@ export class StandInStore {
 
 	constructor(file?: string) {
 		this.#file = file;
+		this.#read();
+	}
+
+	/** What the file holds now, in place of what this process read before. */
+	#read(): void {
+		const file = this.#file;
 		if (!file || !fs.existsSync(file)) return;
 		const saved: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
 		if (!isRecord(saved) || !isRecord(saved.conversations) || !Array.isArray(saved.taken)) return;
+		this.conversations.clear();
 		for (const [id, inputs] of Object.entries(saved.conversations)) {
 			if (Array.isArray(inputs)) this.conversations.set(id, inputs.filter(isHeld));
 		}
-		this.taken.push(...saved.taken.filter(isHeld).map(input => ({ id: input.id ?? "", text: input.text })));
+		this.taken.splice(0, this.taken.length, ...saved.taken.filter(isHeld).map(input => ({ id: input.id ?? "", text: input.text })));
+	}
+
+	/** The inputs `conversation` holds now. */
+	held(conversation: string): HeldInput[] | undefined {
+		this.#read();
+		return this.conversations.get(conversation);
 	}
 
 	create(): string {
+		this.#read();
 		const id = `conversation-${this.conversations.size + 1}`;
 		this.conversations.set(id, []);
-		this.save();
+		this.#save();
 		return id;
 	}
 
 	/** Takes `input` into `conversation`, at once on disk. */
 	hold(conversation: string, input: AgentInput): void {
+		this.#read();
 		this.conversations.get(conversation)?.push({ id: input.id, text: input.text });
 		this.taken.push(input);
-		this.save();
+		this.#save();
 	}
 
-	save(): void {
+	/** A new conversation holding what `conversation` holds. */
+	copy(conversation: string): string {
+		const held = this.held(conversation);
+		if (!held) throw new Error(`No conversation ${conversation}`);
+		const copy = this.create();
+		this.conversations.set(copy, [...held]);
+		this.#save();
+		return copy;
+	}
+
+	#save(): void {
 		if (!this.#file) return;
 		const conversations = Object.fromEntries(this.conversations);
 		const taken = this.taken.map(({ id, text }) => ({ id, text }));
@@ -149,9 +175,9 @@ export class StandIn implements Agent {
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.#options.opens;
 		const id =
-			conversation !== undefined && this.#store.conversations.has(conversation) ? conversation : this.#store.create();
+			conversation !== undefined && this.#store.held(conversation) ? conversation : this.#store.create();
 		this.conversation = id;
-		const held = this.#store.conversations.get(id) ?? [];
+		const held = this.#store.held(id) ?? [];
 		const inputs = this.#options.tellsNoInputs
 			? undefined
 			: held.map(input => (this.#options.keepsNoIds ? { text: input.text } : input));
@@ -213,7 +239,7 @@ export class StandIn implements Agent {
 			this.dropsNextTold = false;
 			return this.#die();
 		}
-		const position = (this.#store.conversations.get(conversation)?.length ?? 0) - 1;
+		const position = (this.#store.held(conversation)?.length ?? 0) - 1;
 		this.#onEvent({ type: "input", id: input.id, ...(this.#options.keepsNoIds && !isCommand && { position }) });
 		return Promise.resolve();
 	}
@@ -279,8 +305,9 @@ export class StandIn implements Agent {
 		return Promise.reject(new Error("The stand-in does not compact"));
 	}
 
-	fork(): Promise<string> {
-		return Promise.reject(new Error("The stand-in does not fork"));
+	/** A copy of the conversation, as its store keeps it; the stand-in that runs it is not asked. */
+	async fork(conversation: string): Promise<string> {
+		return this.#store.copy(conversation);
 	}
 
 	rewind(): Promise<void> {

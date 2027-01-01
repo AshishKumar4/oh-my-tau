@@ -93,6 +93,11 @@ export interface SessionOptions {
 	 * sign-in. `start` takes the account from here.
 	 */
 	readonly accounts?: AccountsInUse;
+	/**
+	 * The transcript is a copy of another session's: the session asks the program for a copy of the conversation it
+	 * names and goes on in that; the line of the other session stays there.
+	 */
+	readonly forks?: boolean;
 }
 
 /** A message that waits for the agent, or is on its way there; `input.id` is its number. */
@@ -230,6 +235,7 @@ export class Session implements FollowedSession {
 	 * it starts; the next message starts it again.
 	 */
 	async start(): Promise<void> {
+		if (this.#options.forks) await this.#fork();
 		const { items, held } = outstanding(this.sessionManager.getBranch());
 		this.#held = held;
 		for (const { message, standing } of items) {
@@ -298,6 +304,25 @@ export class Session implements FollowedSession {
 			this.#doubts.set(doubt.waiting.input.id, doubt);
 		}
 		if (doubts.length > 0 && this.#recovered) this.askDoubts();
+	}
+
+	/**
+	 * Goes on in a copy of the conversation the copied transcript names, of what its program finished: the other
+	 * session may run a turn of it now, and is not disturbed; what its line held stays there.
+	 */
+	async #fork(): Promise<void> {
+		const source = this.#conversation;
+		if (source === undefined) throw new Error("The copied session names no conversation of the agent");
+		const { items } = outstanding(this.sessionManager.getBranch());
+		for (const { message } of items) await this.#note({ op: "remove", id: message.id });
+		const program = await this.#options.start(() => {});
+		try {
+			if (!program.capabilities.fork) throw new Error(`${program.name} cannot copy a conversation`);
+			this.#conversation = await program.fork(source);
+		} finally {
+			await program.close();
+		}
+		await this.#record();
 	}
 
 	/** Settles once what was outstanding at the start is settled: no client is served before. */
@@ -388,9 +413,9 @@ export class Session implements FollowedSession {
 	#controls(): string[] {
 		const can = this.#capabilities;
 		if (!can) return [];
+		// A copy of the conversation is a new session the service starts (`--fork`), not a control of this one.
 		const controls: [string, boolean][] = [
 			["compact", can.compact],
-			["fork", can.fork],
 			["mode", can.plan || can.approvals],
 		];
 		return controls.flatMap(([control, offered]) => (offered ? [control] : []));
