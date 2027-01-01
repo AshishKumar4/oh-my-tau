@@ -135,6 +135,8 @@ class AcpAgent implements Agent {
 	#config: SessionConfigOption[] = [];
 	#modes: SessionModeState | undefined;
 	#turn: Turn | undefined;
+	/** The inputs the conversation holds, as the agent counts them: the next one's position. */
+	#held = 0;
 	#prompts = 0;
 	/** The user's words the conversation held when it was loaded. */
 	#loading: HeldInput[] | undefined;
@@ -228,6 +230,7 @@ class AcpAgent implements Agent {
 		}
 		const inputs = this.#loading;
 		this.#loading = undefined;
+		this.#held = inputs?.length ?? 0;
 		await this.#configure(settings);
 		const model = this.#option("model");
 		const effort = this.#option("thought_level");
@@ -406,7 +409,7 @@ class AcpAgent implements Agent {
 		} else {
 			this.#replacements.set(replaced, {
 				taken: () => {
-					this.#emit({ type: "input", id: input.id });
+					this.#emit({ type: "input", id: input.id, position: this.#held++ });
 					outcome.resolve("taken");
 				},
 				failed: () => outcome.resolve(new Error(`The turn ended before ${this.#spec.name} took it`)),
@@ -440,7 +443,7 @@ class AcpAgent implements Agent {
 			return;
 		}
 		if (this.#turn !== turn || turn.prompt !== prompt) return;
-		turn.life.begin();
+		this.#begin();
 		const usage = response.usage;
 		if (usage) {
 			this.#emit({
@@ -475,6 +478,11 @@ class AcpAgent implements Agent {
 		this.#endTurn(reason, reason === "failed" ? `${this.#spec.name} stopped: ${response.stopReason}` : undefined);
 	}
 
+	/** The agent took the turn's first prompt: it begins, the prompt the next input the conversation holds. */
+	#begin(): void {
+		if (this.#turn?.life.begin(this.#held)) this.#held++;
+	}
+
 	#endTurn(reason: TurnEndReason, error: string | undefined): void {
 		const turn = this.#turn;
 		if (!turn) return;
@@ -494,7 +502,7 @@ class AcpAgent implements Agent {
 			this.#load(update);
 			return;
 		}
-		if (Object.hasOwn(TURN_UPDATES, update.sessionUpdate)) this.#turn?.life.begin();
+		if (Object.hasOwn(TURN_UPDATES, update.sessionUpdate)) this.#begin();
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 				if (update.content.type === "text" && update.content.text) {
@@ -607,7 +615,7 @@ class AcpAgent implements Agent {
 		// The updates told before the request come first: the call it is for among them.
 		await this.#work;
 		// A request of the turn says the agent took its prompt.
-		this.#turn?.life.begin();
+		this.#begin();
 		const pick = (kinds: readonly string[]): RequestPermissionResponse => {
 			for (const kind of kinds) {
 				const option = request.options.find(candidate => candidate.kind === kind);
@@ -639,7 +647,7 @@ class AcpAgent implements Agent {
 		signal: AbortSignal | undefined,
 	): Promise<CreateElicitationResponse> {
 		await this.#work;
-		this.#turn?.life.begin();
+		this.#begin();
 		const properties = "requestedSchema" in request ? request.requestedSchema?.properties : undefined;
 		if (request.mode !== "form" || !properties) {
 			const url = "url" in request ? request.url : undefined;

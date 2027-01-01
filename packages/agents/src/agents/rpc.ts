@@ -3,6 +3,7 @@
  * own. One process runs one conversation. What differs between the two comes in an {@link RpcAgentSpec}.
  */
 import { type } from "@oh-my-pi/omptype";
+import { logger } from "@oh-my-pi/pi-utils";
 import type {
 	Agent,
 	AgentCapabilities,
@@ -108,6 +109,38 @@ function textOf(content: string | readonly unknown[] | undefined): string {
 		.join("");
 }
 
+/** A call's start as omp tells it, and the file it changes when it is an edit or a write. */
+export function callStart(
+	spec: Pick<RpcAgentSpec, "tool">,
+	id: string,
+	name: string,
+	args: Record<string, unknown>,
+): { started: AgentEvent; path?: string } {
+	const call = spec.tool(name, args);
+	const path = call.tool === "edit" || call.tool === "write" ? call.args.path : undefined;
+	return { started: { type: "tool_start", call: id, ...call }, ...(typeof path === "string" && { path }) };
+}
+
+/** A call's end as omp tells it: its output, and an edit's change, which pi tells as a unified patch. */
+export function callEnd(
+	cwd: string,
+	id: string,
+	path: string | undefined,
+	result: { content?: string | readonly unknown[]; details?: unknown },
+	isError: boolean,
+): AgentEvent {
+	const patch = patched(result.details);
+	const file = path === undefined ? undefined : sessionPath(cwd, path);
+	return {
+		type: "tool_end",
+		call: id,
+		output: textOf(result.content),
+		isError,
+		...(file &&
+			!(patch instanceof type.errors) && { changes: [{ path: file, kind: "update" as const, diff: patch.patch }] }),
+	};
+}
+
 /** A prompt's answer when it ran at once without the model, and no run follows. */
 const localPrompt = type({ agentInvoked: "false" });
 
@@ -199,6 +232,10 @@ class RpcAgent implements Agent {
 	readonly #steered = new Set<number>();
 	/** Settings given during a turn, for the next one. */
 	#next: AgentSettings | undefined;
+	/** A prompt being prepared (its settings, its account) before it goes to the program; a stop marks it. */
+	#preparing: { stopped: boolean } | undefined;
+	/** The token asked for while a turn or the conversation is prepared: one ask each, the session's pick. */
+	#asked: { provider: string | undefined; tokens: Map<string, string> | undefined } | undefined;
 	/** Steers the agent took into its queue and has not told yet, oldest first. */
 	readonly #steers: { id: string; resolve(taken: boolean): void }[] = [];
 	readonly #asks = new Map<string, (reply: AgentReply) => void>();
@@ -280,8 +317,11 @@ class RpcAgent implements Agent {
 		const credentials = this.#start.credentials;
 		if (!credentials || provider === undefined || !this.#spec.accounts?.providers.includes(provider))
 			return undefined;
+		if (this.#asked?.provider === provider) return this.#asked.tokens;
 		const token = await credentials.oauthToken(provider);
-		return token === undefined ? undefined : new Map([[provider, token]]);
+		const tokens = token === undefined ? undefined : new Map([[provider, token]]);
+		this.#asked = { provider, tokens };
+		return tokens;
 	}
 
 	/**
@@ -302,6 +342,7 @@ class RpcAgent implements Agent {
 	async open(conversation: string | undefined, settings: AgentSettings): Promise<AgentConversation> {
 		await this.close();
 		this.#next = undefined;
+		this.#asked = undefined;
 		await this.#launch(conversation, await this.#tokens(settings.model && providerOf(settings.model)));
 		await this.configure(settings);
 		const client = await this.#onAccount(undefined);
@@ -323,12 +364,23 @@ class RpcAgent implements Agent {
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
-		if (this.#turn) throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
-		const next = this.#next;
-		this.#next = undefined;
-		if (next) await this.configure(next);
-		// Between turns: a renewed token runs on.
-		const client = await this.#onAccount(undefined);
+		if (this.#turn || this.#preparing)
+			throw new Error(`${this.#spec.name} is in a turn; steer it or wait for its end`);
+		const preparing = { stopped: false };
+		this.#preparing = preparing;
+		this.#asked = undefined;
+		let client: PiClient;
+		try {
+			const next = this.#next;
+			this.#next = undefined;
+			if (next) await this.configure(next);
+			// Between turns: a renewed token runs on.
+			client = await this.#onAccount(undefined);
+		} finally {
+			this.#preparing = undefined;
+		}
+		// Stopped while it was being prepared: nothing goes to the program.
+		if (preparing.stopped) throw new Error(`Stopped before it went to ${this.#spec.name}`);
 		const turn: Turn = {
 			life: new TurnLife(String(this.#typed + 1), input.id, event => this.#emit(event)),
 			request: crypto.randomUUID(),
@@ -347,9 +399,9 @@ class RpcAgent implements Agent {
 		}
 		const local = localPrompt(answer);
 		if (!(local instanceof type.errors) && this.#turn === turn) {
-			// A command of its own that ran at once (omp's builtin slash commands): a turn without a message.
+			// A command of its own that ran at once (omp's builtin slash commands): taken, and no message it holds.
 			turn.life.id = `local-${turn.request}`;
-			turn.life.begin();
+			turn.life.begin(undefined);
 			this.#endTurn("done", undefined);
 		}
 		await turn.life.taken;
@@ -377,6 +429,7 @@ class RpcAgent implements Agent {
 	}
 
 	async stop(): Promise<void> {
+		if (this.#preparing) this.#preparing.stopped = true;
 		const turn = this.#turn;
 		if (!turn || !this.#client) return;
 		turn.stopping = true;
@@ -512,6 +565,8 @@ class RpcAgent implements Agent {
 		if (this.#turn) this.#endTurn("stopped", undefined);
 		for (const steer of this.#steers.splice(0)) steer.resolve(false);
 		await this.#shut();
+		// What its events still do ends too: an ended program's folder going.
+		await this.#work;
 	}
 
 	/** Ends the process and what ran it on an account. */
@@ -591,11 +646,15 @@ class RpcAgent implements Agent {
 				this.#client = undefined;
 				if (this.#turn) this.#endTurn("failed", error ?? `${this.#spec.name} ended during the turn`);
 				for (const steer of this.#steers.splice(0)) steer.resolve(false);
-				// What ran it on an account goes with it: its tokens stay nowhere.
 				const account = this.#account;
 				this.#account = undefined;
-				await account?.close();
+				// Told before its folder of tokens goes, whatever that does.
 				this.#emit({ type: "exit", ...(error && { error }) });
+				await account
+					?.close()
+					.catch(cause =>
+						logger.warn("The folder of an account's tokens stays after its program", { error: String(cause) }),
+					);
 				return;
 			}
 			default:
@@ -620,15 +679,15 @@ class RpcAgent implements Agent {
 				const { message } = event;
 				if (message.role === "user") {
 					// The agent took the prompt: the turn begins here, the user's message first.
-					if (turn?.life.begin()) {
+					if (turn?.life.begin(this.#typed)) {
 						this.#typed++;
 						return;
 					}
 					const steer = this.#steers.shift();
 					if (!steer) return;
+					this.#emit({ type: "input", id: steer.id, position: this.#typed });
 					this.#typed++;
 					this.#steered.add(this.#typed);
-					this.#emit({ type: "input", id: steer.id });
 					steer.resolve(true);
 					return;
 				}
@@ -678,10 +737,9 @@ class RpcAgent implements Agent {
 				return;
 			}
 			case "tool_execution_start": {
-				const call = this.#spec.tool(event.toolName, event.args ?? {});
-				const path = call.tool === "edit" || call.tool === "write" ? call.args.path : undefined;
-				this.#calls.set(event.toolCallId, { output: "", ...(typeof path === "string" && { path }) });
-				this.#emit({ type: "tool_start", call: event.toolCallId, ...call });
+				const { started, path } = callStart(this.#spec, event.toolCallId, event.toolName, event.args ?? {});
+				this.#calls.set(event.toolCallId, { output: "", ...(path !== undefined && { path }) });
+				this.#emit(started);
 				return;
 			}
 			case "tool_execution_update": {
@@ -694,21 +752,9 @@ class RpcAgent implements Agent {
 				return;
 			}
 			case "tool_execution_end": {
-				const called = this.#calls.get(event.toolCallId)?.path;
-				const path = called === undefined ? undefined : sessionPath(this.#start.cwd, called);
+				const path = this.#calls.get(event.toolCallId)?.path;
 				this.#calls.delete(event.toolCallId);
-				// An edit tells its change as a unified patch (pi).
-				const patch = patched(event.result?.details);
-				this.#emit({
-					type: "tool_end",
-					call: event.toolCallId,
-					output: textOf(event.result?.content),
-					isError: event.isError ?? false,
-					...(path &&
-						!(patch instanceof type.errors) && {
-							changes: [{ path, kind: "update" as const, diff: patch.patch }],
-						}),
-				});
+				this.#emit(callEnd(this.#start.cwd, event.toolCallId, path, event.result ?? {}, event.isError ?? false));
 				return;
 			}
 			case "compaction_start":

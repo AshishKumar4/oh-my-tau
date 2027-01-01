@@ -97,7 +97,8 @@ describe("Claude Code as an agent", () => {
 		const turn = await run.turn();
 
 		expect(kinds(turn).slice(0, 2)).toEqual(["turn_start", "input"]);
-		expect(turn[1]).toEqual({ type: "input", id: "1" });
+		// The input's place among the conversation's inputs, as Claude counts them.
+		expect(turn[1]).toEqual({ type: "input", id: "1", position: 0 });
 		expect(turn.flatMap(event => (event.type === "thinking" ? [event.delta] : [])).join("")).toBe(
 			"Let me look at the files.",
 		);
@@ -158,8 +159,8 @@ describe("Claude Code as an agent", () => {
 		expect(await run.agent.steer({ id: "2", text: "also this" })).toBe(true);
 		const steered = await run.turn();
 		expect(steered.filter(event => event.type === "input")).toEqual([
-			{ type: "input", id: "1" },
-			{ type: "input", id: "2" },
+			{ type: "input", id: "1", position: 0 },
+			{ type: "input", id: "2", position: 1 },
 		]);
 		expect(text(steered)).toBe("Waiting.Heard: also this");
 
@@ -342,11 +343,30 @@ describe("Claude Code as an agent", () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		let token = "token-1";
 		let held = false;
+		let asks = 0;
+		let hold: PromiseWithResolvers<void> | undefined;
 		// Claude Code's own sign-in is there too: it serves when Omoi Agent gives no account.
-		const run = await start(dir, { account: "ada@example.com", token: async () => (held ? undefined : token) });
+		const run = await start(dir, {
+			account: "ada@example.com",
+			token: async () => {
+				asks++;
+				await hold?.promise;
+				return held ? undefined : token;
+			},
+		});
 		const { id } = await run.agent.open(undefined, ASK);
 		await run.agent.prompt({ id: "1", text: "token" });
 		expect(text(await run.turn())).toBe("Token 1");
+		// The session's pick, asked once as the conversation opened and once before the turn.
+		expect(asks).toBe(2);
+
+		// Stopped while the account is asked for: nothing goes to Claude, and the prompt is refused.
+		hold = Promise.withResolvers<void>();
+		const stopped = run.agent.prompt({ id: "1b", text: "token" });
+		await run.agent.stop();
+		hold.resolve();
+		hold = undefined;
+		await expect(stopped).rejects.toThrow();
 
 		// A renewed token starts a new process on the same conversation before the next turn.
 		token = "token-2";

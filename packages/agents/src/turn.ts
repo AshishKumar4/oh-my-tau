@@ -32,12 +32,17 @@ export class TurnLife {
 		return this.#state === "running";
 	}
 
-	/** The program took the input: the turn begins. True the one time it does. */
-	begin(): boolean {
+	/**
+	 * The program took the input: the turn begins. True the one time it does. `position`: the input's place among the
+	 * conversation's inputs as the program counts them; none for one it ran without keeping it (a command of its own).
+	 */
+	begin(position?: number): boolean {
 		if (this.#state !== "waiting") return false;
 		this.#state = "running";
 		this.#emit({ type: "turn_start", turn: this.id });
-		if (this.#input !== undefined) this.#emit({ type: "input", id: this.#input });
+		if (this.#input !== undefined) {
+			this.#emit({ type: "input", id: this.#input, ...(position !== undefined && { position }) });
+		}
 		this.#taken.resolve();
 		return true;
 	}

@@ -191,6 +191,10 @@ class ClaudeAgent implements Agent {
 	readonly #steered = new Set<string>();
 	/** The title last told. */
 	#title: string | undefined;
+	/** The inputs the conversation holds, as Claude counts them: the next one's position. */
+	#held = 0;
+	/** A prompt being prepared (its account) before it goes to Claude; a stop marks it. */
+	#preparing: { stopped: boolean } | undefined;
 	/** Commands of Claude's own sent without a turn of the session's (`/compact`), oldest first. */
 	readonly #quiet: string[] = [];
 	/** Inputs sent and not taken yet, by the uuid they went with, oldest first. */
@@ -228,8 +232,12 @@ class ClaudeAgent implements Agent {
 		const id = conversation ?? crypto.randomUUID();
 		this.#conversation = id;
 		this.#saved = conversation !== undefined;
+		// The account the session picked; asked once, as again before each turn.
+		this.#oauthToken = await this.#start.credentials?.oauthToken(ANTHROPIC);
 		this.#client = await this.#run(conversation ? { resume: conversation } : { sessionId: id });
 		const chain = conversation ? await readConversation(this.#configDir, this.#start.cwd, conversation) : [];
+		const inputs = typedInputs(chain);
+		this.#held = inputs.length;
 		if (conversation) await this.#tellTitle(conversation);
 		// Its models come default first.
 		const model = settings.model ?? this.#client.info.models?.[0]?.value;
@@ -238,7 +246,7 @@ class ClaudeAgent implements Agent {
 			...(model && { model }),
 			...(settings.effort && { effort: settings.effort }),
 			// The whole branch, from the conversation's first message.
-			inputs: typedInputs(chain).map(input => ({
+			inputs: inputs.map(input => ({
 				id: inputId(input.uuid),
 				text: input.text,
 				...(input.images > 0 && { images: input.images }),
@@ -248,19 +256,27 @@ class ClaudeAgent implements Agent {
 	}
 
 	async prompt(input: AgentInput): Promise<void> {
-		if (this.#turn) throw new Error("Claude Code is in a turn; steer it or wait for its end");
-		// A process keeps the token it started on, whatever it asked for since: a renewed one takes a new process, and
-		// so does an account Omoi Agent no longer gives (held): Claude Code goes on on its own sign-in.
-		const credentials = this.#start.credentials;
-		const renewed = credentials && (await credentials.oauthToken(ANTHROPIC));
-		if (this.#client && credentials && renewed !== this.#oauthToken) {
-			const conversation = this.#conversationId();
-			await this.#stopProcess();
-			this.#client = await this.#run(this.#saved ? { resume: conversation } : { sessionId: conversation });
+		if (this.#turn || this.#preparing) throw new Error("Claude Code is in a turn; steer it or wait for its end");
+		const preparing = { stopped: false };
+		this.#preparing = preparing;
+		try {
+			// The account the session picked for this turn. A process keeps the token it started on, whatever it asked
+			// for since: another one takes a new process, and so does no account (held): its own sign-in then.
+			const credentials = this.#start.credentials;
+			const picked = credentials && (await credentials.oauthToken(ANTHROPIC));
+			if (this.#client && credentials && picked !== this.#oauthToken) {
+				const conversation = this.#conversationId();
+				await this.#stopProcess();
+				this.#oauthToken = picked;
+				this.#client = await this.#run(this.#saved ? { resume: conversation } : { sessionId: conversation });
+			}
+		} finally {
+			this.#preparing = undefined;
 		}
+		// Stopped while it was being prepared: nothing goes to Claude.
+		if (preparing.stopped) throw new Error("Stopped before it went to Claude Code");
 		const client = this.#open();
-		if (!(await this.#send(client, input, undefined)))
-			throw new Error("Claude Code ended before it took the message");
+		if (!(await this.#send(client, input, undefined))) throw new Error("Claude Code did not take the message");
 	}
 
 	async steer(input: AgentInput): Promise<boolean> {
@@ -270,7 +286,9 @@ class ClaudeAgent implements Agent {
 	}
 
 	async stop(): Promise<void> {
-		if (!this.#turn || !this.#client) return;
+		if (this.#preparing) this.#preparing.stopped = true;
+		// A message sent and not begun yet is stopped too: Claude drops what it holds queued.
+		if ((!this.#turn && this.#pending.size === 0) || !this.#client) return;
 		const { cancelled } = await this.#client.interrupt(true);
 		for (const uuid of cancelled ?? []) this.#settle(uuid, false);
 	}
@@ -407,17 +425,24 @@ class ClaudeAgent implements Agent {
 		const { model, effort, mode } = this.#settings;
 		const claudeEffort = effort === undefined ? undefined : CLAUDE_EFFORTS[effort];
 		const { credentials } = this.#start;
-		const oauthToken = await credentials?.oauthToken(ANTHROPIC);
+		// The account picked when the conversation opened or the turn began; no other is asked for.
+		const oauthToken = this.#oauthToken;
 		const token = {};
 		if (live) {
 			this.#live = token;
 			this.#costSoFar = 0;
-			this.#oauthToken = oauthToken;
 		}
 		return ClaudeClient.start({
 			...(oauthToken !== undefined && { oauthToken }),
 			...(oauthToken !== undefined &&
-				credentials && { onTokenRefresh: async () => (await credentials.oauthToken(ANTHROPIC)) ?? null }),
+				credentials && {
+					onTokenRefresh: async () => {
+						const renewed = await credentials.oauthToken(ANTHROPIC);
+						// The process runs on the renewed one from now on.
+						if (this.#live === token) this.#oauthToken = renewed;
+						return renewed ?? null;
+					},
+				}),
 			binary: this.#binary,
 			cwd: this.#start.cwd,
 			...(this.#start.home && { configDir: this.#start.home }),
@@ -474,7 +499,7 @@ class ClaudeAgent implements Agent {
 		this.#pending.delete(uuid);
 		// A steer taken into the running turn belongs to it; one that began a turn names that turn.
 		if (taken && pending.steer && this.#turn?.id !== uuid) this.#steered.add(uuid);
-		if (taken) this.#emit({ type: "input", id: pending.id });
+		if (taken) this.#emit({ type: "input", id: pending.id, position: this.#held++ });
 		pending.resolve(taken);
 	}
 
