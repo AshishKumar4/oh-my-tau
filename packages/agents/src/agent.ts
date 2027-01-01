@@ -198,6 +198,11 @@ export interface AgentLimit {
 	readonly windowMinutes?: number;
 }
 
+/** Work of a subagent: its `subagent_start` id. Absent for the agent's own. */
+interface OfSubagent {
+	readonly subagent?: string;
+}
+
 /** Why a turn ended. */
 export type TurnEndReason =
 	/** The agent finished its answer. */
@@ -217,13 +222,13 @@ export type AgentEvent =
 	| { readonly type: "turn_start"; readonly turn: string }
 	/** Input the session did not send: typed in the agent's own window. */
 	| { readonly type: "user_message"; readonly text: string; readonly images?: readonly ImageContent[] }
-	| { readonly type: "text"; readonly delta: string }
-	| { readonly type: "thinking"; readonly delta: string }
+	| ({ readonly type: "text"; readonly delta: string } & OfSubagent)
+	| ({ readonly type: "thinking"; readonly delta: string } & OfSubagent)
 	/** A call begins; `call` is the agent's id of it. */
-	| ({ readonly type: "tool_start"; readonly call: string } & AgentToolCall)
+	| ({ readonly type: "tool_start"; readonly call: string } & AgentToolCall & OfSubagent)
 	/** Output of a running call, appended to what it had. */
-	| { readonly type: "tool_output"; readonly call: string; readonly delta: string }
-	| {
+	| ({ readonly type: "tool_output"; readonly call: string; readonly delta: string } & OfSubagent)
+	| ({
 			readonly type: "tool_end";
 			readonly call: string;
 			/** The whole output; what `tool_output` told is replaced by it. */
@@ -234,7 +239,7 @@ export type AgentEvent =
 			readonly changes?: readonly FileChange[];
 			/** What a web search found. */
 			readonly sources?: readonly { readonly title: string; readonly url: string }[];
-	  }
+	  } & OfSubagent)
 	/** The agent's plan, whole, as it stands now. */
 	| { readonly type: "plan"; readonly todos: readonly TodoItem[] }
 	/** Questions for the user; {@link Agent.answer} takes the answers. */
@@ -245,10 +250,13 @@ export type AgentEvent =
 			readonly request: string;
 			/** The call it is for, when it named one. */
 			readonly call?: string;
-			readonly action: "command" | "edit" | "fetch" | "other";
+			/** `plan`: leave plan mode and carry out {@link plan}; a denial keeps plan mode, to revise it. */
+			readonly action: "command" | "edit" | "fetch" | "plan" | "other";
 			/** What it wants to do, in one line: the command, the file. */
 			readonly title: string;
 			readonly reason?: string;
+			/** The whole plan, in markdown, for `plan`. */
+			readonly plan?: string;
 	  }
 	/** A question or a permission was settled without the user: the turn ended, or another client answered. */
 	| { readonly type: "request_closed"; readonly request: string }
@@ -258,6 +266,8 @@ export type AgentEvent =
 			readonly contextTokens?: number;
 			readonly contextWindow?: number;
 			readonly spent?: TokenUse;
+			/** US dollars spent since the last `usage`, where the program tells it. */
+			readonly cost?: number;
 	  }
 	| { readonly type: "compaction"; readonly phase: "start" | "end" }
 	| {
@@ -268,6 +278,15 @@ export type AgentEvent =
 			readonly model?: string;
 			/** The call that started it. */
 			readonly call?: string;
+	  }
+	/** What a running subagent does now; each field as it stands, absent when unknown. */
+	| {
+			readonly type: "subagent_progress";
+			readonly id: string;
+			readonly summary?: string;
+			readonly tool?: string;
+			readonly tokens?: number;
+			readonly toolUses?: number;
 	  }
 	| {
 			readonly type: "subagent_end";
