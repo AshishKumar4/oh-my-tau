@@ -69,6 +69,8 @@ pub struct ReplyBlock {
 	/// What the call is for.
 	pub intent: Option<String>,
 	pub lines: i64,
+	/// The calls it is: one, or more of long ago (`Reply::fold`); none for what it thinks or says.
+	pub steps: u32,
 }
 
 /// The reply being written, in the order it comes: some models think, speak and work in turns within one reply.
@@ -78,9 +80,28 @@ pub struct Reply {
 }
 
 impl Reply {
+	/// The newest blocks, which stay as they came.
+	const WHOLE: usize = 40;
+
 	fn begin(&mut self, kind: BlockKind) {
 		let id = self.blocks.last().map_or(0, |block| block.id + 1);
-		self.blocks.push(ReplyBlock { id, kind, text: String::new(), tool: None, intent: None, lines: 0 });
+		self.blocks.push(ReplyBlock { id, kind, text: String::new(), tool: None, intent: None, lines: 0, steps: u32::from(kind == BlockKind::Call) });
+	}
+
+	/// Of what came before the newest blocks, all the agent said stays, and what it did between is one block: agy writes
+	/// hours of work as one reply, hundreds of calls with words to the user between them. Tells whether that changed any.
+	fn fold(&mut self) -> bool {
+		let known = self.blocks.len();
+		let newest = self.blocks.split_off(known.saturating_sub(Self::WHOLE));
+		for block in std::mem::take(&mut self.blocks) {
+			match (block.kind, self.blocks.last_mut().filter(|last| last.kind == BlockKind::Call)) {
+				(BlockKind::Thinking, _) => {}
+				(BlockKind::Call, Some(last)) => (last.steps, last.tool) = (last.steps + block.steps, block.tool),
+				_ => self.blocks.push(block),
+			}
+		}
+		self.blocks.extend(newest);
+		self.blocks.len() < known
 	}
 
 	fn current(&mut self, kind: BlockKind) -> &mut ReplyBlock {
@@ -142,6 +163,7 @@ impl Reply {
 		for frame in frames {
 			reply.add(frame);
 		}
+		reply.fold();
 		reply
 	}
 }
@@ -1271,8 +1293,13 @@ impl Conversation {
 		if frame.phase == Some(ReplyPhase::Start) || self.reply.is_none() {
 			self.set_reply(Some(Reply::default()));
 		}
-		let changes = self.reply.as_mut().map(|reply| reply.add(frame)).unwrap_or_default();
-		self.changes.extend(changes);
+		let Some(reply) = &mut self.reply else { return };
+		let changes = reply.add(frame);
+		if reply.fold() {
+			self.changes.push(Change::Reply(Some(reply.clone())));
+		} else {
+			self.changes.extend(changes);
+		}
 	}
 
 	/// The fields of a status that changed; `agents` as the status tells them, if it names them: all of them, or, when

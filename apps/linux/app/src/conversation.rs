@@ -491,13 +491,14 @@ impl ConversationView {
 			let mut calls: Vec<&omoi_core::conversation::ReplyBlock> = Vec::new();
 			let calls_piece = |calls: &[&omoi_core::conversation::ReplyBlock], is_last: bool| -> Option<(String, Build)> {
 				let call = *calls.last()?;
+				let steps = calls.iter().map(|call| call.steps).sum::<u32>();
 				let kind = Kind::of(call.tool.as_deref().unwrap_or(""));
 				let title = if is_last {
 					call.intent.clone().unwrap_or_else(|| format!("Preparing {}", call.tool.as_deref().unwrap_or("a step")))
-				} else if calls.len() == 1 {
+				} else if steps == 1 {
 					call.intent.clone().or(call.tool.clone()).unwrap_or_else(|| "1 step".into())
 				} else {
-					format!("{} steps", calls.len())
+					format!("{steps} steps")
 				};
 				let lines = call.lines;
 				let key = format!("calls {} {is_last} {lines} {title}", calls[0].id);
@@ -518,7 +519,7 @@ impl ConversationView {
 				});
 				Some((key, build))
 			};
-			for block in reply.blocks.iter().rev().take(40).collect::<Vec<_>>().into_iter().rev() {
+			for block in &reply.blocks {
 				if block.kind == BlockKind::Call {
 					calls.push(block);
 					continue;

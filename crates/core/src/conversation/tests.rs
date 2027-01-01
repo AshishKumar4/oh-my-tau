@@ -421,6 +421,39 @@ fn what_changed_keeps_a_copy_that_is_the_conversation() {
 	assert_eq!(conversation.changes(), [Change::Appended { block: 0, text: " word".into() }]);
 }
 
+/// Hours of work in one reply, as agy writes it: all the agent said shows while it goes on, and what it did long ago
+/// between its words is counted, for a view that followed all along and for one that comes to it.
+#[test]
+fn a_reply_of_hours_shows_all_the_agent_said() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let mut kept = Mirror::default();
+	let mut frames = vec![json!({"type": "live", "phase": "start"})];
+	for round in 0..60 {
+		frames.push(json!({"type": "live", "phase": "text", "text": format!("Found {round}")}));
+		for _ in 0..4 {
+			frames.push(json!({"type": "live", "phase": "tool", "tool": "bash"}));
+			frames.push(json!({"type": "live", "code": "ls", "intent": "List", "lines": 1}));
+			frames.push(json!({"type": "live", "phase": "thinking", "thinking": "Hm"}));
+		}
+	}
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	for frame in &frames {
+		app.receive(&mut conversation, frame.clone());
+		kept.take(&mut conversation);
+		kept.is(&conversation);
+	}
+	let followed = conversation.reply().expect("a reply").clone();
+	app.receive(&mut conversation, json!({"type": "snapshot", "snapshot": {"entries": [], "reset": true, "hasMore": false, "status": {"sessionId": "a"}, "reply": frames}}));
+	for reply in [&followed, conversation.reply().expect("a reply")] {
+		let said: Vec<&str> = reply.blocks.iter().filter(|block| block.kind == BlockKind::Text).map(|block| block.text.as_str()).collect();
+		assert_eq!(said, (0..60).map(|round| format!("Found {round}")).collect::<Vec<_>>());
+		assert_eq!(reply.blocks.iter().map(|block| block.steps).sum::<u32>(), 240);
+		assert!(reply.blocks.len() < 160, "{} blocks for 60 rounds", reply.blocks.len());
+	}
+	assert_eq!(followed.blocks.last(), conversation.reply().and_then(|reply| reply.blocks.last()));
+}
+
 /// A turn is told again only when it changed: an entry at the end tells the last turn; a result that ends a call of
 /// an earlier turn, after a new message, tells that turn and those after it; each as the turns the core builds.
 #[test]

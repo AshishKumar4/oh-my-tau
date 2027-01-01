@@ -241,6 +241,7 @@ pub struct ReplyBlock {
 	pub tool: Option<String>,
 	pub intent: Option<String>,
 	pub lines: i64,
+	pub steps: u32,
 }
 
 #[uniffi::remote(Record)]
