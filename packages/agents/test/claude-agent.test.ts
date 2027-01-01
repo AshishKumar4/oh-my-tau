@@ -200,6 +200,24 @@ describe("Claude Code as an agent", () => {
 		await run.agent.close();
 	});
 
+	it("tells its commands, a skill among them, and that they changed", async () => {
+		await using dir = await TempDir.create("@claude-agent-");
+		const run = await start(dir, { account: "ada@example.com" });
+		await run.agent.open(undefined, ASK);
+		await run.agent.prompt({ id: "1", text: "learn" });
+		await run.turn();
+		expect(run.events.some(event => event.type === "commands")).toBe(false);
+		await run.agent.prompt({ id: "2", text: "hello" });
+		await run.turn();
+		expect(run.events.filter(event => event.type === "commands")).toEqual([{ type: "commands" }]);
+		expect(await run.agent.commands()).toEqual([
+			{ name: "compact", description: "Compact the conversation" },
+			{ name: "review", description: "Review the changes" },
+			{ name: "tidy", kind: "skill" },
+		]);
+		await run.agent.close();
+	});
+
 	it("tells a subagent's work under it, the account's limit, its compaction, and being signed out", async () => {
 		await using dir = await TempDir.create("@claude-agent-");
 		const run = await start(dir, { account: "ada@example.com" });

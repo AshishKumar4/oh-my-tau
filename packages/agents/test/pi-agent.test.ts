@@ -87,7 +87,12 @@ describe("pi as an agent over its RPC", () => {
 			["standin/model-a", ["minimal", "low", "medium", "high"], true],
 			["standin/model-b", ["low", "medium", "high", "xhigh"], false],
 		]);
-		expect(await run.agent.commands()).toEqual([{ name: "skill:review", description: "Review" }]);
+		// A skill, a prompt of the user's, and pi's own command (an extension's).
+		expect(await run.agent.commands()).toEqual([
+			{ name: "skill:review", description: "Review", kind: "skill" },
+			{ name: "fix", description: "Fix it", kind: "prompt" },
+			{ name: "plan" },
+		]);
 
 		await run.agent.prompt({ id: "1", text: "work" });
 		const turn = await run.turn();
@@ -423,6 +428,7 @@ describe("an omp that is not Omoi, over the same RPC", () => {
 		const run = await start(dir, { program: "omp" });
 		await run.agent.open(undefined, SETTINGS);
 		expect(await run.agent.commands()).toEqual([{ name: "review", description: "Review" }]);
+		expect(await run.next(is("commands"))).toEqual({ type: "commands" });
 
 		await run.agent.prompt({ id: "1", text: "work" });
 		const turn = await run.turn();

@@ -340,7 +340,13 @@ process.stdin.on("data", chunk => {
 				respond(id, command.type, { levels: ["off", "low", "medium", "high", "xhigh"] });
 				break;
 			case "get_commands":
-				respond(id, command.type, { commands: [{ name: "skill:review", description: "Review", source: "skill" }] });
+				respond(id, command.type, {
+					commands: [
+						{ name: "skill:review", description: "Review", source: "skill" },
+						{ name: "fix", description: "Fix it", source: "prompt" },
+						{ name: "plan", source: "extension" },
+					],
+				});
 				break;
 			case "get_session_stats":
 				if (failStats) {
@@ -386,6 +392,8 @@ process.stdin.on("data", chunk => {
 				break;
 			case "get_available_commands":
 				respond(id, command.type, { commands: [{ name: "review", description: "Review", source: "builtin" }] });
+				// omp tells when its commands change: a skill it found since.
+				write({ type: "available_commands_update", commands: [] });
 				break;
 			case "get_entries":
 				respond(id, command.type, entries());

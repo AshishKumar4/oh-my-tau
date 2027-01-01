@@ -141,6 +141,18 @@ export function callEnd(
 	};
 }
 
+/**
+ * What a command is, by where pi or omp says it comes from: a skill, a prompt of the user's (pi's templates; omp's
+ * files, custom commands and MCP prompts); the program's own otherwise (their builtins and extensions).
+ */
+const COMMAND_KINDS: Record<string, "skill" | "prompt"> = {
+	skill: "skill",
+	prompt: "prompt",
+	file: "prompt",
+	custom: "prompt",
+	mcp_prompt: "prompt",
+};
+
 /** A prompt's answer when it ran at once without the model, and no run follows. */
 const localPrompt = type({ agentInvoked: "false" });
 
@@ -486,10 +498,14 @@ class RpcAgent implements Agent {
 
 	async commands(): Promise<readonly AgentCommand[]> {
 		const { commands } = decode(piCommands, await this.#open().request({ type: this.#spec.commands }), "commands");
-		return commands.map(command => ({
-			name: command.name,
-			...(command.description && { description: command.description }),
-		}));
+		return commands.map(command => {
+			const kind = command.source === undefined ? undefined : COMMAND_KINDS[command.source];
+			return {
+				name: command.name,
+				...(command.description && { description: command.description }),
+				...(kind && { kind }),
+			};
+		});
 	}
 
 	async compact(): Promise<void> {
@@ -824,6 +840,9 @@ class RpcAgent implements Agent {
 				);
 				return;
 			}
+			case "available_commands_update":
+				this.#emit({ type: "commands" });
+				return;
 			case "subagent_lifecycle": {
 				const { payload } = event;
 				if (payload.status === "started") {

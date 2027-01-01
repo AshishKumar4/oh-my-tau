@@ -199,6 +199,9 @@ class ClaudeAgent implements Agent {
 	readonly #steered = new Set<string>();
 	/** The title last told. */
 	#title: string | undefined;
+	/** Its commands and skills, as the last turn began; undefined before one began. */
+	#slashCommands: readonly string[] | undefined;
+	#skills = new Set<string>();
 	/** Claude's choices of models (`default`, `opus`, …), as the last process told them: its command line takes them. */
 	#choices: readonly ClaudeModelInfo[] = [];
 	/** The inputs the conversation holds, as Claude counts them: the next one's position. */
@@ -326,10 +329,17 @@ class ClaudeAgent implements Agent {
 		const probe = this.#client ? undefined : await this.#run({}, false);
 		const client = this.#client ?? probe;
 		try {
-			return (client?.info.commands ?? []).map(command => ({
-				name: command.name,
-				...(command.description && { description: command.description }),
-			}));
+			const described = new Map((client?.info.commands ?? []).map(command => [command.name, command.description]));
+			// Its commands as the last turn began (skills added since among them), described as it started.
+			const names = this.#slashCommands ?? [...described.keys()];
+			return names.map(name => {
+				const description = described.get(name);
+				return {
+					name,
+					...(description && { description }),
+					...(this.#skills.has(name) && { kind: "skill" as const }),
+				};
+			});
 		} finally {
 			await probe?.close();
 		}
@@ -475,7 +485,8 @@ class ClaudeAgent implements Agent {
 			...(oauthToken !== undefined &&
 				credentials && {
 					onTokenRefresh: async () => {
-						const renewed = await credentials.oauthToken(ANTHROPIC);
+						// Claude asks after Anthropic refused the one it has: never that one again.
+						const renewed = await credentials.oauthToken(ANTHROPIC, this.#oauthToken);
 						// The process runs on the renewed one from now on.
 						if (this.#live === token) this.#oauthToken = renewed;
 						return renewed ?? null;
@@ -785,6 +796,12 @@ class ClaudeAgent implements Agent {
 		switch (message.subtype) {
 			case "init": {
 				this.#model = message.model;
+				this.#skills = new Set(message.skills ?? []);
+				const told = this.#slashCommands;
+				this.#slashCommands = message.slash_commands;
+				if (told && message.slash_commands && told.join("\n") !== message.slash_commands.join("\n")) {
+					this.#emit({ type: "commands" });
+				}
 				this.#saved = true;
 				if (this.#conversation !== message.session_id) this.#conversation = message.session_id;
 				if (!this.#turn && this.#quiet.length > 0 && this.#pending.size === 0) {
