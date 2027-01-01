@@ -10,7 +10,7 @@
  */
 import { isRecord, readLines } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { forkConversation, openConversation, serveSession } from "../src/session/run";
+import { forkConversation, openConversation, serveSession } from "../src/session/serve";
 import { type Mishap, StandIn, type StandInOptions, StandInStore } from "./stand-in";
 
 interface ProcessConfig {

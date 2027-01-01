@@ -37,3 +37,23 @@ export function showPage(session: Session, name: string, out: NodeJS.WriteStream
 		for (const stop of unsubscribe) stop();
 	};
 }
+
+/** The page of a session still starting, before the session itself is there; the returned function ends it. */
+export function showStarting(
+	name: string,
+	cwd: string,
+	title: string | undefined,
+	out: NodeJS.WriteStream = process.stdout,
+): () => void {
+	if (!out.isTTY) return () => {};
+	const lines = [
+		`${name} · ${path.basename(cwd) || cwd}`,
+		title ?? "A new conversation",
+		"",
+		"Starting",
+		"",
+		"Open it in Omoi: in Home on this computer, or in the Omoi app.",
+	];
+	out.write(`\x1b[H\x1b[2J${lines.join("\n")}\n`);
+	return () => {};
+}
