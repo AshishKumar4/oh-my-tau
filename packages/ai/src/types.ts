@@ -955,6 +955,11 @@ export interface LiveSteering {
 	wait(signal: AbortSignal): Promise<void>;
 	/** Takes the queued steering as provider messages; `undefined` when none is deliverable now. */
 	claim(signal: AbortSignal): Promise<LiveSteerClaim | undefined>;
+	/**
+	 * The client behind the provider no longer holds the conversation whole, in the middle of its response: it
+	 * compacted its own context, or started over from a brief. What the caller restates then becomes claimable.
+	 */
+	contextLost?(): void;
 }
 
 /**
@@ -1461,18 +1466,23 @@ export interface AntigravityCliPayload {
 	/** agy conversation (ACP session) the step ran in. */
 	conversationId: string;
 	/**
-	 * Text blocks the conversation had received when the step ended. A later process resumes the conversation
-	 * only when agy's saved copy holds this many, and any block after them is input the transcript records after
-	 * the step, a continue prompt or an update.
+	 * Text blocks the conversation had been sent when the step ended, without a steer agy had not taken yet. A later
+	 * process resumes the conversation when agy's saved copy holds them, but for those it lost at the end, and any
+	 * block after them is input the transcript records after the step, or what OMP wrote beside it.
 	 */
 	textBlocks?: number;
+	/**
+	 * Digests of the newest of them, oldest first, as they were sent: input, and what OMP wrote beside or between it.
+	 * Older builds record none, and the transcript's input tells what the copy holds.
+	 */
+	newestBlocks?: string[];
 	/** Digests of the input agy took while the step ran; the transcript records that input after the step. */
 	steered?: string[];
 	/** Digests of restated words the step held back, agy having ended its turn with nothing else to take. */
 	withheld?: string[];
 	/**
-	 * agy compacted the conversation on its own during the step (a `CHECKPOINT` in its call log): from here it holds
-	 * its summary of what came before, not the conversation itself.
+	 * From this step on agy holds a summary of what came before, not the conversation itself: it compacted on its own
+	 * (a `CHECKPOINT` in its call log), or the step opened a conversation with a brief that leaves messages out.
 	 */
 	compacted?: true;
 	/** Written by OMP builds that rewound agy's conversation store; read by none. */

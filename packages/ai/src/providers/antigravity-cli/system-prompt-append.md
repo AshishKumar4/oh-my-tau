@@ -8,4 +8,5 @@ Waiting costs nothing. Every check on running work costs a full model call, so w
 </waiting>
 <subagents>
 Start a subagent with the ide-tools `task` tool, not `invoke_subagent`. Its subagents run the user's own agents, and the user sees them work.
+"All your subagents and background tasks have been stopped due to server restart" is about your own process: only commands and timers you started with your own tools ended. Subagents and jobs started through the ide-tools kept running. Do not tell them to resume; look at their state.
 </subagents>

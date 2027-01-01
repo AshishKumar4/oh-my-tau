@@ -11,7 +11,8 @@ import type {
 	AgentToolContext,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
-import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
+import type { SettledSteering } from "@oh-my-pi/pi-agent-core/live-steering";
+import type { LiveSteerClaim, LiveSteering, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createUserMessage } from "./helpers";
@@ -45,7 +46,19 @@ interface SteeredRunOptions {
 	first?: MockResponse;
 	tools?: AgentTool[];
 	getToolContext?: AgentLoopConfig["getToolContext"];
+	/** Runs as each provider call opens, counted from 1. */
+	onCall?: (call: number) => void;
+	onAsidesLeft?: AgentLoopConfig["onAsidesLeft"];
 }
+
+/** A tool that answers at once. */
+const probe: AgentTool = {
+	name: "probe",
+	label: "Probe",
+	description: "",
+	parameters: type({}),
+	execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+};
 
 /**
  * Runs a three-response conversation whose first provider call runs `steer`
@@ -265,6 +278,7 @@ describe("agent loop live steering", () => {
 					if (!options?.liveSteering) throw new Error("live steering was not offered");
 					await steer(options.liveSteering, queue, asides);
 				}
+				setup.onCall?.(contexts.length);
 				return mock.stream(mock.model, context, options);
 			};
 			const config: AgentLoopConfig = {
@@ -276,6 +290,7 @@ describe("agent loop live steering", () => {
 				hasAsideMessages: () => asides.length > 0,
 				getAsideMessages: async () => asides.splice(0),
 				getToolContext: setup.getToolContext,
+				onAsidesLeft: setup.onAsidesLeft,
 			};
 			const context: AgentContext = { systemPrompt: [""], messages: [], tools: setup.tools ?? [] };
 			const run = agentLoop([createUserMessage("start")], context, config, undefined, streamFn);
@@ -324,6 +339,101 @@ describe("agent loop live steering", () => {
 			]);
 			expect(contexts).toHaveLength(2);
 			expect(liveSteeredTexts(transcript)).toEqual(["use tabs"]);
+		});
+
+		it("records what the client takes only after its response ended at a tool call, and hands none of it back", async () => {
+			const running = Promise.withResolvers<void>();
+			const taken = Promise.withResolvers<void>();
+			const { contexts, transcript } = await runAgentClient(
+				async (live, queue, asides) => {
+					asides.push(peerMessage("lane-a: done"));
+					queue.push(createUserMessage("use tabs"));
+					const claim = await live.claim(new AbortController().signal);
+					// agy takes the input while the tool runs its response ended at.
+					void running.promise.then(() => {
+						claim?.accept();
+						taken.resolve();
+					});
+				},
+				{
+					first: { content: [{ type: "toolCall", name: "probe", arguments: {} }] },
+					tools: [
+						{
+							name: "probe",
+							label: "Probe",
+							description: "",
+							parameters: type({}),
+							execute: async () => {
+								running.resolve();
+								await taken.promise;
+								return { content: [{ type: "text", text: "ok" }] };
+							},
+						},
+					],
+				},
+			);
+
+			expect(contexts[1]).toEqual([
+				"<user>start</user>",
+				"",
+				"",
+				"<user>use tabs</user>",
+				"<aside>lane-a: done</aside>",
+			]);
+			expect(liveSteeredTexts(transcript)).toEqual(["use tabs"]);
+			expect(contexts.flat().filter(text => text.includes("use tabs"))).toHaveLength(contexts.length - 1);
+		});
+
+		it("records what the client takes while its next response runs, without another request for it", async () => {
+			let claim: LiveSteerClaim | undefined;
+			const { contexts, transcript } = await runAgentClient(
+				async (live, _queue, asides) => {
+					asides.push(peerMessage("lane-a: done"));
+					claim = await live.claim(new AbortController().signal);
+				},
+				{
+					first: { content: [{ type: "toolCall", name: "probe", arguments: {} }] },
+					tools: [probe],
+					// The second response answers it: agy took it once the tool's result was there.
+					onCall: call => {
+						if (call === 2) claim?.accept();
+					},
+				},
+			);
+
+			expect(contexts).toHaveLength(2);
+			expect(convertWithAsides(transcript).map(textOf)).toEqual([
+				"<user>start</user>",
+				"",
+				"",
+				"second",
+				"<aside>lane-a: done</aside>",
+			]);
+		});
+
+		it("hands the host the peer messages the client settles only after the run ended", async () => {
+			const left: SettledSteering[] = [];
+			for (const settle of ["accept", "reject"] as const) {
+				let claim: LiveSteerClaim | undefined;
+				const { transcript } = await runAgentClient(
+					async (live, queue, asides) => {
+						asides.push(peerMessage("lane-a: done"));
+						queue.push(createUserMessage("use tabs"));
+						claim = await live.claim(new AbortController().signal);
+					},
+					{
+						first: { stopReason: "error", errorMessage: "agy exited" },
+						onAsidesLeft: settled => left.push(settled),
+					},
+				);
+				expect(convertWithAsides(transcript).map(textOf)).toEqual(["<user>start</user>", ""]);
+				claim?.[settle]();
+			}
+			// The steering is the agent's to take back; only the asides have no other owner.
+			expect(left.map(({ accepted, deferred }) => [accepted.length, deferred.length])).toEqual([
+				[1, 0],
+				[0, 1],
+			]);
 		});
 
 		it("keeps the peer messages a failed turn took, and hands its steering back", async () => {
