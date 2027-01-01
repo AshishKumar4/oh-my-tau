@@ -27,10 +27,10 @@ What the service sends a paired phone waits in the service, not in the network, 
 ## The first frame
 
 ```json
-{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream","folders","supervise","accounts","agents"],"home":"/home/me"}
+{"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream","folders","supervise","accounts","agents","files","pins"],"home":"/home/me","machine":"5b2c…"}
 ```
 
-`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)), `accounts` for adding accounts, `agents` for starting other agents than Omoi Agent, `files` for the computer's [files](#files). `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
+`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)), `accounts` for adding accounts, `agents` for starting other agents than Omoi Agent, `files` for the computer's [files](#files), `pins` for dropping what is [pinned](#open-sessions). `machine` is the same for this user of this computer under every name and address, and another for any other: what a client keeps of the computer's files it keeps under it. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
 
 ## Sessions
 
@@ -94,7 +94,7 @@ A step that asks waits for `signInReply` with its `n`. A client runs one sign-in
 
 A session at work can take seconds to answer. The PC follows every live session on one connection of its own, which the list and every client that opens the session share, and keeps what the session told there. So a `follow` with `early: true` waits for nothing: the answer is the page from the session's file on the branch the session told, with its status and the reply it writes, as the session itself would answer at that point, and its frames from there on follow in the order the session sent them, the answers to what the client sent among them. Nothing comes twice. Only while the session has not answered the PC yet, as right after it started or after the service started while it was busy, is the answer the page from its file and what the PC knows of the session, with `status.asking`; once the session answers, a `snapshot` brings what it does now: what its file gained since that page, or all of it anew (`reset`) when the session is on another branch than its file's last line. Meanwhile `get_history_page` and `get_entry` are answered from the file, and what the client sends goes on to the session, which takes it after the follow. While `asking`, the status knows nothing of what the session took (`taken`, the line). Without `early`, the answer is the same, and never `asking`: the PC waits until the session answered it once. To the session, the clients of the PC are one client: an interrupt or a session change from one drops what another sent just before it that the session had not taken yet, which hears `cancelled`, as one client's own does; a question one answers is over on all of them, which hear its `cancel`; and what a connection carries is the same for all, so `set_event_filter`, `set_subagent_subscription`, `set_form_dialog` and `negotiate_protocol` are refused.
 
-What the user pinned for the agents of a live session (`/keep`) is in its status as `pins`, read from beside its transcript whenever the session tells its status, a snapshot or what a command put out, and told again only when it changed: `null` once nothing is. `/kept drop <n>` drops the nth, by its place in that list.
+What the user pinned for the agents of a live session (`/keep`) is in its status as `pins`, read from beside its transcript whenever the session tells its status, a snapshot or what a command put out, and told again only when it changed: `null` once nothing is. `/kept drop <n>` drops the nth, by its place in that list; a client drops one with `{op:"unpin", pid, at}` (the feature `pins`), by when it was pinned, so that two clients that drop the same pin drop one.
 
 ## Files
 
@@ -103,13 +103,13 @@ With the feature `files`, a client shows the files of the computer: those a conv
 | Request | Answer |
 | --- | --- |
 | `{op:"list", path, base?}` | `{t:"list", id, path, entries, more?}`, in pieces: the last one has no `more`. An entry is `{name, kind, size, mtime, link?}`: `kind` is `file`, `folder` or `other` (a device, a socket, a link that leads nowhere), of where a link leads; `mtime` is epoch milliseconds with their fractions. Hidden entries are among them; the client hides and orders |
-| `{op:"read", path, base?, have?}` | `{t:"read", id, path, kind:"file", size, mtime}`, then the bytes as `{t:"read", id, at, data}`, base64, in order, the last with `end: true`. `have` is the `{size, mtime}` of the copy the client keeps: while they still hold, the head says `same: true, end: true` and nothing follows. A folder is answered `{t:"read", id, path, kind:"folder", end:true}`, so that a link to one opens it |
+| `{op:"read", path, base?, have?}` | `{t:"read", id, path, kind:"file", size, mtime}`, then the bytes as `{t:"read", id, at, data}`, base64, in order, the last with `end: true`. All of them together are `size` bytes. `have` is the `{size, mtime}` of the copy the client keeps: while they still hold, the head says `same: true, end: true` and nothing follows. A folder is answered `{t:"read", id, path, kind:"folder", end:true}`, so that a link to one opens it |
 | `{op:"stop", read}` | `{}`: the list or read of the request `read` is given up; what was on its way still comes |
 | `{op:"stat", paths, base?}` | `{files}`: for each path `{path, kind, size, mtime}`, or `null` where nothing is, as for the names in a reply that may be files |
-| `{op:"watch", path, base?}` | `{path, kind, size, mtime}`; from then on `{t:"changed", path, kind?, size?, mtime?}` whenever it changes, a file once its writing settled, a folder at any change of its entries, without `kind` once it is gone |
-| `{op:"unwatch", path}` | `{}`, with the `path` the watch answered |
+| `{op:"watch", path, base?}` | `{path, kind, size, mtime}`; from then on `{t:"changed", path, kind?, size?, mtime?}` whenever it is not what was answered or told last, a file once its writing settled, a folder at any change of its entries, without `kind` once it is gone |
+| `{op:"unwatch", path}` | `{}`, with the `path` the watch answered or the one it was asked with, also before it answered |
 
-A list or read that fails says why in `{t:"list" | "read", id, error}`, a sentence for the user: nothing is there, it may not be read, it is not a file. Each list and read is a stream of its own, one piece at a time at the pace of the line, each piece at most half the least window: a word, a keystroke's screen or an answer never waits behind a file, and a file that is given up stops crossing the line at once.
+A list or read that fails says why in `{t:"list" | "read", id, error}`, a sentence for the user: nothing is there, it may not be read, it is not a file. A read whose file changed or shrank under it ends so as well, with `changed: true`: its bytes are of two files, and the client reads it again. What is only added to a file, as to a log, leaves the read whole. Each list and read is a stream of its own, one piece at a time at the pace of the line, each piece at most half the least window: a word, a keystroke's screen or an answer never waits behind a file, and a file that is given up stops crossing the line at once.
 
 ## Terminals
 

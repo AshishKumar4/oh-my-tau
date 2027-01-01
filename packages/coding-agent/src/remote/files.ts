@@ -78,6 +78,13 @@ function plain(error: unknown): string {
 	return String(error);
 }
 
+/** A file that became another while it went out: what the client has of it is of both. */
+class Changed extends Error {
+	constructor() {
+		super("It changed while it was read");
+	}
+}
+
 /** The path a client names, resolved once: `~/…` in this user's home, a relative one in `base`, links followed. */
 export async function resolvePath(named: unknown, base: unknown): Promise<string> {
 	if (typeof named !== "string" || !named) throw new Error("Name a path");
@@ -110,6 +117,8 @@ class Watch {
 			if (name === undefined || changed === null || changed === name) this.#soon();
 		});
 		this.#watcher.on("error", () => this.#soon());
+		// What changed between the facts and the watch.
+		void this.#look(true);
 	}
 
 	#soon(): void {
@@ -118,13 +127,13 @@ class Watch {
 		this.#timer = setTimeout(() => void this.#look(), SETTLE_MS);
 	}
 
-	async #look(): Promise<void> {
+	async #look(isFirst = false): Promise<void> {
 		const facts = await fs.promises.stat(this.#path).then(factsOf, () => undefined);
 		if (this.#closed) return;
 		// What a folder holds changes without its own facts changing: it is told at every change.
 		const before = this.#facts;
 		if (
-			facts?.kind !== "folder" &&
+			(isFirst || facts?.kind !== "folder") &&
 			facts?.kind === before?.kind &&
 			facts?.size === before?.size &&
 			facts?.mtime === before?.mtime
@@ -147,6 +156,10 @@ export class Files {
 	/** Lists and reads that go on, by the id of their request. */
 	readonly #jobs = new Map<string, AbortController>();
 	readonly #watches = new Map<string, Watch>();
+	/** Watches whose path is still looked at, each by the path asked for: `unwatch` and a closed link give them up. */
+	readonly #looking = new Set<{ named: string; givenUp: boolean }>();
+	/** Where the paths watched led, by the path asked for. */
+	readonly #led = new Map<string, string>();
 	#drained = Promise.withResolvers<void>();
 	#closed = false;
 
@@ -193,6 +206,7 @@ export class Files {
 		this.#jobs.clear();
 		for (const watch of this.#watches.values()) watch.close();
 		this.#watches.clear();
+		this.#led.clear();
 	}
 
 	#answer(request: Json, run: () => Promise<unknown>): void {
@@ -213,7 +227,9 @@ export class Files {
 		try {
 			await run(id, job.signal);
 		} catch (error) {
-			if (!job.signal.aborted) this.#link.send({ t: request.op, id, error: plain(error) });
+			if (job.signal.aborted) return;
+			const changed = error instanceof Changed ? { changed: true } : {};
+			this.#link.send({ t: request.op, id, error: plain(error), ...changed });
 		} finally {
 			if (this.#jobs.get(key) === job) this.#jobs.delete(key);
 		}
@@ -277,10 +293,16 @@ export class Files {
 			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, id, signal);
 			await this.#piece(head, id, signal);
 			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
-			// Up to the size the head told: what is written meanwhile is told by a watch, and read again.
+			// Up to the size the head told: what is added meanwhile, as to a log, a watch tells of. What was there may not
+			// change under it: the client would keep bytes of two files as one.
 			for (let at = 0; at < size;) {
 				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
-				const end = bytesRead === 0 || at + bytesRead >= size;
+				const end = at + bytesRead >= size;
+				if (bytesRead === 0) throw new Changed();
+				if (end) {
+					const now = factsOf(await handle.stat());
+					if (now.size < size || (now.size === size && now.mtime !== mtime)) throw new Changed();
+				}
 				const data = buffer.toString("base64", 0, bytesRead);
 				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, id, signal);
 				if (end) break;
@@ -308,8 +330,18 @@ export class Files {
 	}
 
 	async #watch(request: Json): Promise<Facts & { path: string }> {
-		const where = await resolvePath(request.path, request.base);
-		const facts = factsOf(await fs.promises.stat(where));
+		const looking = { named: String(request.path), givenUp: false };
+		this.#looking.add(looking);
+		let where: string;
+		let facts: Facts;
+		try {
+			where = await resolvePath(request.path, request.base);
+			facts = factsOf(await fs.promises.stat(where));
+		} finally {
+			this.#looking.delete(looking);
+		}
+		if (this.#closed || looking.givenUp) return { path: where, ...facts };
+		this.#led.set(looking.named, where);
 		const watching = this.#watches.get(where);
 		if (watching) watching.count++;
 		else
@@ -320,12 +352,20 @@ export class Files {
 		return { path: where, ...facts };
 	}
 
+	/** By the path asked for, also while that is still looked at, or the one answered. */
 	#unwatch(request: Json): Json {
-		const where = String(request.path);
-		const watch = this.#watches.get(where);
-		if (watch && --watch.count <= 0) {
+		const named = String(request.path);
+		const looking = [...this.#looking].find(one => one.named === named && !one.givenUp);
+		if (looking) {
+			looking.givenUp = true;
+			return {};
+		}
+		const where = this.#watches.has(named) ? named : this.#led.get(named);
+		const watch = where === undefined ? undefined : this.#watches.get(where);
+		if (where !== undefined && watch && --watch.count <= 0) {
 			watch.close();
 			this.#watches.delete(where);
+			for (const [asked, led] of this.#led) if (led === where) this.#led.delete(asked);
 		}
 		return {};
 	}
