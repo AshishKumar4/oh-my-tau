@@ -4,7 +4,7 @@
  * never lost and never sent twice, also across a crash of this process or of the program (see {@link Session.start}).
  * Every message is known by its number, never by its words: the client's, or one of the session's own.
  */
-import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type CompactionResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import type { RpcModelPickerResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type { RpcFollowAgent, RpcFollowStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -189,6 +189,8 @@ export class Session implements FollowedSession {
 	#todos: TodoPhase[] = [];
 	#cost = 0;
 	readonly #subagents = new Map<string, RpcFollowAgent>();
+	/** Who waits for the compaction the agent was asked for to end. */
+	#compactions: PromiseWithResolvers<CompactionResult | undefined>[] = [];
 	/** The transcripts of the subagents, by their ids. */
 	readonly #subagentLogs = new Map<string, SubagentLog>();
 	readonly #asking = new Map<string, AbortController>();
@@ -565,11 +567,46 @@ export class Session implements FollowedSession {
 		return (await this.#agent()).commands();
 	}
 
-	/** Asks the agent to compact its conversation now. */
-	async compact(): Promise<void> {
+	/**
+	 * Asks the agent to compact its conversation now, and settles once it did, with what the chat shows of it as of
+	 * Omoi Agent's own: undefined when there was nothing to compact.
+	 */
+	async compact(): Promise<CompactionResult | undefined> {
 		const program = await this.#agent();
 		if (!program.capabilities.compact) throw new Error(`${program.name} does not compact on request`);
-		await program.compact();
+		const done = Promise.withResolvers<CompactionResult | undefined>();
+		this.#compactions.push(done);
+		await program.compact().catch(error => {
+			this.#compactions = this.#compactions.filter(waiting => waiting !== done);
+			throw error;
+		});
+		return done.promise;
+	}
+
+	/**
+	 * The agent compacted its conversation: the chat shows it as Omoi Agent's compactions, a mark of what came before
+	 * with what the agent kept of it.
+	 */
+	#compacted(end: Extract<AgentEvent, { type: "compaction"; phase: "end" }>): void {
+		this.#compacting = false;
+		this.#statusChanged();
+		const waiting = this.#compactions.splice(0);
+		if (end.failed !== undefined) {
+			const error = new Error(this.#redact(end.failed));
+			for (const done of waiting) done.reject(error);
+			this.#emit({ type: "notice", level: "warning", message: error.message });
+			return;
+		}
+		this.#steps.close();
+		const kept = this.sessionManager.getLeafId();
+		if (kept === null) {
+			for (const done of waiting) done.resolve(undefined);
+			return;
+		}
+		const summary = this.#redact(end.summary ?? "");
+		const tokensBefore = end.tokensBefore ?? this.#contextTokens ?? 0;
+		this.sessionManager.appendCompaction(summary, undefined, kept, tokensBefore);
+		for (const done of waiting) done.resolve({ summary, firstKeptEntryId: kept, tokensBefore });
 	}
 
 	/** The models the account offers now, asked of the agent again. */
@@ -957,8 +994,11 @@ export class Session implements FollowedSession {
 				if (event.cost) this.#cost += event.cost;
 				return this.#statusChanged();
 			case "compaction":
-				this.#compacting = event.phase === "start";
-				return this.#statusChanged();
+				if (event.phase === "start") {
+					this.#compacting = true;
+					return this.#statusChanged();
+				}
+				return this.#compacted(event);
 			case "subagent_start": {
 				const root = this.sessionManager.getSessionFile();
 				const log =

@@ -257,8 +257,7 @@ export class SessionClient {
 				});
 			}
 			case "compact":
-				await session.compact();
-				return rpcSuccess(id, command.type, null);
+				return rpcSuccess(id, command.type, (await session.compact()) ?? null);
 			case "set_model": {
 				const model = session.models.find(candidate => candidate.id === command.modelId);
 				if (command.provider !== session.kind || !model)

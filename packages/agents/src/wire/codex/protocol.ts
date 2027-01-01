@@ -168,7 +168,6 @@ export const tokenUsageUpdated = type({
 	...inThread,
 	tokenUsage: { total: tokenBreakdown, last: tokenBreakdown, "modelContextWindow?": "number | null" },
 });
-export const threadEvent = type(inThread);
 export const threadNameUpdated = type({ ...inThread, "threadName?": "string | null" });
 export const rateLimitsUpdated = type({ rateLimits });
 export const errorEvent = type({

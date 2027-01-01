@@ -54,7 +54,6 @@ import {
 	skillsListResult,
 	requestResolved,
 	summaryPartAdded,
-	threadEvent,
 	threadListResult,
 	threadNameUpdated,
 	threadResult,
@@ -542,9 +541,6 @@ export class CodexAgent implements Agent {
 				if (!(decoded instanceof type.errors)) this.#usage(decoded.tokenUsage);
 				return;
 			}
-			case "thread/compacted":
-				if (!(threadEvent(params) instanceof type.errors)) this.#emit({ type: "compaction", phase: "end" });
-				return;
 			case "thread/name/updated": {
 				const decoded = threadNameUpdated(params);
 				if (!(decoded instanceof type.errors) && decoded.threadName) this.#emit({ type: "title", title: decoded.threadName });

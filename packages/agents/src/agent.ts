@@ -333,7 +333,18 @@ export type AgentEvent =
 			/** US dollars spent since the last `usage`, where the program tells it. */
 			readonly cost?: number;
 	  }
-	| { readonly type: "compaction"; readonly phase: "start" | "end" }
+	/** The agent compacts its conversation: it began, or it ended, with what it tells of it. */
+	| { readonly type: "compaction"; readonly phase: "start" }
+	| {
+			readonly type: "compaction";
+			readonly phase: "end";
+			/** What the agent kept of what came before, where it tells. */
+			readonly summary?: string;
+			/** The context it held before, in tokens, where it tells. */
+			readonly tokensBefore?: number;
+			/** Why it did not compact; absent when it did. */
+			readonly failed?: string;
+	  }
 	| {
 			readonly type: "subagent_start";
 			readonly id: string;

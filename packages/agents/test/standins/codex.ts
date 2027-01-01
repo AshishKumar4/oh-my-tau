@@ -322,8 +322,10 @@ async function answer(id: number, method: string, params: Json): Promise<Json> {
 			return {};
 		case "thread/compact/start": {
 			const threadId = String(params.threadId);
-			item(threadId, "compact", { type: "contextCompaction", id: "compaction-1" });
-			notify("thread/compacted", { threadId, turnId: "compact" });
+			// As Codex does for a client of its second protocol: the compaction is an item, begun and, a while later, done.
+			const compaction = { type: "contextCompaction", id: "compaction-1" };
+			item(threadId, "compact", compaction, false);
+			setTimeout(() => notify("item/completed", { threadId, turnId: "compact", item: compaction, completedAtMs: Date.now() }), 300);
 			return {};
 		}
 		case "model/list":
