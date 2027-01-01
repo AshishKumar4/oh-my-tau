@@ -330,6 +330,20 @@ export interface RpcFollowStatus {
 	waiting?: RpcWaitingMessage[];
 	/** `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. */
 	asking?: boolean;
+	/**
+	 * Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`,
+	 * `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
+	 */
+	can?: string[];
+	mode?: RpcAgentMode;
+}
+
+/** How a session of another agent than Omoi Agent lets it work. */
+export interface RpcAgentMode {
+	/** `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user. */
+	approval: "yolo" | "ask";
+	/** The agent plans and changes nothing. */
+	plan: boolean;
 }
 
 /** The answer to a message: `agentInvoked: false` for a command done at once; `cancelled` for a numbered one not taken. */

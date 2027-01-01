@@ -4,6 +4,7 @@
  */
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentOffer } from "@oh-my-pi/agents/known";
 import { homeRows } from "@oh-my-pi/pi-natives";
 import { type Accessor, batch, computed, createRoot, effect, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -335,6 +336,9 @@ export class HomeModel {
 	readonly mode = signal<Mode>("list");
 	/** What is typed in the modes that type. */
 	readonly input = signal("");
+	/** The agents a new session can run beside Omoi Agent, and the one it will; undefined for Omoi Agent. */
+	readonly offers = signal<readonly AgentOffer[]>([]);
+	readonly agent = signal<AgentOffer | undefined>(undefined);
 	readonly notice = signal<{ text: string; isProblem: boolean } | undefined>(undefined);
 	readonly focus = signal<Focus>("sidebar");
 	/** The window alone, as `C-b z` asks for it. */
@@ -922,6 +926,7 @@ export class HomeModel {
 			// Whoever needs it hears of it; for a typed path nobody does.
 			this.#recent.catch(() => {});
 		}
+		if (mode === "session") void this.#do(async () => this.offers.set(await this.#options.hub.ask("agents")));
 		this.#show(mode);
 	}
 
@@ -994,12 +999,22 @@ export class HomeModel {
 		if (chosen) this.#type(`${shortenPath(chosen.cwd)}/`);
 	}
 
+	/** The next agent for a new session; Omoi Agent after the last. */
+	#nextAgent(): void {
+		const agents = [undefined, ...this.offers.peek()];
+		const at = agents.findIndex(offer => offer?.id === this.agent.peek()?.id);
+		this.agent.set(agents[(at + 1) % agents.length]);
+	}
+
 	/** Start or resume what is chosen, or the choice that `key` names, and go there. */
 	async choose(key?: string): Promise<void> {
 		const mode = this.mode.peek();
 		const choices = await this.#choicesOfNow();
 		const choice = key === undefined ? choices?.[this.choice()] : choices?.find(other => other.key === key);
 		if (!choice || this.#closing) return;
+		const agent = mode === "session" ? this.agent.peek() : undefined;
+		// Why it cannot start stands under its name.
+		if (agent?.problem) return;
 		const subject = this.#subject;
 		this.#show("list");
 		if (mode === "supervise") return this.#supervise(subject, choice);
@@ -1014,6 +1029,7 @@ export class HomeModel {
 							await this.#options.hub.ask("start", {
 								cwd: choice.cwd,
 								sessionId: choice.sessionId,
+								agent: agent?.id,
 							})
 						).window;
 			await this.#readWindows();
@@ -1546,6 +1562,7 @@ export class HomeModel {
 		else if (id === "ctrl+u") this.#type("");
 		else if (id === "ctrl+w" || id === "alt+backspace") this.#type(typed.replace(/[^\s/]*[\s/]*$/, ""));
 		else if (id === "tab" && /^(session|terminal)$/.test(this.mode.peek())) void this.#complete();
+		else if (id === "shift+tab" && this.mode.peek() === "session") this.#nextAgent();
 		else if (text && !/[\x00-\x1f\x7f]/.test(text)) this.#type(typed + text);
 		else return false;
 		return true;

@@ -3645,6 +3645,15 @@ pub struct FollowWaiting {
 	pub submission: Option<String>,
 }
 
+/// How a session of another agent than Omoi Agent lets it work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentMode {
+	/// `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user.
+	pub approval: AgentModeApproval,
+	/// The agent plans and changes nothing.
+	pub plan: bool,
+}
+
 /// What a phone shows of a session around its transcript; a field without a value is absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FollowStatus {
@@ -3708,6 +3717,11 @@ pub struct FollowStatus {
 	/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub asking: Option<bool>,
+	/// Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub can: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mode: Option<AgentMode>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -6932,6 +6946,24 @@ impl FollowWaitingKind {
 		match self {
 			Self::Steering => "steering",
 			Self::FollowUp => "followUp",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentModeApproval {
+	#[serde(rename = "yolo")]
+	Yolo,
+	#[serde(rename = "ask")]
+	Ask,
+}
+
+impl AgentModeApproval {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Yolo => "yolo",
+			Self::Ask => "ask",
 		}
 	}
 }

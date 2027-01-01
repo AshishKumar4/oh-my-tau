@@ -4,6 +4,7 @@
  * row and column left, as it is while the user looks, and theirs to type in once they go in. No lines and no bars:
  * grounds and space part one thing from the next.
  */
+import { agentName } from "@oh-my-pi/agents/known";
 import * as os from "node:os";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
@@ -368,6 +369,7 @@ function facts(row: HomeRow): string {
 	const cwd = session?.cwd ?? window?.cwd;
 	const agents = session?.runningAgents ?? 0;
 	return [
+		session?.agent && agentName(session.agent),
 		cwd && plain(shortenPath(cwd)),
 		session?.model && plain(session.model),
 		session?.contextPercent !== undefined && `${Math.round(session.contextPercent)}% context`,
@@ -393,6 +395,25 @@ function rowLines(row: HomeRow, model: HomeModel, palette: Palette): Line[] {
 	return [...head, ...(why ? [blank, { text: ` ${palette.fg(palette.faint)}${why}` }] : [])];
 }
 
+/** Which agent the new session runs, and why one cannot; a click goes to the next. */
+function agentLines(model: HomeModel, palette: Palette, width: number): Line[] {
+	if (model.mode() !== "session" || model.offers().length === 0) return [];
+	const agent = model.agent();
+	const name = `   ${palette.fg(palette.quiet)}with ${palette.fg(palette.ink)}\x1b[1m${agent ? plain(agent.name) : "Omoi Agent"}\x1b[22m`;
+	const why = agent?.problem ? wrap(plain(agent.problem), Math.max(1, width - 5)) : [];
+	return [
+		{
+			text: spread(
+				name,
+				`${palette.fg(palette.accent)}shift+tab ${palette.fg(palette.quiet)}another agent`,
+				width - 2,
+			),
+			act: "key:shift+tab",
+		},
+		...why.map((text): Line => ({ text: `   ${palette.fg(palette.attention)}${text}` })),
+	];
+}
+
 function chooserLines(model: HomeModel, cx: PaintContext, palette: Palette, width: number, height: number): Line[] {
 	const choices = model.choices();
 	const mode = model.mode();
@@ -405,6 +426,7 @@ function chooserLines(model: HomeModel, cx: PaintContext, palette: Palette, widt
 		blank,
 		{ text: ` \x1b[1m${palette.fg(palette.ink)}${title}\x1b[22m` },
 		{ text: ` ${palette.fg(palette.accent)}❯ ${palette.fg(palette.ink)}${typed}` },
+		...agentLines(model, palette, width),
 		blank,
 	];
 	if (!choices)

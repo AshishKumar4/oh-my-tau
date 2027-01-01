@@ -12,7 +12,7 @@ use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, 
 use omoi_core::list::{Section, Sign};
 use omoi_core::tally::{ChangedFile, Done, Tally};
 use omp_rpc::{
-	ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
+	AgentMode, AgentModeApproval, ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
 	SubagentStatus, TodoItem, TodoPhase, TodoStatus, UsageLimitLowPriority, UsageLimitState, UsageLimitWrapUp,
 };
 use serde_json::{Map, Value};
@@ -326,6 +326,20 @@ pub struct FollowStatus {
 	pub waiting: Option<Vec<FollowWaiting>>,
 	pub taken: Option<Vec<FollowTaken>>,
 	pub asking: Option<bool>,
+	pub can: Option<Vec<String>>,
+	pub mode: Option<AgentMode>,
+}
+
+#[uniffi::remote(Record)]
+pub struct AgentMode {
+	pub approval: AgentModeApproval,
+	pub plan: bool,
+}
+
+#[uniffi::remote(Enum)]
+pub enum AgentModeApproval {
+	Yolo,
+	Ask,
 }
 
 #[uniffi::remote(Record)]
