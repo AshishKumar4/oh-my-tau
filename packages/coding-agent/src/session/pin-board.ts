@@ -5,7 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, withFileLockSync } from "@oh-my-pi/pi-utils";
 import { PINS_FILE } from "./artifacts-dir-entries";
 
 const pinSchema = type({ text: "string", at: "number" });
@@ -54,10 +54,16 @@ export class PinBoard {
 		}
 	}
 
-	set(pins: readonly Pin[]): void {
+	/** Pins what `next` makes of what is pinned, one change at a time: the session, and each app's service, are processes. */
+	change(next: (pins: readonly Pin[]) => readonly Pin[]): void {
 		fs.mkdirSync(path.dirname(this.#file), { recursive: true });
-		const next = `${this.#file}.next`;
-		fs.writeFileSync(next, JSON.stringify(pins));
-		fs.renameSync(next, this.#file);
+		withFileLockSync(this.#file, () => {
+			const before = this.pins;
+			const after = next(before);
+			if (after === before) return;
+			const written = `${this.#file}.next`;
+			fs.writeFileSync(written, JSON.stringify(after));
+			fs.renameSync(written, this.#file);
+		});
 	}
 }

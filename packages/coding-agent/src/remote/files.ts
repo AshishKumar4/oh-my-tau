@@ -78,11 +78,28 @@ function plain(error: unknown): string {
 	return String(error);
 }
 
+/** Bytes read at a time to compare what a file has now with what went out. */
+const HASHED_BYTES = 1 << 20;
+
 /** A file that became another while it went out: what the client has of it is of both. */
 class Changed extends Error {
 	constructor() {
 		super("It changed while it was read");
 	}
+}
+
+/** A digest of the first `size` bytes the file has now; of fewer when it is shorter. */
+async function beginning(handle: fs.promises.FileHandle, size: number, signal: AbortSignal): Promise<string> {
+	const hash = new Bun.CryptoHasher("sha256");
+	const buffer = Buffer.alloc(Math.min(HASHED_BYTES, size));
+	for (let at = 0; at < size;) {
+		signal.throwIfAborted();
+		const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
+		if (bytesRead === 0) break;
+		hash.update(buffer.subarray(0, bytesRead));
+		at += bytesRead;
+	}
+	return hash.digest("hex");
 }
 
 /** The path a client names, resolved once: `~/…` in this user's home, a relative one in `base`, links followed. */
@@ -293,15 +310,18 @@ export class Files {
 			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, id, signal);
 			await this.#piece(head, id, signal);
 			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
+			const sent = new Bun.CryptoHasher("sha256");
 			// Up to the size the head told: what is added meanwhile, as to a log, a watch tells of. What was there may not
 			// change under it: the client would keep bytes of two files as one.
 			for (let at = 0; at < size;) {
 				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
 				const end = at + bytesRead >= size;
 				if (bytesRead === 0) throw new Changed();
-				if (end) {
-					const now = factsOf(await handle.stat());
-					if (now.size < size || (now.size === size && now.mtime !== mtime)) throw new Changed();
+				sent.update(buffer.subarray(0, bytesRead));
+				// Changed meanwhile: a log that only grew still begins with what went out; what was written anew does not,
+				// however long it is.
+				if (end && factsOf(await handle.stat()).mtime !== mtime) {
+					if ((await beginning(handle, size, signal)) !== sent.digest("hex")) throw new Changed();
 				}
 				const data = buffer.toString("base64", 0, bytesRead);
 				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, id, signal);

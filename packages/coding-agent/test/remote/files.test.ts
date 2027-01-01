@@ -221,8 +221,10 @@ describe("the files of a computer", () => {
 			const own = () => sent.filter(frame => frame.id === id);
 			files.receive({ id, op: "read", path: file });
 			await until(() => own().length === 1, "the head");
+			next?.();
+			await until(() => own().length === 2, "the first piece");
 			change();
-			for (let n = 1; !own().at(-1)?.end && !own().at(-1)?.error; n++) {
+			for (let n = 2; !own().at(-1)?.end && !own().at(-1)?.error; n++) {
 				next?.();
 				await until(() => own().length > n, "the next piece");
 			}
@@ -244,6 +246,11 @@ describe("the files of a computer", () => {
 			});
 			expect(rewritten.at(-1)).toMatchObject({ changed: true });
 			expect(rewritten.some(frame => frame.end)).toBe(false);
+			// Written anew and longer, it is no log that grew.
+			fs.writeFileSync(file, bytes);
+			const longer = await readWhile("longer", () => fs.writeFileSync(file, "b".repeat(bytes.length + 9)));
+			expect(longer.at(-1)).toMatchObject({ changed: true });
+			expect(longer.some(frame => frame.end)).toBe(false);
 			fs.writeFileSync(file, bytes);
 			const grown = await readWhile("grown", () => fs.appendFileSync(file, "more"));
 			expect(Buffer.concat(grown.map(frame => Buffer.from(String(frame.data ?? ""), "base64"))).toString()).toBe(

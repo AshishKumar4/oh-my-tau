@@ -587,9 +587,6 @@ export class SessionWatch implements SessionLink {
 	/** What the user pinned for the conversation of `#where`, beside its transcript, and the pins the phones have. */
 	#board: { file: string; board: PinBoard } | undefined;
 	#pinned: readonly Pin[] = NO_PINS;
-	/** Pins to drop, each by when it was pinned, and the command that drops the first of them. */
-	#unpins: number[] = [];
-	#dropping: { id: string; at: number } | undefined;
 	/** What it told on its socket that a follow would answer: its newest entries, and the last of its branch. */
 	#branch: Pick<Told, "entries" | "hasMore" | "leaf" | "isAppended"> = {
 		entries: [],
@@ -734,13 +731,6 @@ export class SessionWatch implements SessionLink {
 
 	/** A frame of the session: what it tells goes into what the hub knows first, then to the phones. */
 	#heard(frame: Json): void {
-		if (frame.type === "response" && this.#dropping && frame.id === this.#dropping.id) {
-			const { at } = this.#dropping;
-			this.#dropping = undefined;
-			this.#unpins = this.#unpins.filter(one => one !== at);
-			this.#dropNext();
-			return;
-		}
 		const wasReady = this.#ready;
 		this.#onFrame(frame);
 		// What is pinned, whenever the session tells of itself: its status, a snapshot, where its transcript is, and
@@ -762,8 +752,11 @@ export class SessionWatch implements SessionLink {
 			this.#tellPhones(frame);
 		}
 		// Told after the frame: a snapshot the session sent has no pins of its own.
-		if (repinned && wasReady && this.#ready)
-			this.#tellPhones({ type: "status", status: { pins: this.#status.pins ?? null } });
+		if (repinned && wasReady && this.#ready) this.#tellPins();
+	}
+
+	#tellPins(): void {
+		this.#tellPhones({ type: "status", status: { pins: this.#status.pins ?? null } });
 	}
 
 	/** What is pinned now, in the status; true when it is another array than the phones were told. */
@@ -775,28 +768,15 @@ export class SessionWatch implements SessionLink {
 		return true;
 	}
 
-	/** Unpins what was pinned at `at`, once however many clients ask; false when the session cannot be told. */
-	unpin(at: number): boolean {
-		if (!this.isConnected) return false;
-		if (!this.#unpins.includes(at)) this.#unpins.push(at);
-		this.#dropNext();
-		return true;
-	}
-
 	/**
-	 * `/kept drop` counts by place, and a session answers it once it is done: so one goes at a time, and the place of the
-	 * next is that after it.
+	 * Unpins what was pinned at `at`, whoever else pins meanwhile: every agent of the session reads the board before its
+	 * next step. False while its conversation is not known.
 	 */
-	#dropNext(): void {
-		if (this.#dropping) return;
-		const pins = this.#board?.board.pins ?? NO_PINS;
-		this.#unpins = this.#unpins.filter(at => pins.some(pin => pin.at === at));
-		const [at] = this.#unpins;
-		if (at === undefined) return;
-		const id = `unpin-${Snowflake.next()}`;
-		const message = `/kept drop ${pins.findIndex(pin => pin.at === at) + 1}`;
-		this.#dropping = { id, at };
-		this.send({ type: "prompt", id, message, sessionId: this.#where.sessionId, streamingBehavior: "steer" });
+	unpin(at: number): boolean {
+		if (!this.#board) return false;
+		this.#board.board.change(pins => (pins.some(pin => pin.at === at) ? pins.filter(pin => pin.at !== at) : pins));
+		if (this.#repin() && this.#ready) this.#tellPins();
+		return true;
 	}
 
 	#tellPhones(frame: Json): void {
@@ -964,10 +944,7 @@ export class SessionWatch implements SessionLink {
 	#show(snapshot: RpcFollowSnapshot): void {
 		this.#forget();
 		// Another conversation has other pins: what its transcript is comes with the next status.
-		if (snapshot.status.sessionId !== this.#where.sessionId) {
-			this.#board = undefined;
-			this.#unpins = [];
-		}
+		if (snapshot.status.sessionId !== this.#where.sessionId) this.#board = undefined;
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
 		this.#branch.hasMore ||= snapshot.hasMore;
