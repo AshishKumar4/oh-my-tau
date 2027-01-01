@@ -12,11 +12,13 @@ import {
 	forgetAgentSession,
 	tellAgentSession,
 } from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
+import { discoverSessionAuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { handover } from "../accounts/handover";
 import { knownAgent } from "../known";
 import { SessionServer } from "./server";
 import { Session } from "./session";
@@ -40,6 +42,9 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 				cwd,
 				await computeDefaultSessionDirAsync(cwd, new FileSessionStorage(), agentTranscripts(args.agent)),
 			);
+	// The program runs on the accounts of Omoi Agent, picked as for one of its own sessions.
+	const auth = await discoverSessionAuthStorage(undefined, { settings, cwd: sessionManager.getCwd() });
+	const accounts = handover(known.kind, auth, sessionManager.getSessionId());
 	const pid = process.pid;
 	const server = new SessionServer(
 		known.name,
@@ -55,7 +60,8 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 		sessionManager,
 		settings: { mode: { approval: cfgToolsApprovalMode.get(settings) === "yolo" ? "yolo" : "ask", plan: false } },
 		dialogs: server,
-		start: onEvent => start({ cwd: sessionManager.getCwd(), onEvent }),
+		start: async onEvent => start({ cwd: sessionManager.getCwd(), onEvent, ...(await accounts.start()) }),
+		accounts,
 	});
 	const stopped = Promise.withResolvers<void>();
 	postmortem.exitCleanlyOnStopSignals();
@@ -63,6 +69,7 @@ export async function runAgentSession(args: AgentSessionArgs): Promise<void> {
 		await server.stop();
 		await session.close();
 		await sessionManager.close();
+		auth.close();
 		stopped.resolve();
 	});
 	try {

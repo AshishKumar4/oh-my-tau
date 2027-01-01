@@ -16,6 +16,7 @@ import { submissionOf, TakenMessages } from "@oh-my-pi/pi-coding-agent/session/t
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { AccountsInUse } from "../accounts/handover";
 import type {
 	Agent,
 	AgentCapabilities,
@@ -35,6 +36,12 @@ import { type StepEnd, Steps } from "./steps";
 
 /** The custom entry that names the agent and its conversation; the last one holds. */
 export const AGENT_SESSION_ENTRY = "agent-session";
+
+/** The line in the chat that tells the session moved the turn to another account, or stopped at the last one's limit. */
+export const AGENT_ACCOUNT_ENTRY = "agent-account";
+
+/** What the session says for the user when a turn goes on after its account's limit. */
+const CONTINUE = "Continue.";
 
 export interface AgentSessionRecord {
 	agent: AgentKind;
@@ -67,6 +74,11 @@ export interface SessionOptions {
 	readonly dialogs: Dialogs;
 	/** The agent's conversation to go on with, when the transcript names none. */
 	readonly conversation?: string;
+	/**
+	 * The accounts of Omoi Agent the program runs on, picked again at each start; undefined when it runs on its own
+	 * sign-in. `start` takes the account from here.
+	 */
+	readonly accounts?: AccountsInUse;
 }
 
 /** A message that waits for the agent, or is on its way there. */
@@ -116,6 +128,23 @@ export class Session implements FollowedSession {
 	 */
 	#arrived: string[] = [];
 	#turn: { id: string | undefined } | undefined;
+	/** What the running turn was given: the input it began with and those that steered it. */
+	#turnInputs: AgentInput[] = [];
+	/** The accounts that met their limit in the running turn: the session goes around them once. */
+	readonly #limited = new Set<string>();
+	/** The token ran out in the running turn and was renewed: once a turn. */
+	#renewedInTurn = false;
+	/** When the limit the program told of last ends, epoch ms. */
+	#limitUntil: number | undefined;
+	/** The inputs the conversation held when it last opened. */
+	#heldInputs: readonly HeldInput[] | undefined;
+	/** Programs the session left for another start: what they say is not heard. */
+	readonly #left = new WeakSet<Agent>();
+	/** The turn moves to another start of the program: nothing else is sent meanwhile. */
+	#moving = false;
+	#renewal: NodeJS.Timeout | undefined;
+	/** The token is to be renewed as soon as no turn runs. */
+	#renewDue = false;
 	/** The try the program is at after it failed to reach its model; undefined while it is not retrying. */
 	#retrying: number | undefined;
 	#pumping = false;
@@ -384,6 +413,7 @@ export class Session implements FollowedSession {
 
 	async close(): Promise<void> {
 		this.#closed = true;
+		clearTimeout(this.#renewal);
 		for (const asking of this.#asking.values()) asking.abort();
 		const program = this.#program;
 		this.#program = undefined;
@@ -428,6 +458,8 @@ export class Session implements FollowedSession {
 		this.#program = program;
 		this.#capabilities = program.capabilities;
 		this.#problem = undefined;
+		this.#heldInputs = opened.inputs;
+		this.#renewLater();
 		const isNew = opened.id !== this.#conversation;
 		if (isNew && this.#conversation !== undefined) {
 			this.#emit({
@@ -458,7 +490,10 @@ export class Session implements FollowedSession {
 	 */
 	#reconcile(held: readonly HeldInput[] | undefined): void {
 		const written = new Set<string>();
-		for (const input of held ? unnoted(held, this.sessionManager.getBranch()) : []) {
+		const branch = this.sessionManager.getBranch();
+		const own = ownInputs(branch);
+		const theirs = held?.filter(input => input.id === undefined || !own.has(input.id));
+		for (const input of theirs ? unnoted(theirs, branch) : []) {
 			const doubt = this.#inDoubt.find(({ waiting }) => waiting.input.id === input.id);
 			if (doubt) {
 				this.#write(doubt.waiting);
@@ -491,7 +526,7 @@ export class Session implements FollowedSession {
 		this.#pumping = true;
 		try {
 			for (;;) {
-				if (this.#held && !this.#turn) return;
+				if (this.#moving || (this.#held && !this.#turn)) return;
 				const needed = this.#line.length > 0 || this.#inDoubt.length > 0;
 				const program = this.#program ?? (needed ? await this.#agent() : undefined);
 				if (!program) return;
@@ -513,7 +548,12 @@ export class Session implements FollowedSession {
 		this.#line = this.#line.filter(item => item !== waiting);
 		this.#sending.set(waiting.input.id, { waiting, release });
 		this.#lineChanged();
-		if (!steers) this.#turn = { id: undefined };
+		if (!steers) {
+			this.#turn = { id: undefined };
+			this.#turnInputs = [];
+			this.#limited.clear();
+			this.#renewedInTurn = false;
+		}
 		let error: unknown;
 		try {
 			if (steers) await program.steer(waiting.input);
@@ -548,7 +588,7 @@ export class Session implements FollowedSession {
 
 	#onEvent(program: Agent, event: AgentEvent): void {
 		// A program this session left says nothing more.
-		if (this.#program !== undefined && this.#program !== program) return;
+		if (this.#left.has(program) || (this.#program !== undefined && this.#program !== program)) return;
 		try {
 			this.#handle(program, event);
 		} catch (error) {
@@ -576,6 +616,7 @@ export class Session implements FollowedSession {
 				const sent = this.#sending.get(event.id);
 				if (!sent) return;
 				this.#sending.delete(event.id);
+				this.#turnInputs.push(sent.waiting.input);
 				this.#write(sent.waiting);
 				sent.release();
 				return;
@@ -671,10 +712,16 @@ export class Session implements FollowedSession {
 			case "limits":
 				return;
 			case "rate_limited":
+				this.#limitUntil = event.until;
 				this.#emit({ type: "notice", level: "warning", message: event.message });
 				return;
 			case "signed_out":
+				// A token the provider refused in a turn is renewed first; the turn's end tells if that fails.
+				if (this.#turn && this.#renewsRefused()) return;
 				return this.#fault(event.message);
+			case "title":
+				if (event.title !== this.sessionManager.getSessionName()) void this.sessionManager.setSessionName(event.title, "auto");
+				return;
 			case "retry":
 				this.#retrying = event.attempt;
 				this.#emit({
@@ -723,10 +770,144 @@ export class Session implements FollowedSession {
 
 	#turnEnded(reason: TurnEndReason, error: string | undefined): void {
 		this.#steps.end(stepEnd(reason, error));
-		this.#turn = undefined;
 		for (const asking of this.#asking.values()) asking.abort();
+		const accounts = this.#options.accounts;
+		const program = this.#program;
+		if (accounts && program && !this.#held) {
+			if (reason === "limit" && accounts.current !== undefined && program.capabilities.movesAccounts) {
+				void this.#goOn(program, accounts, () => this.#nextAccount(accounts, error));
+				return;
+			}
+			if (reason === "signed_out" && this.#renewsRefused()) {
+				this.#renewedInTurn = true;
+				void this.#goOn(program, accounts, async () => {
+					accounts.renew(true);
+					return true;
+				});
+				return;
+			}
+		}
+		this.#turnOver();
+	}
+
+	/** The turn is over for good: the apps show the session idle, and what waits goes. */
+	#turnOver(): void {
+		this.#turn = undefined;
 		this.#emit({ type: "agent_end", messages: [] });
 		this.#statusChanged();
+		if (this.#renewDue && this.#program) void this.#renewNow(this.#program);
+		else void this.#pump();
+	}
+
+	/** The program runs on an account whose refused token the session can renew, and has not yet in this turn. */
+	#renewsRefused(): boolean {
+		return this.#options.accounts?.current !== undefined && !this.#renewedInTurn;
+	}
+
+	/**
+	 * The account met its limit: it is set aside and the turn goes on with the next one; false when every account met
+	 * its limit, and the turn stops with the time the first one serves again.
+	 */
+	async #nextAccount(accounts: AccountsInUse, message: string | undefined): Promise<boolean> {
+		const met = accounts.current;
+		if (met !== undefined) this.#limited.add(met);
+		const move = await accounts.reached(message ?? "", this.#limitUntil);
+		if (move.moved) return true;
+		this.#stopAtLimit(move.until ?? this.#limitUntil);
+		return false;
+	}
+
+	/**
+	 * Moves the turn to a new start of the program, on the account `prepare` makes ready, and goes on where it stopped:
+	 * with "Continue." when the conversation holds what the turn was given, else with what it lacks. Where the program
+	 * does not tell what it holds, the turn ends there and the user decides.
+	 */
+	async #goOn(program: Agent, accounts: AccountsInUse, prepare: () => Promise<boolean>): Promise<void> {
+		this.#moving = true;
+		try {
+			if (!(await prepare())) return;
+			const next = await this.#restart(program);
+			const account = accounts.current;
+			if (account !== undefined && this.#limited.has(account)) return this.#stopAtLimit(this.#limitUntil);
+			const held = this.#heldInputs;
+			if (held === undefined) {
+				this.#turnOver();
+				this.#emit({
+					type: "notice",
+					level: "warning",
+					message: `${next.name} went on with ${account ?? "its own sign-in"} and does not tell whether it holds your last message: send it again if its answer lacks it.`,
+				});
+				return;
+			}
+			const lacking = this.#turnInputs.filter(input => !holds(held, input));
+			const own: AgentInput = { id: crypto.randomUUID(), text: CONTINUE };
+			const [first = own, ...rest] = lacking;
+			this.#steps.close();
+			this.sessionManager.appendCustomMessageEntry(
+				AGENT_ACCOUNT_ENTRY,
+				`Went on with ${account ?? "its own sign-in"}`,
+				true,
+				{ account, ...(first === own && { input: own.id }) },
+				"agent",
+				undefined,
+				true,
+			);
+			if (first === own) this.#turnInputs.push(own);
+			await next.prompt(first);
+			for (const input of rest) await next.steer(input);
+		} catch (error) {
+			this.#turnOver();
+			if (this.#program) this.#emit({ type: "notice", level: "error", message: String(error) });
+		} finally {
+			this.#moving = false;
+		}
+	}
+
+	/** Every account met its limit in this turn: the session stops, telling when the first one serves again. */
+	#stopAtLimit(until: number | undefined): void {
+		const when = until === undefined ? "" : `; the first serves again at ${new Date(until).toLocaleString()}`;
+		const problem = `Every account met its limit${when}.`;
+		this.#steps.close();
+		this.sessionManager.appendCustomMessageEntry(AGENT_ACCOUNT_ENTRY, problem, true, { until }, "agent", undefined, true);
+		this.#held = true;
+		this.#turnOver();
+		this.#problem = problem;
+		this.#statusChanged();
+	}
+
+	/** Starts the program again, on the conversation it had; the old one is heard no more. */
+	async #restart(program: Agent): Promise<Agent> {
+		this.#left.add(program);
+		if (this.#program === program) this.#program = undefined;
+		await program.close();
+		return this.#agent();
+	}
+
+	/** Renews the token shortly before it runs out, between two turns. */
+	#renewLater(): void {
+		clearTimeout(this.#renewal);
+		const at = this.#options.accounts?.renewAt;
+		if (at === undefined) return;
+		this.#renewal = setTimeout(() => {
+			if (this.#turn || this.#moving || !this.#program) this.#renewDue = true;
+			else void this.#renewNow(this.#program);
+		}, Math.max(0, at - Date.now()));
+		this.#renewal.unref();
+	}
+
+	async #renewNow(program: Agent): Promise<void> {
+		const accounts = this.#options.accounts;
+		if (!accounts) return;
+		this.#renewDue = false;
+		this.#moving = true;
+		try {
+			accounts.renew(false);
+			await this.#restart(program);
+		} catch {
+			// The program did not start: #agent told why, and the next message starts it again.
+		} finally {
+			this.#moving = false;
+		}
 		void this.#pump();
 	}
 
@@ -826,6 +1007,21 @@ function lastRecord(entries: readonly SessionEntry[]): AgentSessionRecord | unde
 		};
 	}
 	return undefined;
+}
+
+/** Whether the conversation holds `input`: by its number where the program keeps one, else by its words. */
+function holds(held: readonly HeldInput[], input: AgentInput): boolean {
+	return held.some(item => (item.id !== undefined ? item.id === input.id : item.text === input.text));
+}
+
+/** The inputs the session sent in the user's stead, as the chat's account lines name them. */
+function ownInputs(branch: readonly SessionEntry[]): Set<string> {
+	const own = new Set<string>();
+	for (const entry of branch) {
+		if (entry.type !== "custom_message" || entry.customType !== AGENT_ACCOUNT_ENTRY) continue;
+		if (isRecord(entry.details) && typeof entry.details.input === "string") own.add(entry.details.input);
+	}
+	return own;
 }
 
 /**

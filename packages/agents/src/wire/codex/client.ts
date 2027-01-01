@@ -20,6 +20,8 @@ export interface CodexStartOptions {
 	readonly home?: string;
 	/** The environment the program starts from; Omoi's own when undefined. */
 	readonly env?: Record<string, string | undefined>;
+	/** Options of `codex app-server`. */
+	readonly args?: readonly string[];
 	readonly onNotification: (method: string, params: unknown) => void;
 	/** Answers a request of Codex's; a rejection answers it with an error. */
 	readonly onRequest: (method: string, params: unknown, id: string | number) => Promise<object>;
@@ -62,7 +64,7 @@ export class CodexClient {
 	constructor(options: CodexStartOptions) {
 		this.#options = options;
 		this.#program = new AgentProgram({
-			command: [options.binary, "app-server"],
+			command: [options.binary, "app-server", ...(options.args ?? [])],
 			cwd: options.cwd,
 			env: { ...(options.env ?? Bun.env), ...(options.home !== undefined && { CODEX_HOME: options.home }) },
 		});

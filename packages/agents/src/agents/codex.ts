@@ -23,6 +23,7 @@ import type {
 	TodoItem,
 	TurnEndReason,
 } from "../agent";
+import { codexLaunch } from "../accounts/codex";
 import { CodexClient, CodexError } from "../wire/codex/client";
 import { findCodex } from "../wire/codex/program";
 import {
@@ -147,10 +148,13 @@ export class CodexAgent implements Agent {
 	private constructor(binary: string, start: AgentStart) {
 		this.#emit = start.onEvent;
 		this.#cwd = start.cwd;
+		const launch = codexLaunch(start.home);
 		this.#client = new CodexClient({
 			binary,
 			cwd: start.cwd,
 			home: start.home,
+			env: { ...Bun.env, ...launch.env },
+			args: launch.args,
 			onNotification: (method, params) => this.#notified(method, params),
 			onRequest: (method, params, id) => this.#requested(method, params, String(id)),
 			onExit: (code, stderr) => this.#exited(code, stderr),
