@@ -229,8 +229,10 @@ class ClaudeAgent implements Agent {
 			...(settings.effort && { effort: settings.effort }),
 			// The whole branch, from the conversation's first message.
 			inputs: inputs.map(input => ({
-				id: inputId(input.origin),
-				entry: input.origin,
+				// The id it went with: a copy's input went with the one of the record it copies.
+				id: inputId(input.origin ?? input.uuid),
+				entry: input.uuid,
+				...(input.origin !== undefined && { origin: input.origin }),
 				text: input.text,
 				...(input.images > 0 && { images: input.images }),
 			})),

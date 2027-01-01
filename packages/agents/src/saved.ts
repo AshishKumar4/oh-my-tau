@@ -19,7 +19,7 @@ import { piHistory, piLink, piSessionFile, piStep } from "./agents/pi";
 import { ends, jsonRecords, records, standing, type TimedEvent, WentBack } from "./history";
 import { Steps } from "./session/steps";
 import { findCodex } from "./wire/codex/program";
-import { readIn } from "./session/reading";
+import { ReadIn } from "./session/reading";
 import { AGENT_SESSION_ENTRY, type AgentSessionRecord } from "./session/session";
 import { transcriptFile, typedMessage } from "./agents/claude-transcript";
 import { piSessionsDir } from "./wire/pi/program";
@@ -627,10 +627,10 @@ export async function importConversation(
 		// On disk from the start, so that each entry is written as it is read: a conversation with no whole turn yet
 		// is a session too.
 		await manager.ensureOnDisk();
-		// Through the session's one comparison: its whole turns, each input with its record in the program's
-		// conversation, and how far it read.
-		const events = await Array.fromAsync(source.history(saved.id, saved.cwd));
-		readIn(
+		// Through the session's one comparison, turn by turn as the history yields them: its whole turns, each input
+		// with its record in the program's conversation, and how far it read. A turn still running there comes with
+		// the session's next reading.
+		const reader = new ReadIn(
 			{
 				manager,
 				writer: now =>
@@ -641,9 +641,26 @@ export async function importConversation(
 					),
 			},
 			{ id: saved.id },
-			{ events, all: true },
+			true,
 			[],
 		);
+		let turn: TimedEvent[] = [];
+		// The program keeps the conversation itself: what is written may stay on disk, not in memory. Putting it there
+		// walks every entry, so it is done once an eighth more came since: all the walks cost nine of the whole, and
+		// memory holds at most a ninth.
+		let cooled = manager.getEntriesView().length;
+		for await (const told of source.history(saved.id, saved.cwd)) {
+			turn.push(told);
+			if (told.event.type !== "turn_end") continue;
+			reader.turn(turn, true);
+			turn = [];
+			const written = manager.getEntriesView().length;
+			if (8 * (written - cooled) < written) continue;
+			cooled = written;
+			manager.setReaderHeldThrough(manager.getLeafId() ?? undefined);
+		}
+		reader.turn(turn, false);
+		reader.finish();
 		await manager.flush();
 		const file = manager.getSessionFile();
 		await manager.close();
