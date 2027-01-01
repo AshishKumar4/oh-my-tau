@@ -357,13 +357,15 @@ describe("Claude Code as an agent", () => {
 		const forked = await start(dir, { account: "ada@example.com" });
 		const opened = await forked.agent.open(copy, ASK);
 		expect(opened.id).toBe(copy);
-		// Claude copies each record under a fresh uuid: an input of the copy is still known as the one it was.
-		expect(opened.inputs).toEqual([{ id: one, entry: one, text: "one" }]);
+		// Claude copies each record under a fresh uuid, naming the one it copies: the input went with the original's id.
+		expect(opened.inputs).toEqual([{ id: one, entry: expect.any(String), origin: one, text: "one" }]);
+		const entry = opened.inputs?.[0]?.entry;
+		expect(entry).not.toBe(one);
 		await forked.agent.close();
 		const copied = await Array.fromAsync(claudeSaved(dir.join("home")).history(copy, dir.path()));
-		expect(copied.flatMap(({ event }) => (event.type === "user_message" ? [[event.id, event.entry]] : []))).toEqual([
-			[one, one],
-		]);
+		expect(
+			copied.flatMap(({ event }) => (event.type === "user_message" ? [[event.id, event.entry, event.origin]] : [])),
+		).toEqual([[one, entry, one]]);
 	});
 
 	it("reads back a message Claude kept before it ended, as a turn that did not end", async () => {
