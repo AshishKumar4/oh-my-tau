@@ -49,7 +49,8 @@ async function transcriptFile(configDir: string, cwd: string, id: string): Promi
 	return undefined;
 }
 
-function typedMessage(record: Record<string, unknown>): Typed | undefined {
+/** A message the user typed (words, pictures), from a record of the transcript; undefined for every other record. */
+export function typedMessage(record: Record<string, unknown>): Typed | undefined {
 	if (record.type !== "user" || record.isMeta === true || !isRecord(record.message)) return undefined;
 	const { content } = record.message;
 	let typed: Typed;
