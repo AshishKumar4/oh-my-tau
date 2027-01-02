@@ -6,10 +6,12 @@
 //! and anew onto each such picture, however late or uneven the line brings them. No time is guessed from.
 //!
 //! It types only what is plain: letters, and taking them back. What the user wrote behind the cursor moves with them;
-//! anything else there, as a word the program proposes, gives way. They show only where the program is known to show
-//! letters: two different ones stood there as they were typed, and the cursor went nowhere else since, or is in the same
-//! text, or at a prompt where that was so before. One letter is no proof, since a program can take a single key and then
-//! ask for a password; nor is the same one twice, which can be what it shows for every letter of one.
+//! anything else there, as a word the program proposes, gives way.
+//!
+//! They show only where the program is known to show letters: two different ones stood there as they were typed, and
+//! since then nothing but letters was typed and nothing else moved the cursor. One letter is no proof, since a program
+//! can take a single key and then ask for a password; nor is the same one twice, which can be what it shows for every
+//! letter of one; nor is a prompt that reads as one before, since the next question behind it can be for a password.
 
 use std::collections::VecDeque;
 
@@ -18,8 +20,6 @@ const PATIENCE_MS: u64 = 1_000;
 /// On a line where the answer is there faster than this, the letter itself is as soon as one shown ahead would be. The
 /// answer comes some 50 ms after the letter: the computer waits that long for the program.
 const WORTH_MS: u64 = 100;
-/// Prompts kept of one program.
-const PROMPTS: usize = 16;
 
 /// The cursor as the computer told it last, on a line by its number, and what each column of that line shows.
 #[derive(Debug, Clone, Copy)]
@@ -93,11 +93,6 @@ impl Place {
 
 	fn at(&self, column: usize) -> &str {
 		self.cells.get(column).map_or(" ", |text| if text.is_empty() { " " } else { text })
-	}
-
-	/// The line before `column`, as it reads.
-	fn before(&self, column: usize) -> String {
-		(0..column).map(|column| self.at(column)).collect()
 	}
 
 	/// Whether the lines read the same before `column`.
@@ -174,8 +169,6 @@ pub struct Echo {
 	is_trusted: bool,
 	/// A letter or digit it showed as typed since that was last unknown.
 	proof: Option<char>,
-	/// What stood before the cursor where the program showed letters: it does so there again.
-	prompts: VecDeque<String>,
 	/// From a letter's key to the picture complete with it, the shortest of late.
 	round_trip: Option<u64>,
 }
@@ -226,8 +219,10 @@ impl Echo {
 		};
 		let keys = || self.inputs.iter().take(count).map(|input| input.key);
 		let own = self.own.clone().unwrap_or(place.column..place.column);
-		// The most of them the line shows: a busy program may not have come to the last ones yet.
-		let shown = (0..=count).rev().find_map(|count| {
+		// What a key did that is not plain, this picture tells, and nothing known before it holds. Of letters, the most the
+		// line shows: a busy program may not have come to the last ones yet.
+		let is_plain = !keys().any(|key| key == Key::Other);
+		let shown = (0..=count).rev().filter(|_| is_plain).find_map(|count| {
 			let typed = place.typed(keys().take(count), &own);
 			(typed.count == count && place.becomes(&next, &typed)).then_some(typed)
 		});
@@ -236,13 +231,8 @@ impl Echo {
 			let letters = keys().rev().map_while(|key| if let Key::Letter(letter) = key { Some(letter) } else { None }).collect::<Vec<_>>();
 			let is_own = letters.len() <= next.column && letters.iter().enumerate().all(|(index, letter)| next.at(next.column - 1 - index).chars().eq([*letter]));
 			let behind = if is_own { letters.len() } else { 0 };
-			// Nothing but letters went, where they were known to show: it is no such place, or not any more.
-			let is_refused = letters.len() == count && count > 0 && !is_own;
-			if is_refused {
-				self.forget(&place);
-			}
 			self.inputs.drain(..count);
-			return self.arrive((!is_refused).then_some(place), Some(next), behind);
+			return self.arrive(Some(place), Some(next), behind);
 		};
 		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
@@ -258,9 +248,6 @@ impl Echo {
 			self.is_trusted |= self.proof.is_some_and(|other| other != letter);
 			self.proof.get_or_insert(letter);
 		}
-		if self.is_trusted {
-			self.learn(&next);
-		}
 		self.place = Some(next);
 		self.expire(now);
 	}
@@ -275,36 +262,18 @@ impl Echo {
 		}
 	}
 
-	/// The cursor went from `before` to somewhere else, behind `letters` typed there. What the program does with letters
-	/// is known only in the text the user wrote already, and at a prompt it was at before.
+	/// The cursor went from `before` to somewhere else, behind `letters` typed there: what the program does with letters
+	/// is not known any more. What the user wrote is, as long as the line reads the same.
 	fn arrive(&mut self, before: Option<Place>, place: Option<Place>, letters: usize) {
-		let own = self.own.take().filter(|_| self.is_trusted);
 		(self.is_trusted, self.proof) = (false, None);
-		if let Some(place) = &place {
-			let from = place.column - letters;
-			let same = before.zip(own).filter(|(before, own)| (own.start..=own.end).contains(&place.column) && before.reads(place, place.column));
-			// An empty line is none the user was at before: a program can ask for a password without a word.
-			if let Some((before, own)) = same.filter(|_| !place.before(place.column).trim().is_empty()) {
-				let is_whole = before.reads(place, own.end);
-				(self.is_trusted, self.own) = (true, Some(own.start..if is_whole { own.end } else { place.column }));
-			} else if self.prompts.contains(&place.before(from)) {
-				(self.is_trusted, self.own) = (true, Some(from..place.column));
+		self.own = place.as_ref().and_then(|place| {
+			let same = before.zip(self.own.take()).filter(|(before, own)| (own.start..=own.end).contains(&place.column) && before.reads(place, place.column));
+			match same {
+				Some((before, own)) => Some(own.start..if before.reads(place, own.end) { own.end } else { place.column }),
+				None => (letters > 0).then(|| place.column - letters..place.column),
 			}
-		}
+		});
 		self.place = place;
-	}
-
-	/// Letters show behind what stands before the first of them.
-	fn learn(&mut self, place: &Place) {
-		let Some(prompt) = self.own.as_ref().map(|own| place.before(own.start)).filter(|prompt| !prompt.trim().is_empty()) else { return };
-		if self.prompts.contains(&prompt) { return }
-		if self.prompts.len() == PROMPTS { self.prompts.pop_front(); }
-		self.prompts.push_back(prompt);
-	}
-
-	fn forget(&mut self, place: &Place) {
-		let prompt = place.before(self.own.as_ref().map_or(place.column, |own| own.start));
-		self.prompts.retain(|known| *known != prompt);
 	}
 
 	/// Lets go of letters the program had and never showed: to be asked while some wait, since a program that does
@@ -313,10 +282,8 @@ impl Echo {
 		let (Some(done), Some(first)) = (self.done, self.inputs.front()) else { return };
 		if first.number > done || now <= first.at + self.round_trip.unwrap_or(0) + PATIENCE_MS { return }
 		self.inputs.retain(|input| input.number > done);
-		if let Some(place) = self.place.take() {
-			self.forget(&place);
-			self.arrive(None, Some(place), 0);
-		}
+		let place = self.place.take();
+		self.arrive(None, place, 0);
 	}
 
 	/// What shows ahead of the screen; none while nothing does.
@@ -326,14 +293,9 @@ impl Echo {
 		(typed.count > 0).then(|| Ahead { line: place.line, column: typed.low, text: typed.letters.iter().chain(&typed.behind).collect(), cursor: typed.cursor() })
 	}
 
-	/// One for another view of the same program: it knows its prompts, and nothing of what is on its way.
-	pub fn again(&self) -> Self {
-		Self { round_trip: self.round_trip, prompts: self.prompts.clone(), ..Self::default() }
-	}
-
 	/// The view was opened anew, on the same program: what was on its way is not known to have arrived.
 	pub fn clear(&mut self) {
-		*self = self.again();
+		*self = Self { round_trip: self.round_trip, ..Self::default() };
 	}
 }
 
@@ -562,11 +524,11 @@ mod tests {
 					let first = far.late_of("please check the status of the tests", every);
 					let most = (2 * trip + 2 * ANSWER + 2 * late.iter().max().unwrap()) / every + 2;
 					assert!(first as u64 <= most, "{trip} {late:?} {hint:?} {every}: {first} late");
-					// The program is known by then: what is typed at its prompt again shows from the first letter.
+					// After Enter it is asked anew, which takes no longer than the first time.
 					far.wait(5_000);
 					far.press('\n');
 					far.wait(5_000);
-					assert_eq!(far.late_of("and then go on", every), 0, "{trip} {late:?} {hint:?} {every}");
+					assert!(far.late_of("and then go on", every) as u64 <= most, "{trip} {late:?} {hint:?} {every}");
 				}
 			}
 		}
@@ -582,15 +544,19 @@ mod tests {
 			far.press('\u{2}');
 		}
 		far.wait(700);
-		assert_eq!(far.shown(), "> go w|st");
-		for (key, shown) in [('e', "> go we|st"), ('\u{8}', "> go w|st"), ('\u{8}', "> go |st"), ('b', "> go b|st"), ('e', "> go be|st")] {
+		for key in "in".chars() {
+			far.press(key);
+			far.wait(700);
+		}
+		assert_eq!(far.shown(), "> go win|st");
+		for (key, shown) in [('e', "> go wine|st"), ('\u{8}', "> go win|st"), ('\u{8}', "> go wi|st"), ('b', "> go wib|st"), ('e', "> go wibe|st")] {
 			far.press(key);
 			assert_eq!(far.shown(), shown);
 			far.wait(130);
 			assert_eq!(far.shown(), shown);
 		}
 		far.wait(1_500);
-		assert_eq!((far.shown().as_str(), far.echo.ahead()), ("> go be|st", None));
+		assert_eq!((far.shown().as_str(), far.echo.ahead()), ("> go wibe|st", None));
 		// A word the program proposed goes on while the letters are its own, and is gone with the first that is not.
 		let mut far = Far::new(500, "> ");
 		far.words = &["contact"];
@@ -672,21 +638,66 @@ mod tests {
 
 	#[test]
 	fn what_a_program_hides_never_shows() {
+		// Also where it asks with the very words of the prompt before, at which letters showed.
+		for prompt in ["Password: ", "$ "] {
+			for pause in [30, 400] {
+				let mut far = Far::new(500, "$ ");
+				for key in "sudo".chars() {
+					far.press(key);
+					far.wait(300);
+				}
+				assert_eq!(far.shown(), "$ sudo|");
+				far.prompt = prompt;
+				far.press('\n');
+				// Typed on right away, and after the prompt came.
+				for letter in "secret".chars() {
+					far.press(letter);
+					far.shows = false;
+					for _ in 0..pause / 10 {
+						far.wait(10);
+						assert!(["$ sudo|".to_owned(), format!("{prompt}|")].contains(&far.shown()), "{}", far.shown());
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_secret_read_without_a_word_or_after_a_new_opening_never_shows() {
+		// Enter in the middle of the text, and the cursor stays there: the next letters are for a question nobody sees.
 		let mut far = Far::new(500, "$ ");
-		for key in "sudo".chars() {
+		far.late_of("sudo", 700);
+		for key in "\u{2}\u{2}".chars() {
 			far.press(key);
-			far.wait(300);
+			far.wait(700);
 		}
-		assert_eq!(far.shown(), "$ sudo|");
-		far.prompt = "Password: ";
-		far.press('\n');
-		// Typed on right away, and after the prompt came.
-		for (at, letter) in "secret".chars().enumerate() {
+		for key in "ab".chars() {
+			far.press(key);
+			far.wait(700);
+		}
+		assert_eq!(far.shown(), "$ suab|do");
+		far.shows = false;
+		far.echo.other(far.pressed + 1, far.now);
+		far.pressed += 1;
+		far.tell(Some(far.pressed));
+		for letter in "hunter2".chars() {
 			far.press(letter);
-			far.shows = false;
-			far.wait(if at < 3 { 30 } else { 400 });
-			assert!(["$ sudo|", "Password: |"].contains(&far.shown().as_str()), "{}", far.shown());
+			far.wait(120);
+			assert_eq!(far.echo.ahead(), None);
 		}
+		// The view is opened anew, at the prompt where letters showed before.
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let (empty, full) = (cells("$ "), cells("$ ls"));
+		let mut echo = Echo::default();
+		echo.stepped(Seen { line: 0, column: 2, is_visible: true, columns: 40, cells: &empty }, Some(0), 0);
+		echo.typed(1, "ls", 0);
+		echo.stepped(Seen { line: 0, column: 4, is_visible: true, columns: 40, cells: &full }, Some(1), 400);
+		echo.typed(2, "x", 410);
+		assert!(echo.ahead().is_some());
+		echo.clear();
+		echo.stepped(Seen { line: 1, column: 2, is_visible: true, columns: 40, cells: &empty }, Some(0), 800);
+		echo.typed(1, "hunter2", 810);
+		assert_eq!(echo.ahead(), None);
 	}
 
 	#[test]

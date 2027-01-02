@@ -311,11 +311,6 @@ impl TypedAhead {
 		Arc::new(Self(Mutex::new(Echo::default())))
 	}
 
-	/// One for another view of the same program: it knows its prompts, and nothing of what is on its way.
-	pub fn again(&self) -> Arc<Self> {
-		Arc::new(Self(Mutex::new(self.echo().again())))
-	}
-
 	/// Whether something typed waits for its picture.
 	pub fn is_waiting(&self) -> bool {
 		self.echo().is_waiting()
