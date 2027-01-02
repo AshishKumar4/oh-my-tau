@@ -123,7 +123,7 @@ pub fn blocks(text: &str) -> Vec<MarkdownBlock> {
 fn picture(line: &str) -> Option<MarkdownBlock> {
 	let rest = line.trim_end().strip_prefix('!').filter(|rest| rest.starts_with('['))?;
 	let (text, address, length) = link_at(rest)?;
-	let path = link_target(address).filter(|_| length == rest.len())?.path;
+	let path = link_target(&address).filter(|_| length == rest.len())?.path;
 	(kind_of(&path, None) == Kind::Image).then(|| MarkdownBlock::Picture { path, text: text.to_owned() })
 }
 
@@ -158,9 +158,34 @@ fn is_divider(line: &str) -> bool {
 fn cells(line: &str) -> Vec<String> {
 	let mut row = line.trim();
 	row = row.strip_prefix('|').unwrap_or(row);
-	row = row.strip_suffix('|').unwrap_or(row);
-	// `\|` is a bar in a cell, not its end.
-	row.replace("\\|", "\u{1}").split('|').map(|cell| cell.replace('\u{1}', "|").trim().to_owned()).collect()
+	if row.ends_with('|') && !row.ends_with("\\|") {
+		row = &row[..row.len() - 1];
+	}
+	// A bar in a formula is TeX (`$P(A|B)$`, `$\|x\|$`): cells end at the others, and `\|` is a bar in a cell.
+	let (mut cells, mut cell, mut at) = (Vec::new(), String::new(), 0);
+	let mut spans = Spans::new(row);
+	while at < row.len() {
+		let rest = &row[at..];
+		if let Some((_, stop)) = spans.at(at, row.len()) {
+			cell.push_str(&row[at..stop]);
+			at = stop;
+		} else if rest.starts_with("\\|") {
+			cell.push('|');
+			at += 2;
+		} else if let Some(length) = escape_at(rest) {
+			cell.push_str(&rest[..length]);
+			at += length;
+		} else if rest.starts_with('|') {
+			cells.push(std::mem::take(&mut cell).trim().to_owned());
+			at += 1;
+		} else {
+			let c = rest.chars().next().unwrap_or_default();
+			cell.push(c);
+			at += c.len_utf8();
+		}
+	}
+	cells.push(cell.trim().to_owned());
+	cells
 }
 
 /// The lines of a formula that stands alone from `first` on (`$$` or `\[` alone on a line, up to its closing line):
@@ -172,7 +197,10 @@ fn formula_lines(first: &str, lines: &mut std::collections::VecDeque<&str>) -> O
 		spaces <= 3 && line.trim_end_matches([' ', '\t', '\r']).trim_start_matches(' ') == mark
 	};
 	let closer = if alone(first, "$$") { "$$" } else if alone(first, "\\[") { "\\]" } else { return None };
-	let end = lines.iter().position(|line| alone(line, closer))?;
+	// Not past a fence: in a reply being written, a `$$` left open does not reach into a block of code, where `$$` is
+	// a shell's own number.
+	let fence = |line: &&str| line.trim_start_matches([' ', '\t']).starts_with("```") || line.trim_start_matches([' ', '\t']).starts_with("~~~");
+	let end = lines.iter().take_while(|line| !fence(line)).position(|line| alone(line, closer))?;
 	let body: Vec<&str> = lines.range(..end).map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
 	let tex = body.join("\n");
 	if tex.trim().is_empty() {
@@ -218,13 +246,14 @@ pub struct Formula {
 /// and escaped marks hold none.
 fn formulas(text: &str) -> Vec<(usize, Formula, usize)> {
 	let mut found = Vec::new();
+	let mut spans = Spans::new(text);
 	let mut at = 0;
 	while at < text.len() {
 		let rest = &text[at..];
-		if let Some((formula, length)) = formula_at(rest) {
-			found.push((at, formula, at + length));
-			at += length;
-		} else if let Some(length) = escape_at(rest).or_else(|| code_at(rest)) {
+		if let Some((formula, stop)) = spans.at(at, text.len()) {
+			found.push((at, formula, stop));
+			at = stop;
+		} else if let Some(length) = escape_at(rest).or_else(|| code_or_ticks(rest)) {
 			at += length;
 		} else {
 			at += rest.chars().next().map_or(1, char::len_utf8);
@@ -239,80 +268,196 @@ fn escape_at(rest: &str) -> Option<usize> {
 	Some(1 + next.len_utf8())
 }
 
-/// Code at the start of `rest`, between runs of as many backticks: how long it is with them.
+/// Code at the start of `rest`, between runs of exactly as many backticks: how long it is with them.
 fn code_at(rest: &str) -> Option<usize> {
-	let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
+	let ticks = backticks(rest);
 	if ticks == 0 {
 		return None;
 	}
-	rest[ticks..].find(&"`".repeat(ticks)).map(|end| ticks * 2 + end)
+	let mut at = ticks;
+	while let Some(found) = rest[at..].find('`') {
+		let start = at + found;
+		let run = backticks(&rest[start..]);
+		if run == ticks {
+			return Some(start + run);
+		}
+		at = start + run;
+	}
+	None
 }
 
-/// The formula that opens at the start of `rest`, whose escapes before it are read already, and how long it is with
-/// its marks. Of `$…$`, as a text of money or a shell's variable is not one: the opening `$` is followed by something
-/// other than a space, the closing one has none before it and no digit after it, and the two stand in one line. A
-/// `$$` opens as itself before a single `$`. What holds a backtick is prose that only looks like TeX.
-pub(crate) fn formula_at(rest: &str) -> Option<(Formula, usize)> {
-	let (mark, closer) = if rest.starts_with("$$") {
-		("$$", "$$")
-	} else if rest.starts_with('$') {
-		("$", "$")
-	} else if rest.starts_with("\\(") {
-		("\\(", "\\)")
-	} else if rest.starts_with("\\[") {
-		("\\[", "\\]")
-	} else {
-		return None;
-	};
-	let body = &rest[mark.len()..];
-	let end = if mark == "$" { dollar_closer(body)? } else { closer_in(body, closer)? };
-	let tex = &body[..end];
-	if tex.contains('`') || (mark.starts_with('$') && tex.trim().is_empty()) {
-		return None;
-	}
-	Some((Formula { tex: tex.to_owned(), display: mark.len() == 2 && mark != "\\(" }, mark.len() + end + closer.len()))
+/// How many backticks `rest` starts with.
+fn backticks(rest: &str) -> usize {
+	rest.bytes().take_while(|byte| *byte == b'`').count()
 }
 
-/// Where the `$` that closes a `$…$` stands in `body`, what follows the opening `$`.
-fn dollar_closer(body: &str) -> Option<usize> {
-	if body.is_empty() || body.starts_with([' ', '\t', '\n', '$']) {
-		return None;
+/// Code at the start of `rest`, or the run of backticks it starts with where no run of its length closes it, which is
+/// text, all of it: how long either is.
+fn code_or_ticks(rest: &str) -> Option<usize> {
+	code_at(rest).or_else(|| Some(backticks(rest)).filter(|ticks| *ticks > 0))
+}
+
+/// A formula's marks: `$…$`, `$$…$$`, `\(…\)`, `\[…\]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+	Dollar,
+	Dollars,
+	Paren,
+	Bracket,
+}
+
+impl Mark {
+	/// The mark that opens at the start of `rest`: `$$` before a single `$`.
+	fn at(rest: &str) -> Option<Mark> {
+		let bytes = rest.as_bytes();
+		match (bytes.first()?, bytes.get(1)) {
+			(b'$', Some(b'$')) => Some(Mark::Dollars),
+			(b'$', _) => Some(Mark::Dollar),
+			(b'\\', Some(b'(')) => Some(Mark::Paren),
+			(b'\\', Some(b'[')) => Some(Mark::Bracket),
+			_ => None,
+		}
 	}
-	let bytes = body.as_bytes();
-	let mut at = 0;
+
+	fn opener(self) -> &'static str {
+		match self {
+			Mark::Dollar => "$",
+			Mark::Dollars => "$$",
+			Mark::Paren => "\\(",
+			Mark::Bracket => "\\[",
+		}
+	}
+
+	fn closer(self) -> &'static str {
+		match self {
+			Mark::Dollar => "$",
+			Mark::Dollars => "$$",
+			Mark::Paren => "\\)",
+			Mark::Bracket => "\\]",
+		}
+	}
+}
+
+/// The formulas of one text, found as `pi-utils/math-delimiters` finds them (`MathSpans`): a text being read from its
+/// start, with the escapes before each place read already. A scan for a closer answers for every opener of its kind that
+/// it passed, which meets the same closer or none, so asking at every opener of a text reads it once, also a line of
+/// prices (`$5,$10,…`) or of openers never closed.
+pub(crate) struct Spans<'a> {
+	text: &'a str,
+	/// The last `$` a scan ran from, where it stopped, the `$` it closed at, and the last byte before that closer that is
+	/// not white.
+	dollar: Option<(usize, usize, Option<usize>, usize)>,
+	/// For `$$`, `\(` and `\[`: the start of the body the last search ran from, and the closer it found.
+	searched: [Option<(usize, Option<usize>)>; 3],
+}
+
+impl<'a> Spans<'a> {
+	pub(crate) fn new(text: &'a str) -> Spans<'a> {
+		Spans { text, dollar: None, searched: [None; 3] }
+	}
+
+	/// The span whose mark opens at `at` and closes by `end`: its mark, its body, and where it ends. What holds nothing
+	/// but spaces between `$$` is none; `\(\)` and `\[\]` are.
+	fn span(&mut self, at: usize, end: usize) -> Option<(Mark, &'a str, usize)> {
+		let mark = Mark::at(&self.text[at..])?;
+		let from = at + mark.opener().len();
+		let close = match mark {
+			Mark::Dollar => self.dollar_closer(at)?,
+			Mark::Dollars => self.closer(0, mark, from)?,
+			Mark::Paren => self.closer(1, mark, from)?,
+			Mark::Bracket => self.closer(2, mark, from)?,
+		};
+		let stop = close + mark.closer().len();
+		let body = &self.text[from..close];
+		(stop <= end && !(mark == Mark::Dollars && body.trim().is_empty())).then_some((mark, body, stop))
+	}
+
+	/// The formula that opens at `at` and closes by `end`, and where it ends. What holds a backtick is prose that only
+	/// looks like TeX, as the web pages of omp read it.
+	pub(crate) fn at(&mut self, at: usize, end: usize) -> Option<(Formula, usize)> {
+		let (mark, body, stop) = self.span(at, end)?;
+		(!body.contains('`')).then(|| (Formula { tex: body.to_owned(), display: matches!(mark, Mark::Dollars | Mark::Bracket) }, stop))
+	}
+
+	/// The `$` that closes the `$` at `open`, as money and a shell's variables do not: it is followed by something other
+	/// than a space, the closer has none before it and no digit after it (`$5 and $10`), and the two stand in one line.
+	fn dollar_closer(&mut self, open: usize) -> Option<usize> {
+		if let Some((from, stop, close, solid)) = self.dollar
+			&& from < open
+			&& open < stop
+		{
+			// That scan passed this `$` and went on from the byte after it, where this one's starts.
+			return close.filter(|_| dollar_opens(self.text, open) && solid > open);
+		}
+		let (close, stop) = scan_dollar(self.text, open);
+		let solid = close.map_or(0, |close| self.text[..close].trim_end().len().saturating_sub(1));
+		self.dollar = Some((open, stop, close, solid));
+		close
+	}
+
+	/// The closer of `mark` from `from` on, the start of its body, that no backslash escapes: in `\(a \\) b\)` the `\\`
+	/// is a break of a TeX row, and the span closes at the last `\)`.
+	fn closer(&mut self, kind: usize, mark: Mark, from: usize) -> Option<usize> {
+		// The backslashes before a closer never reach back past the opener: every later body start up to the closer
+		// found finds that same closer, or none where none was found.
+		if let Some((searched, found)) = self.searched[kind]
+			&& searched <= from
+			&& found.is_none_or(|found| from <= found)
+		{
+			return found;
+		}
+		let closer = mark.closer();
+		let mut at = from;
+		let found = loop {
+			let Some(next) = self.text[at..].find(closer) else { break None };
+			let place = at + next;
+			let backslashes = self.text[from..place].bytes().rev().take_while(|byte| *byte == b'\\').count();
+			if backslashes % 2 == 0 {
+				break Some(place);
+			}
+			at = place + 1;
+		};
+		self.searched[kind] = Some((from, found));
+		found
+	}
+}
+
+/// Whether the `$` at `open` can open a span: something other than a space, a tab, a line's end or `$` follows it.
+fn dollar_opens(text: &str, open: usize) -> bool {
+	!matches!(text.as_bytes().get(open + 1), None | Some(b' ' | b'\t' | b'\n' | b'$'))
+}
+
+/// The `$` that closes a span opened at `open`, and where the scan stopped: at that `$`, or where it ruled a closer
+/// out. Pandoc's rules against money: no white after the opener or before the closer, no digit after the closer, one
+/// line; `\$` is a dollar. And against a shell's variables (`$HOME/$USER`, `$PATH:$HOME`): a `$` before a letter or `_`
+/// closes only after a letter, a digit or a closing bracket, as `$n$th` does.
+fn scan_dollar(text: &str, open: usize) -> (Option<usize>, usize) {
+	if !dollar_opens(text, open) {
+		return (None, open + 1);
+	}
+	let bytes = text.as_bytes();
+	let mut at = open + 1;
 	while at < bytes.len() {
 		match bytes[at] {
 			b'\\' => at += 1,
-			b'\n' => return None,
+			b'\n' => return (None, at),
 			b'$' => {
-				if matches!(bytes[at - 1], b' ' | b'\t') {
-					return None;
+				let (before, after) = (bytes[at - 1], bytes.get(at + 1).copied());
+				if matches!(before, b' ' | b'\t') {
+					return (None, at);
 				}
-				// Money: `$20 and $30`.
-				if !bytes.get(at + 1).is_some_and(u8::is_ascii_digit) {
-					return Some(at);
+				let names = after.is_some_and(|after| after.is_ascii_alphabetic() || after == b'_');
+				let ends = text[..at].chars().next_back().is_some_and(|before| before.is_alphanumeric() || matches!(before, ')' | ']' | '}'));
+				if !after.is_some_and(|after| after.is_ascii_digit()) && (!names || ends) {
+					let solid = !text[open + 1..at].trim().is_empty();
+					return (solid.then_some(at), at);
 				}
 			}
 			_ => {}
 		}
 		at += 1;
 	}
-	None
-}
-
-/// Where `closer` first stands in `body` without a backslash escaping it: in `\(a \\) b\)` the `\\` is a break of a
-/// TeX row, and the span closes at the last `\)`.
-fn closer_in(body: &str, closer: &str) -> Option<usize> {
-	let mut from = 0;
-	while let Some(found) = body[from..].find(closer) {
-		let at = from + found;
-		let backslashes = body[..at].bytes().rev().take_while(|byte| *byte == b'\\').count();
-		if backslashes % 2 == 0 {
-			return Some(at);
-		}
-		from = at + 1;
-	}
-	None
+	(None, bytes.len())
 }
 
 /// How a run of text within a line is set.
@@ -372,17 +517,17 @@ fn push(runs: &mut Vec<Run>, text: String, style: Style) {
 
 fn parse_inline(text: &str, style: &Style, runs: &mut Vec<Run>) {
 	let mut plain = String::new();
+	let mut spans = Spans::new(text);
 	let mut at = 0;
 	while at < text.len() {
 		let rest = &text[at..];
 		let c = rest.chars().next().unwrap_or_default();
-		if (c == '$' || c == '\\')
-			&& let Some((formula, length)) = formula_at(rest) {
-				push(runs, std::mem::take(&mut plain), style.clone());
-				push(runs, rest[..length].to_owned(), Style { math: Some(formula), ..style.clone() });
-				at += length;
-				continue;
-			}
+		if let Some((formula, stop)) = spans.at(at, text.len()) {
+			push(runs, std::mem::take(&mut plain), style.clone());
+			push(runs, text[at..stop].to_owned(), Style { math: Some(formula), ..style.clone() });
+			at = stop;
+			continue;
+		}
 		if c == '\\'
 			&& let Some(next) = rest[1..].chars().next().filter(|next| next.is_ascii_punctuation()) {
 				plain.push(next);
@@ -390,23 +535,27 @@ fn parse_inline(text: &str, style: &Style, runs: &mut Vec<Run>) {
 				continue;
 			}
 		if c == '`' {
-			let ticks = rest.chars().take_while(|c| *c == '`').count();
-			if let Some(end) = rest[ticks..].find(&"`".repeat(ticks)) {
-				push(runs, std::mem::take(&mut plain), style.clone());
-				let code = &rest[ticks..ticks + end];
-				let code = if code.len() > 2 && code.starts_with(' ') && code.ends_with(' ') { &code[1..code.len() - 1] } else { code };
-				let file = style.file.clone().or_else(|| code_target(code).map(|target| Named { target, is_link: false }));
-				push(runs, code.to_owned(), Style { code: true, file, ..style.clone() });
-				at += ticks + end + ticks;
+			let ticks = backticks(rest);
+			let Some(length) = code_at(rest) else {
+				// No run of its length closes it: all of it is text.
+				plain.push_str(&rest[..ticks]);
+				at += ticks;
 				continue;
-			}
+			};
+			push(runs, std::mem::take(&mut plain), style.clone());
+			let code = &rest[ticks..length - ticks];
+			let code = if code.len() > 2 && code.starts_with(' ') && code.ends_with(' ') { &code[1..code.len() - 1] } else { code };
+			let file = style.file.clone().or_else(|| code_target(code).map(|target| Named { target, is_link: false }));
+			push(runs, code.to_owned(), Style { code: true, file, ..style.clone() });
+			at += length;
+			continue;
 		}
 		if c == '['
 			&& let Some((label, url, length)) = link_at(rest) {
 				push(runs, std::mem::take(&mut plain), style.clone());
 				let opens = url.starts_with("http") || url.starts_with("mailto:");
-				let file = if opens { None } else { link_target(url).map(|target| Named { target, is_link: true }) };
-				let inner = Style { link: opens.then(|| url.to_owned()), code: style.code || !opens, file: file.or_else(|| style.file.clone()), ..style.clone() };
+				let file = if opens { None } else { link_target(&url).map(|target| Named { target, is_link: true }) };
+				let inner = Style { link: opens.then_some(url), file: file.or_else(|| style.file.clone()), ..style.clone() };
 				parse_inline(label, &inner, runs);
 				at += length;
 				continue;
@@ -452,30 +601,44 @@ fn delimiter<'a>(rest: &'a str, text: &str, at: usize) -> Option<(&'a str, Chang
 	if rest.starts_with("~~") {
 		return Some((&rest[..2], strike));
 	}
-	let before_is_word = text[..at].chars().next_back().is_some_and(char::is_alphanumeric);
-	if rest.starts_with("__") && !before_is_word {
-		return Some((&rest[..2], strong));
-	}
-	if rest.starts_with('*') {
-		return Some((&rest[..1], emphasis));
-	}
-	if rest.starts_with('_') && !before_is_word {
-		return Some((&rest[..1], emphasis));
-	}
-	None
+	// As CommonMark opens emphasis: a `*` where the run is left-flanking, a `_` also not within a word.
+	let marker = if rest.starts_with("**") || rest.starts_with("__") { &rest[..2] } else if rest.starts_with(['*', '_']) { &rest[..1] } else { return None };
+	let (before, after) = (text[..at].chars().next_back(), rest[marker.len()..].chars().next());
+	let opens = if marker.starts_with('*') { left_flanking(before, after) } else { left_flanking(before, after) && (!right_flanking(before, after) || before.is_some_and(is_punctuation)) };
+	opens.then_some((marker, if marker.len() == 2 { strong } else { emphasis }))
+}
+
+/// Punctuation as CommonMark counts it: of ASCII, and every other mark that is no letter, digit or space.
+fn is_punctuation(c: char) -> bool {
+	c.is_ascii_punctuation() || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
+}
+
+/// A run of `*` or `_` between `before` and `after` that can open emphasis: no space after it, and after it no mark
+/// unless a space or a mark stands before it.
+fn left_flanking(before: Option<char>, after: Option<char>) -> bool {
+	after.is_some_and(|after| !after.is_whitespace() && (!is_punctuation(after) || before.is_none_or(|before| before.is_whitespace() || is_punctuation(before))))
+}
+
+/// One that can close it: the same, the other way round.
+fn right_flanking(before: Option<char>, after: Option<char>) -> bool {
+	left_flanking(after, before)
 }
 
 /// Where the mark that closes `marker` stands in `rest`, skipping code, formulas and escaped marks.
 fn closing(rest: &str, marker: &str) -> Option<usize> {
+	let mut spans = Spans::new(rest);
 	let mut at = 0;
 	while at < rest.len() {
 		let tail = &rest[at..];
-		if tail.starts_with('`') {
-			let ticks = tail.chars().take_while(|c| *c == '`').count();
-			at += ticks * 2 + tail[ticks..].find(&"`".repeat(ticks))?;
+		if let Some(length) = code_or_ticks(tail) {
+			at += length;
 			continue;
 		}
-		if let Some(length) = formula_at(tail).map(|(_, length)| length).or_else(|| escape_at(tail)) {
+		if let Some((_, stop)) = spans.at(at, rest.len()) {
+			at = stop;
+			continue;
+		}
+		if let Some(length) = escape_at(tail) {
 			at += length;
 			continue;
 		}
@@ -487,8 +650,9 @@ fn closing(rest: &str, marker: &str) -> Option<usize> {
 				at += if marker.len() == 1 { 2 } else { 1 };
 				continue;
 			}
-			let in_word = marker == "_" && after.chars().next().is_some_and(char::is_alphanumeric);
-			if !in_word && at > 0 {
+			let (before, next) = (rest[..at].chars().next_back(), after.chars().next());
+			let closes = if mark == "*" { right_flanking(before, next) } else { right_flanking(before, next) && (!left_flanking(before, next) || next.is_some_and(is_punctuation)) };
+			if closes && at > 0 {
 				return Some(at);
 			}
 		}
@@ -497,29 +661,112 @@ fn closing(rest: &str, marker: &str) -> Option<usize> {
 	None
 }
 
-/// `[label](url)` at the start of `text`: the label, the address, and how long it all is.
-fn link_at(text: &str) -> Option<(&str, &str, usize)> {
+/// `[label](destination "title")` at the start of `text`, as CommonMark reads it: the label, the destination with its
+/// escapes read, and how long it all is. A destination is written in `<…>`, spaces and all, or without spaces, its
+/// parentheses in pairs (`https://en.wikipedia.org/wiki/Function_(mathematics)`); a title after it is left out.
+fn link_at(text: &str) -> Option<(&str, String, usize)> {
+	let close = label_end(text)?;
+	let mut at = close + 1;
+	let rest = text[at..].strip_prefix('(')?;
+	at += 1 + (rest.len() - skip_space(rest).len());
+	let (url, length) = if text[at..].starts_with('<') { angled(&text[at..])? } else { bare_destination(&text[at..])? };
+	at += length;
+	let spaced = text.len() - skip_space(&text[at..]).len();
+	if spaced > at {
+		at = title_end(&text[spaced..]).map_or(spaced, |length| spaced + length);
+		at = text.len() - skip_space(&text[at..]).len();
+	}
+	text[at..].starts_with(')').then(|| (&text[1..close], url, at + 1))
+}
+
+/// Where the `]` that closes the label opened at the start of `text` stands: brackets in pairs, escaped ones and those
+/// in code not counted.
+fn label_end(text: &str) -> Option<usize> {
 	let mut depth = 0;
-	let mut close = None;
-	for (at, c) in text.char_indices() {
-		match c {
-			'[' => depth += 1,
-			']' => {
+	let mut at = 0;
+	while at < text.len() {
+		let rest = &text[at..];
+		if let Some(length) = escape_at(rest).or_else(|| code_or_ticks(rest)) {
+			at += length;
+			continue;
+		}
+		match rest.as_bytes()[0] {
+			b'[' => depth += 1,
+			b']' => {
 				depth -= 1;
 				if depth == 0 {
-					close = Some(at);
-					break;
+					return Some(at);
 				}
 			}
 			_ => {}
 		}
+		at += rest.chars().next().map_or(1, char::len_utf8);
 	}
-	let close = close?;
-	let after = &text[close + 1..];
-	let inside = after.strip_prefix('(')?;
-	let end = inside.find(')')?;
-	let url = inside[..end].split_whitespace().next().unwrap_or("");
-	Some((&text[1..close], url, close + 1 + 1 + end + 1))
+	None
+}
+
+/// Spaces and tabs, and one line's end among them, at the start of `text` left out.
+fn skip_space(text: &str) -> &str {
+	let rest = text.trim_start_matches([' ', '\t']);
+	rest.strip_prefix('\n').map_or(rest, |rest| rest.trim_start_matches([' ', '\t']))
+}
+
+/// A destination in `<…>` at the start of `text`: what it holds, escapes read, and how long it is with its marks.
+fn angled(text: &str) -> Option<(String, usize)> {
+	let mut url = String::new();
+	let mut chars = text.char_indices().skip(1);
+	while let Some((at, c)) = chars.next() {
+		match c {
+			'>' => return Some((url, at + 1)),
+			'<' | '\n' => return None,
+			'\\' if text[at + 1..].starts_with(|next: char| next.is_ascii_punctuation()) => url.push(chars.next()?.1),
+			_ => url.push(c),
+		}
+	}
+	None
+}
+
+/// A destination without spaces at the start of `text`, its parentheses in pairs: escapes read, and how long it is.
+fn bare_destination(text: &str) -> Option<(String, usize)> {
+	let mut url = String::new();
+	let mut depth = 0usize;
+	let mut chars = text.char_indices().peekable();
+	while let Some(&(at, c)) = chars.peek() {
+		match c {
+			c if c.is_whitespace() || c.is_control() => return (depth == 0).then_some((url, at)),
+			'(' => depth += 1,
+			')' if depth == 0 => return Some((url, at)),
+			')' => depth -= 1,
+			'\\' if text[at + 1..].starts_with(|next: char| next.is_ascii_punctuation()) => {
+				chars.next();
+				url.push(chars.next()?.1);
+				continue;
+			}
+			_ => {}
+		}
+		url.push(c);
+		chars.next();
+	}
+	None
+}
+
+/// A link's title at the start of `text` (`"…"`, `'…'` or `(…)`): how long it is.
+fn title_end(text: &str) -> Option<usize> {
+	let close = match text.chars().next()? {
+		'"' => '"',
+		'\'' => '\'',
+		'(' => ')',
+		_ => return None,
+	};
+	let mut chars = text.char_indices().skip(1);
+	while let Some((at, c)) = chars.next() {
+		if c == '\\' {
+			chars.next();
+		} else if c == close {
+			return Some(at + 1);
+		}
+	}
+	None
 }
 
 /// Addresses written as they are, in a run without links.
@@ -651,6 +898,26 @@ mod tests {
 		assert_eq!(shown(&inline(&rows[1][1])), vec!["$0 < p < 1$=m[0 < p < 1]", " and ", "$q > 0$=m[q > 0]"]);
 	}
 
+	/// The cases `pi-utils/math-delimiters` runs over too: the apps' core and omp's terminal find the same formulas.
+	#[test]
+	fn finds_the_formulas_omps_terminal_finds() {
+		let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../packages/utils/test/fixtures/math-spans.json")).expect("the cases");
+		for case in cases {
+			let source = case["source"].as_str().expect("a source");
+			let wanted: Vec<(String, String)> = serde_json::from_value(case["spans"].clone()).expect("spans");
+			let (mut spans, mut found, mut at) = (Spans::new(source), Vec::new(), 0);
+			while at < source.len() {
+				if let Some((mark, body, stop)) = spans.span(at, source.len()) {
+					found.push((mark.opener().to_owned(), body.to_owned()));
+					at = stop;
+				} else {
+					at += escape_at(&source[at..]).unwrap_or_else(|| source[at..].chars().next().map_or(1, char::len_utf8));
+				}
+			}
+			assert_eq!(found, wanted, "{source}");
+		}
+	}
+
 	#[test]
 	fn what_only_looks_like_a_formula_stays_text() {
 		// Money, a shell's variable, an escaped mark, code.
@@ -663,6 +930,47 @@ mod tests {
 		assert_eq!(shown(&inline("so $E = mc^")), vec!["so $E = mc^"]);
 		assert_eq!(blocks("The gate:\n$$\n\\gamma_k = \\sigma"), vec![Paragraph("The gate:\n$$\n\\gamma_k = \\sigma".into())]);
 		assert_eq!(blocks("The gate:\n$$\n\\gamma_k = \\sigma\n$$"), vec![Paragraph("The gate:".into()), Math { tex: "\\gamma_k = \\sigma".into(), source: "$$\n\\gamma_k = \\sigma\n$$".into() }]);
+	}
+
+	#[test]
+	fn links_are_read_as_commonmark_reads_them() {
+		// Parentheses in pairs, a destination with spaces in `<…>`, titles.
+		assert_eq!(shown(&inline("see [Function](https://en.wikipedia.org/wiki/Function_(mathematics)) now")), vec![
+			"see ",
+			"Function=@https://en.wikipedia.org/wiki/Function_(mathematics)",
+			" now"
+		]);
+		assert_eq!(shown(&inline("[Report](</tmp/My Report.pdf>), [a](src/a.rs \"the file\")")), vec!["Report=#/tmp/My Report.pdf", ", ", "a=#src/a.rs"]);
+		assert_eq!(shown(&inline("[docs](https://x.org/a 'The docs') and [b](<https://x.org/b> (B))")), vec!["docs=@https://x.org/a", " and ", "b=@https://x.org/b"]);
+		assert_eq!(shown(&inline("[a \\] b](https://x.org/(c)) and [not](a link")), vec!["a ] b=@https://x.org/(c)", " and [not](a link"]);
+		// A formula in a link's words leads where they lead.
+		assert_eq!(shown(&inline("[\\(x\\)](https://example.org/) and [$y$](src/a.rs)")), vec![
+			"\\(x\\)=@https://example.org/m[x]",
+			" and ",
+			"$y$=#src/a.rsm[y]"
+		]);
+		assert_eq!(blocks("![the chart](<charts/loss (week).png> \"Loss\")"), vec![Picture { path: "charts/loss (week).png".into(), text: "the chart".into() }]);
+	}
+
+	#[test]
+	fn a_shell_a_fence_and_a_table_keep_their_dollars_and_bars() {
+		// A shell's variables and paths.
+		assert_eq!(shown(&inline("Open $HOME/$USER/config, or $PATH:$HOME and $OUT/result_$N.csv")), vec!["Open $HOME/$USER/config, or $PATH:$HOME and $OUT/result_$N.csv"]);
+		assert_eq!(shown(&inline("the $n$th and $x_i$s")), vec!["the ", "$n$=m[n]", "th and ", "$x_i$=m[x_i]", "s"]);
+		// A `$$` left open in a reply being written does not reach into a fence, where `$$` is a shell's own number.
+		assert_eq!(blocks("$$\nnot closed yet\n```sh\necho $$\n```"), vec![
+			Paragraph("$$\nnot closed yet".into()),
+			Code { language: "sh".into(), code: "echo $$".into(), is_nested: false },
+		]);
+		// A bar in a formula is TeX; `\|` elsewhere is a bar in a cell.
+		let Table { rows, .. } = &blocks("| a | b | c |\n|---|---|---|\n| $P(A|B)$ | $\\|x\\|$ | a \\| b |")[0] else { unreachable!() };
+		assert_eq!(rows[1], vec!["$P(A|B)$", "$\\|x\\|$", "a | b"]);
+		// A line of prices is read once, not once for each of its dollars.
+		let prices = "$5,".repeat(100_000);
+		let start = std::time::Instant::now();
+		assert_eq!(shown(&inline(&prices)), vec![prices.clone()]);
+		assert_eq!(blocks(&format!("<br>{prices}")).len(), 1);
+		assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
 	}
 
 	#[test]
@@ -704,11 +1012,16 @@ mod tests {
 	fn sets_emphasis_code_and_links_within_a_line() {
 		assert_eq!(shown(&inline("a **bold *both*** and `co*de` x")), vec!["a ", "bold =b", "both=bi", " and ", "co*de=c", " x"]);
 		assert_eq!(shown(&inline("snake_case_name and _it_")), vec!["snake_case_name and ", "it=i"]);
-		assert_eq!(shown(&inline("see [docs](https://x.org/a) or [file](src/a.ts)")), vec!["see ", "docs=@https://x.org/a", " or ", "file=c#src/a.ts"]);
+		assert_eq!(shown(&inline("see [docs](https://x.org/a) or [file](src/a.ts)")), vec!["see ", "docs=@https://x.org/a", " or ", "file=#src/a.ts"]);
 		// Code written as a file's name opens it; code of a program does not.
 		assert_eq!(shown(&inline("in `src/a.ts:3`, not `x.map`")), vec!["in ", "src/a.ts:3=c#src/a.ts:3?", ", not ", "x.map=c"]);
 		assert_eq!(shown(&inline("at https://x.org/a_(b). Done")), vec!["at ", "https://x.org/a_(b)=@https://x.org/a_(b)", ". Done"]);
 		assert_eq!(shown(&inline("2 * 3 * 4 and **open")), vec!["2 * 3 * 4 and **open"]);
 		assert_eq!(shown(&inline("~~gone~~ \\*kept\\*")), vec!["gone=s", " *kept*"]);
+		// As CommonMark reads them: code closes at a run of exactly as many backticks, and a `*` after a word and before
+		// a mark opens nothing.
+		assert_eq!(shown(&inline("a ``` mark and `` x")), vec!["a ``` mark and `` x"]);
+		assert_eq!(shown(&inline("in-band ` ```thinking ` fences")), vec!["in-band ", "```thinking=c", " fences"]);
+		assert_eq!(shown(&inline("models glm-4.5*, glm-4.7*, and *this*")), vec!["models glm-4.5*, glm-4.7*, and ", "this=i"]);
 	}
 }

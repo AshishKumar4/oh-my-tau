@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Marked, type Token } from "../src/marked";
 import {
 	MathBlockScan,
+	MathSpans,
 	mathBlockAt,
 	mathBlockCloserIndex,
 	mathBlockMayCloseAt,
@@ -10,6 +11,7 @@ import {
 	mathSpanInContext,
 	mathStartIndex,
 } from "../src/math-delimiters";
+import sharedCases from "./fixtures/math-spans.json" with { type: "json" };
 
 describe("math span grammar", () => {
 	test("reports opener, display mode, body and end offset for each delimiter form", () => {
@@ -89,6 +91,30 @@ describe("math span grammar", () => {
 		// The hint is deliberately escape-blind; `mathSpanAt` decides.
 		expect(mathStartIndex("cost \\$20")).toBe(6);
 	});
+});
+
+// `crates/core/src/markdown.rs` reads the same file: the apps' core and omp's terminal find the same formulas.
+describe("the formulas the apps' core finds as well", () => {
+	/** The spans of `source` read from its start, an escaped mark taken as the escape it is. */
+	const spansOf = (source: string): string[][] => {
+		const found: string[][] = [];
+		const spans = new MathSpans(source);
+		for (let at = 0; at < source.length;) {
+			const span = spans.spanAt(at);
+			if (span) {
+				found.push([span.opener, span.body]);
+				at = span.end;
+				continue;
+			}
+			at += source[at] === "\\" && /[!-/:-@[-`{-~]/.test(source[at + 1] ?? "") ? 2 : 1;
+		}
+		return found;
+	};
+	for (const { source, spans } of sharedCases) {
+		test(JSON.stringify(source), () => {
+			expect(spansOf(source)).toEqual(spans);
+		});
+	}
 });
 
 describe("math block grammar", () => {

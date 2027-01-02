@@ -73,15 +73,8 @@ const FILE_LINK: &str = "omoi-file:";
 pub fn inline_words(text: &str) -> (String, Vec<Placed>) {
 	let (mut out, mut formulas, mut length) = (String::new(), Vec::new(), 0);
 	for run in inline(text) {
-		let drawing = run.style.math.as_ref().and_then(|formula| drawing(&formula.tex, false));
 		let at = length;
 		length += run.text.len();
-		if let Some(drawing) = drawing {
-			let (Ok(at), Ok(length)) = (u32::try_from(at), u32::try_from(run.text.len())) else { continue };
-			formulas.push(Placed { at, length, drawing });
-			out.push_str(&escape(&run.text));
-			continue;
-		}
 		let mut open = String::new();
 		let mut close = String::new();
 		let style = &run.style;
@@ -94,7 +87,15 @@ pub fn inline_words(text: &str) -> (String, Vec<Placed>) {
 			open.push_str(&format!("<a href=\"{}\">", escape(&format!("{FILE_LINK}{how}:{first}:{last}:{}", file.target.path))));
 			close.insert_str(0, "</a>");
 		}
-		if style.code || style.math.is_some() {
+		// Drawn over the room its source keeps, in a link's words leading where they lead.
+		let drawing = style.math.as_ref().and_then(|formula| drawing(&formula.tex, false));
+		if let (Some(drawing), Ok(at), Ok(length)) = (drawing, u32::try_from(at), u32::try_from(run.text.len())) {
+			formulas.push(Placed { at, length, drawing });
+			out.push_str(&format!("{open}{}{close}", escape(&run.text)));
+			continue;
+		}
+		// The words of a link to a file read as code, as a file's name written as code does.
+		if style.code || style.math.is_some() || style.file.as_ref().is_some_and(|file| file.is_link) {
 			open.push_str(&format!("<span font_family=\"monospace\" size=\"92%\" foreground=\"{}\">", color(Tint::Green)));
 			close.insert_str(0, "</span>");
 		} else if style.strong || style.emphasis {

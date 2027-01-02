@@ -131,12 +131,13 @@ const DROPPED_TAGS: [&str; 11] = ["details", "summary", "sub", "sup", "kbd", "di
 
 fn strip_tags(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
+	let mut spans = crate::markdown::Spans::new(text);
 	let mut at = 0;
 	while at < text.len() {
 		let rest = &text[at..];
 		// A formula as a whole, or a mark escaped by its backslash.
 		let escaped = || rest.strip_prefix('\\').and_then(|after| after.chars().next()).map(|next| 1 + next.len_utf8());
-		let kept = crate::markdown::formula_at(rest).map(|(_, length)| length).or_else(escaped);
+		let kept = spans.at(at, text.len()).map(|(_, stop)| stop - at).or_else(escaped);
 		if let Some(length) = kept {
 			out.push_str(&rest[..length]);
 			at += length;
