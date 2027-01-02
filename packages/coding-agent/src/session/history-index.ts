@@ -2,17 +2,18 @@
  * A long session's history as a cold load holds it, read without parsing its payloads.
  *
  * Each line of a session file becomes its skeleton: the line's JSON with every payload value that may stay on disk
- * (`coldKeysFor`) written as `null`, found by walking the line's structure instead of parsing it. A cold load builds
- * each entry from its skeleton and leaves the payload to `cold-history.ts`, which reads the line back on first touch.
+ * (`coldKeysFor`) written as `null`. A walk of the line finds those values, checks them by JSON's grammar, and the rest
+ * of the line is checked by parsing the skeleton; a line the walk does not take leaves the whole file to the full
+ * loader. A cold load builds each entry from its skeleton and leaves the payload to `cold-history.ts`, which reads the
+ * line back on first touch.
  *
- * The skeletons of a file are kept in its history index, a cache under the session's artifacts directory: a later
- * load reads them from there and walks only the lines added since. The session file stays the one source of truth.
- * The index names the file it was made from (device, inode, size and time, where its entries start) and is trusted
- * only while it still matches it: the file is the same one, grown since or untouched, the index's lines follow one
- * another within the size it had, and lines re-read at sampled places, the first and the last among them, still have
- * the skeletons it holds. The rest of the file is walked as new. It is written
- * whole under another name and renamed into place, so a reader never meets half of one, and a program that does not
- * know it, or knows another version of it (`v` in its name), reads and writes the session file as ever.
+ * The walk is what a long file costs. Its history index, a cache under the session's artifacts directory, spares it:
+ * for each line, where it is, where the payloads the walk found in it are, and a digest of the line's bytes together
+ * with that record. A later load still reads every line of the session file, the one source of truth, and takes a
+ * line's record only when the digest proves the line is byte for byte the one the walk read, and the record the one it
+ * wrote; any other line is walked. The index holds nothing the session file does not prove, no text of it. It is
+ * written under a name of its writer's own and renamed into place, so a reader never meets half of one, and a program
+ * that does not know it, or knows another version of it (`v` in its name), reads and writes the session file as ever.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -46,31 +47,44 @@ const READ_CHUNK_BYTES = 16 * 1024 * 1024;
 const PREFIX_CHUNK_BYTES = 64 * 1024;
 /** A smaller file loads whole: reading its payloads costs less than any walk saves. */
 const COLD_LOAD_MIN_BYTES = 8 * 1024 * 1024;
-/** Lines walked past the index that make a load write it again, with them. */
+/** Lines walked, not proven by the index, that make a load write it again. */
 const INDEX_REFRESH_BYTES = 4 * 1024 * 1024;
-/** The format of the index; a reader of another one leaves it to its own writer. */
-const INDEX_VERSION = 1;
+/**
+ * The format of the index; a reader of another one leaves it to its own writer. 2: records without text, each
+ * proven by the line it describes.
+ */
+const INDEX_VERSION = 2;
 const INDEX_FILE = `history.v${INDEX_VERSION}.idx`;
-/** Lines of the index re-read from the session file, besides its first and last, before it is trusted. */
-const SAMPLED_LINES = 6;
+/** An index, of any version, and a write of one in progress: `history.v2.idx`, `history.v2.idx.<writer>.tmp`. */
+const INDEX_FILE_PATTERN = /^history\.v\d+\.idx(?:\..+\.tmp)?$/;
+const TEMPORARY_PATTERN = /^history\.v\d+\.idx\..+\.tmp$/;
 /** A temporary index older than this was left by a writer that did not finish. */
-const STALE_WRITE_MS = 60_000;
+const STALE_WRITE_MS = 60 * 60_000;
 /** How many records a write hands to the file between turns of the event loop. */
-const WRITE_SLICE_RECORDS = 4_096;
+const WRITE_SLICE_RECORDS = 8_192;
+/** The payload keys a record may name. */
+const COLD_KEYS: ReadonlySet<string> = new Set(["content", "details", "providerPayload", "data"]);
 
-/** One line of a session file, as a cold load reads it. */
-export interface LineSkeleton {
+/** Where the payloads of a line left on disk are: key, start and end within the line, in the order of the line. */
+type ColdCuts = [key: string, start: number, end: number][];
+
+/** What the index keeps of one line. */
+interface IndexRecord {
 	/** Where the line starts in the file, and its length without the newline. */
 	offset: number;
 	length: number;
-	/** The line's JSON with each payload value in {@link cold} written as `null`; the line itself when none is. */
+	/** {@link recordDigest} of the line and the rest of this record. */
+	digest: string;
+	/** Undefined for a line read whole. */
+	cold: ColdCuts | undefined;
+}
+
+/** A line read as its skeleton, and the record of it an index keeps. */
+interface ReadLine {
+	record: IndexRecord;
+	/** The line's JSON with each payload value in `record.cold` written as `null`; the line itself when none is. */
 	text: string;
-	/** {@link text} parsed. */
 	entry: SessionEntry;
-	/** The payload keys written as `null`, of the message for a message entry; undefined when the entry stays warm. */
-	cold: readonly string[] | undefined;
-	/** `Bun.hash` of {@link text}: what the line's skeleton was, for telling whether an entry still is its line. */
-	fingerprint: string;
 }
 
 /** Bounds of the members of one JSON object: key start and end inside its quotes, value start and end. */
@@ -96,7 +110,7 @@ class Members {
 		this.count++;
 	}
 
-	/** The member whose key is `key`, or -1. Keys this reads are ASCII and never escaped. */
+	/** The member whose key is `key`, or -1; only for keys {@link plainKeys} vouched for. */
 	find(source: Buffer, key: string): number {
 		for (let member = 0; member < this.count; member++) {
 			const start = this.bounds[member * 4]!;
@@ -111,6 +125,21 @@ class Members {
 			if (same) return member;
 		}
 		return -1;
+	}
+
+	/** Whether every key is spelled without escapes and none is given twice: then {@link find} finds what JSON reads. */
+	plainKeys(source: Buffer): boolean {
+		for (let member = 0; member < this.count; member++) {
+			const start = this.bounds[member * 4]!;
+			const end = this.bounds[member * 4 + 1]!;
+			if (source.subarray(start, end).includes(BACKSLASH)) return false;
+			for (let other = 0; other < member; other++) {
+				const otherStart = this.bounds[other * 4]!;
+				if (this.bounds[other * 4 + 1]! - otherStart !== end - start) continue;
+				if (source.compare(source, otherStart, otherStart + end - start, start, end) === 0) return false;
+			}
+		}
+		return true;
 	}
 
 	valueStart(member: number): number {
@@ -366,18 +395,33 @@ function mayHoldCheckpointState(
 	if (toolName === "checkpoint" || toolName === "rewind") return true;
 	if (toolName !== "bash") return false;
 	const details = messageMembers.find(source, "details");
-	return (
-		details !== -1 &&
-		source.subarray(messageMembers.valueStart(details), messageMembers.valueEnd(details)).includes('"toolCommands"')
-	);
+	// Any backslash may spell the key escaped: the parse decides then.
+	if (details === -1) return false;
+	const bytes = source.subarray(messageMembers.valueStart(details), messageMembers.valueEnd(details));
+	return bytes.includes('"toolCommands"') || bytes.includes(BACKSLASH);
+}
+
+/** The line `source[start, end)` read whole: its text, parsed; undefined for one no entry of a session. */
+function wholeLine(source: Buffer, start: number, end: number, offset: number): ReadLine | undefined {
+	const text = source.toString("utf8", start, end);
+	const entry = parseEntry(text);
+	const type: string | undefined = entry?.type;
+	if (!entry || type === "session" || type === "title") return undefined;
+	return {
+		record: { offset, length: end - start, digest: recordDigest(source, start, end, undefined), cold: undefined },
+		text,
+		entry,
+	};
 }
 
 /**
- * The skeleton of the line `source[start, end)` at file offset `offset`; undefined when the line is not one JSON
- * object of an entry, which only the full loader reads as the session does.
+ * The line `source[start, end)` at file offset `offset` walked into its skeleton; undefined when the line is not one
+ * JSON object of an entry as `JSON.parse` takes it, which only the full loader reads as the session does.
  */
-export function lineSkeleton(source: Buffer, start: number, end: number, offset: number): LineSkeleton | undefined {
+function walkLine(source: Buffer, start: number, end: number, offset: number): ReadLine | undefined {
 	if (!readObject(source, start, end, entryMembers, true)) return undefined;
+	// Keys spelled with escapes or given twice are found by the parser as the loader finds them: the line is read whole.
+	if (!entryMembers.plainKeys(source)) return wholeLine(source, start, end, offset);
 	const type = entryMembers.plainString(source, entryMembers.find(source, "type"));
 	if (type === undefined || type === "session" || type === "title") return undefined;
 	let holder = entryMembers;
@@ -386,9 +430,10 @@ export function lineSkeleton(source: Buffer, start: number, end: number, offset:
 	let pruned = false;
 	if (type === "message") {
 		const message = entryMembers.find(source, "message");
-		if (message === -1) return undefined;
+		if (message === -1) return wholeLine(source, start, end, offset);
 		if (!readObject(source, entryMembers.valueStart(message), entryMembers.valueEnd(message), messageMembers, false))
 			return undefined;
+		if (!messageMembers.plainKeys(source)) return wholeLine(source, start, end, offset);
 		holder = messageMembers;
 		role = messageMembers.plainString(source, messageMembers.find(source, "role"));
 		toolName = messageMembers.plainString(source, messageMembers.find(source, "toolName"));
@@ -396,47 +441,55 @@ export function lineSkeleton(source: Buffer, start: number, end: number, offset:
 	}
 	const customType =
 		type === "custom_message" ? entryMembers.plainString(source, entryMembers.find(source, "customType")) : undefined;
-	const keys = coldKeysFor(type, role, toolName, pruned);
-	const cold: string[] = [];
-	const cuts: number[] = [];
-	if (keys) {
-		for (const key of keys) {
-			const member = holder.find(source, key);
-			if (member === -1) continue;
-			cold.push(key);
-			cuts.push(holder.valueStart(member), holder.valueEnd(member));
-		}
+	const cuts: { key: string; start: number; end: number }[] = [];
+	for (const key of coldKeysFor(type, role, toolName, pruned) ?? []) {
+		const member = holder.find(source, key);
+		if (member !== -1) cuts.push({ key, start: holder.valueStart(member), end: holder.valueEnd(member) });
 	}
+	if (cuts.length === 0) return wholeLine(source, start, end, offset);
 	// What stays on disk is read back on first touch: it must be JSON as the full load would have read it, or the
 	// line is one the cold load leaves to that load. The rest of the line is checked by parsing its skeleton.
-	for (let cut = 0; cut < cuts.length; cut += 2)
-		if (!isJsonValue(source, cuts[cut]!, cuts[cut + 1]!)) return undefined;
-	const length = end - start;
-	if (cold.length > 0 && mayHoldCheckpointState(source, type, role, toolName, customType)) {
-		const text = source.toString("utf8", start, end);
-		const entry = parseEntry(text);
-		if (!entry) return undefined;
-		if (holdsCheckpointState(entry))
-			return { offset, length, text, entry, cold: undefined, fingerprint: fingerprintOf(text) };
+	for (const cut of cuts) if (!isJsonValue(source, cut.start, cut.end)) return undefined;
+	if (mayHoldCheckpointState(source, type, role, toolName, customType)) {
+		const whole = wholeLine(source, start, end, offset);
+		if (!whole || holdsCheckpointState(whole.entry)) return whole;
 	}
-	let text: string;
-	if (cold.length === 0) {
-		text = source.toString("utf8", start, end);
-	} else {
-		// Payload values come in the order of the keys asked for, not of the line.
-		const order = cold.map((_, index) => index).sort((a, b) => cuts[a * 2]! - cuts[b * 2]!);
-		const parts: string[] = [];
-		let from = start;
-		for (const index of order) {
-			parts.push(source.toString("utf8", from, cuts[index * 2]!), "null");
-			from = cuts[index * 2 + 1]!;
-		}
-		parts.push(source.toString("utf8", from, end));
-		text = parts.join("");
-	}
+	cuts.sort((a, b) => a.start - b.start);
+	const cold: ColdCuts = cuts.map(cut => [cut.key, cut.start - start, cut.end - start]);
+	const text = skeletonText(source, start, end, cold);
 	const entry = parseEntry(text);
 	if (!entry) return undefined;
-	return { offset, length, text, entry, cold: cold.length === 0 ? undefined : cold, fingerprint: fingerprintOf(text) };
+	return {
+		record: { offset, length: end - start, digest: recordDigest(source, start, end, cold), cold },
+		text,
+		entry,
+	};
+}
+
+/** The skeleton of the line `source[start, end)`: each payload `cold` places in it written as `null`. */
+function skeletonText(source: Buffer, start: number, end: number, cold: ColdCuts): string {
+	const parts: string[] = [];
+	let from = start;
+	for (const [, cutStart, cutEnd] of cold) {
+		parts.push(source.toString("utf8", from, start + cutStart), "null");
+		from = start + cutEnd;
+	}
+	parts.push(source.toString("utf8", from, end));
+	return parts.join("");
+}
+
+/** A digest of the line `source[start, end)` and of the record of it that places `cold` in it. */
+function recordDigest(source: Buffer, start: number, end: number, cold: ColdCuts | undefined): string {
+	const shape = Bun.hash(JSON.stringify([end - start, cold ?? null]));
+	return Bun.hash(source.subarray(start, end), shape).toString(36);
+}
+
+/** The line `source[start, end)` as `record` reads it, when its digest proves the line and the record; else undefined. */
+function provenLine(source: Buffer, start: number, end: number, record: IndexRecord): ReadLine | undefined {
+	if (recordDigest(source, start, end, record.cold) !== record.digest) return undefined;
+	const text = record.cold ? skeletonText(source, start, end, record.cold) : source.toString("utf8", start, end);
+	const entry = parseEntry(text);
+	return entry && { record, text, entry };
 }
 
 /** Read `fd` from `from` to `to` in chunks and hand each complete line to `visit`; false when the last one has no end. */
@@ -503,203 +556,156 @@ export function readFilePrefix(
 	return { titleLine: first.text, headerLine: second.text, bodyStart: second.end };
 }
 
-/**
- * Skeletons of every line of `fd` from `from` to `to`, in file order; undefined when a line is none the cold load
- * reads (blank, malformed, a second header) or the last has no newline: the full loader reads such a file.
- */
-export function scanLines(fd: number, from: number, to: number): LineSkeleton[] | undefined {
-	const lines: LineSkeleton[] = [];
-	const ended = readLines(fd, from, to, (source, start, end, offset) => {
-		const line = lineSkeleton(source, start, end, offset);
-		if (!line) return false;
-		lines.push(line);
-		return true;
-	});
-	return ended === "done" ? lines : undefined;
-}
-
 /** Where the history index of the session file `sessionFile` is kept; undefined for a file without artifacts. */
 export function historyIndexPath(sessionFile: string): string | undefined {
 	if (!sessionFile.endsWith(".jsonl")) return undefined;
 	return path.join(sessionFile.slice(0, -".jsonl".length), INDEX_FILE);
 }
 
-/** The first line of an index: the session file it describes, as it was when the index was written. */
-interface IndexHeader {
-	v: number;
-	session: string;
-	dev: number;
-	ino: number;
-	size: number;
-	mtimeMs: number;
-	/** Where the file's first entry starts. */
-	start: number;
+/**
+ * Whether the file named `name` in a session's artifacts is a history index, or a write of one: a cache of the
+ * session file it sits beside, which no copy of the artifacts (a fork, a pack) takes along.
+ */
+export function isHistoryIndexFile(name: string): boolean {
+	return INDEX_FILE_PATTERN.test(name);
 }
 
-/** A record of the index: a line's offset, length, fingerprint, cold keys, and skeleton. */
-type IndexRecord = [number, number, string, string[] | null, SessionEntry];
+/** Remove every history index, and write of one, from the artifacts tree `directory`. */
+export async function removeHistoryIndexes(directory: string): Promise<void> {
+	let names: string[];
+	try {
+		names = await fs.promises.readdir(directory, { recursive: true });
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error)) return;
+		throw error;
+	}
+	for (const name of names) {
+		if (isHistoryIndexFile(path.basename(name))) await fs.promises.rm(path.join(directory, name), { force: true });
+	}
+}
 
-/** What of a session file a valid index describes. */
-export interface IndexedHistory {
-	/** Skeletons of the lines from the file's first entry on, as parsed from the index. */
-	records: IndexRecord[];
-	/** Where the first line the index does not describe starts. */
-	end: number;
-	/** Bytes of the index from its second line on: its records as written, for a write that adds to them. */
-	recordBytes: Uint8Array;
+/** A record as the index writes it: offset, length, digest, and the payload places or null. */
+function recordLine(record: IndexRecord): string {
+	return `${JSON.stringify([record.offset, record.length, record.digest, record.cold ?? null])}\n`;
+}
+
+function isCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** `value` as a record of a line, when it has a record's shape; undefined for anything else. */
+function recordOf(value: unknown): IndexRecord | undefined {
+	if (!Array.isArray(value) || value.length !== 4) return undefined;
+	const [offset, length, digest, cold] = value;
+	if (!isCount(offset) || !isCount(length) || typeof digest !== "string") return undefined;
+	if (cold === null) return { offset, length, digest, cold: undefined };
+	if (!Array.isArray(cold) || cold.length === 0) return undefined;
+	let after = 0;
+	for (const cut of cold) {
+		if (!Array.isArray(cut) || cut.length !== 3) return undefined;
+		const [key, start, end] = cut;
+		if (typeof key !== "string" || !COLD_KEYS.has(key) || !isCount(start) || !isCount(end)) return undefined;
+		if (start < after || end <= start || end > length) return undefined;
+		after = end;
+	}
+	return { offset, length, digest, cold };
 }
 
 /**
- * The index of the session file open as `fd` (`stat` of it, header id `sessionId`, entries from `bodyStart`) when it
- * still describes it; undefined when there is none or it does not.
+ * The records of the index at `indexPath` for the session `sessionId`, in file order; none when there is no index,
+ * it is of another session or version, or anything of it is not as an index writes it. Reading it never fails a
+ * load: whatever the index is, every line it describes is proven by the session file before it is taken.
  */
-export async function readHistoryIndex(
-	indexPath: string,
-	fd: number,
-	stat: fs.Stats,
-	sessionId: string,
-	bodyStart: number,
-): Promise<IndexedHistory | undefined> {
+async function readIndexRecords(indexPath: string, sessionId: string): Promise<IndexRecord[]> {
 	let bytes: Uint8Array;
 	try {
 		bytes = await Bun.file(indexPath).bytes();
 	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
+		if (!isEnoent(error) && !isEnotdir(error))
+			logger.warn("Could not read a session's history index", { path: indexPath, error: String(error) });
+		return [];
 	}
-	const headerEnd = bytes.indexOf(NEWLINE);
-	if (headerEnd === -1) return undefined;
-	let header: IndexHeader;
-	let records: IndexRecord[];
 	try {
-		header = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, headerEnd).toString("utf8"));
-		records = Bun.JSONL.parse(bytes.subarray(headerEnd + 1)) as IndexRecord[];
+		const values = Bun.JSONL.parse(bytes);
+		const header: unknown = values[0];
+		if (typeof header !== "object" || header === null || Reflect.get(header, "v") !== INDEX_VERSION) return [];
+		if (Reflect.get(header, "session") !== sessionId) return [];
+		const records: IndexRecord[] = [];
+		for (let index = 1; index < values.length; index++) {
+			const record = recordOf(values[index]);
+			if (!record || (records.length > 0 && record.offset <= records.at(-1)!.offset)) return [];
+			records.push(record);
+		}
+		return records;
 	} catch {
-		return undefined;
+		return [];
 	}
-	if (
-		header.v !== INDEX_VERSION ||
-		header.session !== sessionId ||
-		header.dev !== stat.dev ||
-		header.ino !== stat.ino ||
-		header.start !== bodyStart ||
-		stat.size < header.size ||
-		// The same size at another time is a file changed in place, not one that grew.
-		(stat.size === header.size && stat.mtimeMs !== header.mtimeMs)
-	)
-		return undefined;
-	// The lines follow one another from the first entry on, each within the file as it was indexed.
-	let expected = bodyStart;
-	for (const record of records) {
-		if (!Array.isArray(record) || record[0] !== expected || typeof record[1] !== "number") return undefined;
-		expected = record[0] + record[1] + 1;
-	}
-	if (expected > header.size) return undefined;
-	const sampled = new Set([0, records.length - 1]);
-	for (let sample = 1; sample <= SAMPLED_LINES; sample++)
-		sampled.add(Math.floor((records.length * sample) / (SAMPLED_LINES + 1)));
-	for (const index of sampled) {
-		const record = records[index];
-		if (record && !lineStillIs(fd, record)) return undefined;
-	}
-	return { records, end: expected, recordBytes: bytes.subarray(headerEnd + 1) };
 }
 
-/** Whether the file still holds the line `record` describes, newline included. */
-function lineStillIs(fd: number, record: IndexRecord): boolean {
-	const [offset, length, fingerprint] = record;
-	const bytes = Buffer.allocUnsafe(length + 1);
-	if (fs.readSync(fd, bytes, 0, length + 1, offset) !== length + 1 || bytes[length] !== NEWLINE) return false;
-	return lineSkeleton(bytes, 0, length, offset)?.fingerprint === fingerprint;
-}
-
-function recordLine(line: LineSkeleton): string {
-	return `[${line.offset},${line.length},"${line.fingerprint}",${line.cold ? JSON.stringify(line.cold) : "null"},${line.text}]\n`;
-}
-
-/** A write of the index that adds the lines a load walked to the records it read. */
+/** A write of the index with the records of every line a load read. */
 export class HistoryIndexWrite {
 	readonly #indexPath: string;
-	readonly #header: IndexHeader;
-	readonly #kept: Uint8Array | undefined;
-	#added: LineSkeleton[];
+	readonly #sessionId: string;
+	#records: IndexRecord[];
 
-	constructor(indexPath: string, header: IndexHeader, kept: Uint8Array | undefined, added: LineSkeleton[]) {
+	constructor(indexPath: string, sessionId: string, records: IndexRecord[]) {
 		this.#indexPath = indexPath;
-		this.#header = header;
-		this.#kept = kept;
-		this.#added = added;
-	}
-
-	/** Bytes of the session file the write adds to the index. */
-	get addedBytes(): number {
-		const last = this.#added.at(-1);
-		return last ? last.offset + last.length + 1 - this.#added[0]!.offset : 0;
+		this.#sessionId = sessionId;
+		this.#records = records;
 	}
 
 	/**
-	 * Write the index under a temporary name, in slices that leave the event loop to others, and rename it into
-	 * place. Another writer at it leaves this one out: either index describes the file.
+	 * Write the index under a name of this writer's own, in slices that leave the event loop to others, and rename
+	 * it into place: of two writers, the last to rename wins, and either index describes the file. Never fails: an
+	 * index that is not written is one the next load does without.
 	 */
 	async write(): Promise<void> {
-		const added = this.#added;
-		this.#added = [];
-		// An index of a file deleted, moved away or replaced since would describe none.
-		const sessionFile = `${path.dirname(this.#indexPath)}.jsonl`;
-		const stat = await fs.promises.stat(sessionFile).catch(() => undefined);
-		if (stat?.ino !== this.#header.ino || stat.dev !== this.#header.dev) return;
-		const temporary = `${this.#indexPath}.tmp`;
-		if (!(await claimTemporary(temporary))) return;
+		const records = this.#records;
+		this.#records = [];
+		const directory = path.dirname(this.#indexPath);
+		const temporary = `${this.#indexPath}.${process.pid}.${Bun.hash(`${Date.now()}:${Math.random()}`).toString(36)}.tmp`;
 		try {
-			const sink = Bun.file(temporary).writer();
-			sink.write(`${JSON.stringify(this.#header)}\n`);
-			if (this.#kept) sink.write(this.#kept);
-			for (let index = 0; index < added.length; index++) {
-				sink.write(recordLine(added[index]!));
-				if ((index + 1) % WRITE_SLICE_RECORDS === 0) {
-					await sink.flush();
-					await Bun.sleep(0);
+			// The artifacts of a session deleted or moved since are not made again for its index.
+			await fs.promises.stat(`${directory}.jsonl`);
+			await fs.promises.mkdir(directory).catch(error => {
+				if (!isEexist(error)) throw error;
+			});
+			await removeLeftovers(directory);
+			const handle = await fs.promises.open(temporary, "wx", 0o600);
+			try {
+				let chunk = `${JSON.stringify({ v: INDEX_VERSION, session: this.#sessionId })}\n`;
+				for (let index = 0; index < records.length; index++) {
+					chunk += recordLine(records[index]!);
+					if ((index + 1) % WRITE_SLICE_RECORDS === 0) {
+						await handle.write(chunk);
+						chunk = "";
+						await Bun.sleep(0);
+					}
 				}
+				await handle.write(chunk);
+			} finally {
+				await handle.close();
 			}
-			await sink.end();
 			await fs.promises.rename(temporary, this.#indexPath);
 		} catch (error) {
-			await fs.promises.rm(temporary, { force: true });
-			logger.warn("Could not write the session's history index", { path: this.#indexPath, error: String(error) });
+			await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
+			if (!isEnoent(error))
+				logger.warn("Could not write the session's history index", { path: this.#indexPath, error: String(error) });
 		}
 	}
 }
 
-/** Create `temporary` for this writer alone; one a writer left long ago is taken over. */
-async function claimTemporary(temporary: string): Promise<boolean> {
-	await fs.promises.mkdir(path.dirname(temporary)).catch(error => {
-		if (!isEexist(error)) throw error;
-	});
-	for (let attempt = 0; attempt < 2; attempt++) {
-		try {
-			await (await fs.promises.open(temporary, "wx")).close();
-			return true;
-		} catch (error) {
-			if (!isEexist(error)) throw error;
-			const stat = await fs.promises.stat(temporary).catch(() => undefined);
-			if (stat && Date.now() - stat.mtimeMs < STALE_WRITE_MS) return false;
-			await fs.promises.rm(temporary, { force: true });
+/** Remove from `directory` the indexes of other versions, and writes of one that their writers left long ago. */
+async function removeLeftovers(directory: string): Promise<void> {
+	for (const name of await fs.promises.readdir(directory)) {
+		if (!isHistoryIndexFile(name) || name === INDEX_FILE) continue;
+		const file = path.join(directory, name);
+		if (TEMPORARY_PATTERN.test(name)) {
+			const stat = await fs.promises.stat(file).catch(() => undefined);
+			if (!stat || Date.now() - stat.mtimeMs < STALE_WRITE_MS) continue;
 		}
+		await fs.promises.rm(file, { force: true });
 	}
-	return false;
-}
-
-/** The index header for the session file `stat`, id `sessionId`, entries from `bodyStart`. */
-export function indexHeaderFor(stat: fs.Stats, sessionId: string, bodyStart: number): IndexHeader {
-	return {
-		v: INDEX_VERSION,
-		session: sessionId,
-		dev: stat.dev,
-		ino: stat.ino,
-		size: stat.size,
-		mtimeMs: stat.mtimeMs,
-		start: bodyStart,
-	};
 }
 
 /** A session file read as the skeletons of its entries (see {@link ColdHistory.fromSkeletons}). */
@@ -711,14 +717,14 @@ export interface ColdLoad {
 	header: SessionHeader;
 	titleSlot: SessionTitleUpdate | undefined;
 	lines: SkeletonEntry[];
-	/** The write of the index that keeps what was walked past it; undefined when it keeps all already. */
+	/** The write of the index that keeps what was walked; undefined when the index proved it all already. */
 	indexWrite: HistoryIndexWrite | undefined;
 }
 
 /**
- * Read the session file `filePath` as the skeletons of its entries, from its history index as far as that still
- * describes it and by walking the rest. Undefined for a file a full load reads instead: a small one, one of an older
- * version, or one with a line the walk does not take for a whole entry.
+ * Read the session file `filePath` as the skeletons of its entries: each line as its index record proves it, or
+ * walked. Undefined for a file a full load reads instead: a small one, one of an older version, or one with a line
+ * the walk does not take for a whole entry.
  */
 export async function loadColdSession(filePath: string): Promise<ColdLoad | undefined> {
 	let fd: number;
@@ -743,7 +749,7 @@ async function readColdSession(filePath: string, fd: number): Promise<ColdLoad |
 	if (stat.size < COLD_LOAD_MIN_BYTES) return undefined;
 	const prefix = readFilePrefix(fd, stat.size, line => parseTitleSlotLine(line) !== undefined);
 	if (!prefix) return undefined;
-	let header: SessionHeader;
+	let header: SessionHeader | null;
 	try {
 		header = JSON.parse(prefix.headerLine);
 	} catch {
@@ -756,25 +762,39 @@ async function readColdSession(filePath: string, fd: number): Promise<ColdLoad |
 	applyTitleSlot(header, titleSlot);
 
 	const indexPath = historyIndexPath(filePath);
-	const indexed = indexPath ? await readHistoryIndex(indexPath, fd, stat, header.id, prefix.bodyStart) : undefined;
-	const walked = scanLines(fd, indexed?.end ?? prefix.bodyStart, stat.size);
-	if (!walked) return undefined;
+	const indexed = indexPath ? await readIndexRecords(indexPath, header.id) : [];
 	const lines: SkeletonEntry[] = [];
-	for (const [offset, length, fingerprint, cold, entry] of indexed?.records ?? [])
-		lines.push({ entry, offset, length, cold: cold ?? undefined, fingerprint });
-	for (const { entry, offset, length, cold, fingerprint } of walked)
-		lines.push({ entry, offset, length, cold, fingerprint });
-	// A file without ids is one the migrations index first.
-	if (lines.some(line => typeof line.entry.id !== "string" || line.entry.id.length === 0)) return undefined;
-	const walkedBytes = walked.length === 0 ? 0 : stat.size - walked[0]!.offset;
+	const records: IndexRecord[] = [];
+	let next = 0;
+	let walkedBytes = 0;
+	const ended = readLines(fd, prefix.bodyStart, stat.size, (source, start, end, offset) => {
+		while (next < indexed.length && indexed[next]!.offset < offset) next++;
+		const record = indexed[next];
+		let line =
+			record?.offset === offset && record.length === end - start
+				? provenLine(source, start, end, record)
+				: undefined;
+		if (!line) {
+			line = walkLine(source, start, end, offset);
+			if (!line) return false;
+			walkedBytes += end - start + 1;
+		}
+		// A file without ids is one the migrations index first.
+		if (typeof line.entry.id !== "string" || line.entry.id.length === 0) return false;
+		records.push(line.record);
+		lines.push({
+			entry: line.entry,
+			offset,
+			length: end - start,
+			cold: line.record.cold?.map(([key]) => key),
+			fingerprint: fingerprintOf(line.text),
+		});
+		return true;
+	});
+	if (ended !== "done") return undefined;
 	const indexWrite =
-		indexPath && (walkedBytes >= INDEX_REFRESH_BYTES || (!indexed && walked.length > 0))
-			? new HistoryIndexWrite(
-					indexPath,
-					indexHeaderFor(stat, header.id, prefix.bodyStart),
-					indexed?.recordBytes,
-					walked,
-				)
+		indexPath && (walkedBytes >= INDEX_REFRESH_BYTES || (indexed.length === 0 && records.length > 0))
+			? new HistoryIndexWrite(indexPath, header.id, records)
 			: undefined;
 	return { fd, stat, header, titleSlot, lines, indexWrite };
 }

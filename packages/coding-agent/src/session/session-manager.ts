@@ -137,7 +137,7 @@ import {
 	visitEntriesFromFile,
 } from "./session-loader";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
-import { type ColdLoad, type HistoryIndexWrite, loadColdSession } from "./history-index";
+import { type ColdLoad, type HistoryIndexWrite, isHistoryIndexFile, loadColdSession } from "./history-index";
 import { applyMarks, marksToCarry } from "./entry-marks";
 import {
 	computeDefaultSessionDir,
@@ -267,10 +267,12 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
 			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+			// A history index describes its own session file: no copy takes it along.
 			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				filter: source => !isHistoryIndexFile(path.basename(source)),
 			});
 		}
 	} catch (error) {
@@ -1998,10 +2000,13 @@ export class SessionManager {
 		return bytes;
 	}
 
-	/** What of the active branch the model reads: from where its latest compaction keeps it, past what its reader holds. */
+	/**
+	 * What of the active branch the model reads: from where its context starts (the latest compaction keeps it, after
+	 * the latest `/clear`), past what its reader holds.
+	 */
 	#hotHistory(): Set<SessionEntry> {
 		const branch = this.#index.branchView();
-		let start = this.#compactionStart(branch);
+		let start = this.#contextStart(branch);
 		const held = this.#readerHeldThrough;
 		if (held !== undefined) start = Math.max(start, branch.findLastIndex(entry => entry.id === held) + 1);
 		return new Set(branch.slice(start));
@@ -3117,9 +3122,8 @@ export class SessionManager {
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
 		if (coldLoad) {
-			// What the model reads is read now, as a full load holds it; the rest stays on disk until asked for.
+			// Payloads are read when asked for: what the model reads, once its reader's range is known.
 			this.#coldRevision = this.#bodyRevision;
-			if (!this.#rewriteRequired) this.#cold?.warm(this.#hotHistory());
 			this.#coolHistory();
 			const { indexWrite } = coldLoad;
 			this.#historyIndexWrite = indexWrite;

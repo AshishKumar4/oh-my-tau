@@ -152,6 +152,11 @@ interface ColdRef extends LineRef {
 	blobs: BlobStore;
 	/** {@link skeletonFingerprint} of the entry as the line holds it. */
 	warm: string;
+	/**
+	 * Set for an entry loaded as its skeleton (see {@link ColdHistory.fromSkeletons}): read back, it is an entry of
+	 * that load, paired with its line in the history's file.
+	 */
+	loaded?: { history: ColdHistory; entry: SessionEntry };
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
@@ -221,7 +226,8 @@ function hydrate(holder: object): void {
 	const parsed = readEntry(ref);
 	const source = parsed.type === "message" ? parsed.message : parsed;
 	coldRefs.delete(holder);
-	warmedLines.set(holder, { file: new WeakRef(ref.file), offset: ref.offset, length: ref.length });
+	if (ref.loaded) placeLoaded(ref.loaded.history, ref.loaded.entry, ref);
+	else warmedLines.set(holder, { file: new WeakRef(ref.file), offset: ref.offset, length: ref.length });
 	for (const key of ref.keys) {
 		const value = Reflect.get(source, key);
 		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
@@ -405,9 +411,18 @@ class LinePairing {
  * The cold side of one session manager: which file it reads, and which entries it has left there. Only a
  * file-backed session whose in-memory entries match its file may attach.
  */
+/** Pair a skeleton's entry, read back, with its line in `history`'s file, when that is still the line `ref` read. */
+let placeLoaded: (history: ColdHistory, entry: SessionEntry, ref: ColdRef) => void;
+
 export class ColdHistory {
 	#pairing: LinePairing;
 	readonly #blobs: BlobStore;
+
+	static {
+		placeLoaded = (history, entry, ref) => {
+			if (history.#pairing.file === ref.file) history.#pairing.place(entry, ref.offset, ref.length);
+		};
+	}
 
 	/**
 	 * Start reading `path`, whose lines after the title slot and header are the manager's entries in order. `scanned`:
@@ -420,8 +435,8 @@ export class ColdHistory {
 
 	/**
 	 * Cold history of entries a scan of `path`, open as `fd`, read as their skeletons (`history-index.ts`) up to byte
-	 * `end`. Each payload key a skeleton holds as `null` reads the entry's line on first touch, as if it had gone cold
-	 * there; every other entry is paired with its line, to go cold later as a loaded one does.
+	 * `end`. Each payload key a skeleton holds as `null` reads the entry's line on first touch, when it is asked for;
+	 * read back, or read whole, an entry is paired with its line, to go cold again as a loaded one does.
 	 */
 	static fromSkeletons(
 		path: string,
@@ -438,26 +453,20 @@ export class ColdHistory {
 				continue;
 			}
 			const holder = entry.type === "message" ? entry.message : entry;
-			coldRefs.set(holder, { file, offset, length, id: entry.id, keys: cold, blobs, warm: fingerprint });
+			coldRefs.set(holder, {
+				file,
+				offset,
+				length,
+				id: entry.id,
+				keys: cold,
+				blobs,
+				warm: fingerprint,
+				loaded: { history, entry },
+			});
 			// Each key holds `null` in its place among the others: defined there, it keeps its enumeration order.
 			for (const key of cold) Object.defineProperty(holder, key, accessorFor(key));
 		}
 		return history;
-	}
-
-	/**
-	 * Read back the payload each of `entries` left in this file, as a load holds what the model reads: paired with its
-	 * line, it goes cold again as a loaded entry does.
-	 */
-	warm(entries: Iterable<SessionEntry>): void {
-		for (const entry of entries) {
-			const fields = coldFieldsOf(entry);
-			const ref = fields && coldRefs.get(fields.holder);
-			if (!fields || !ref || ref.file !== this.#pairing.file) continue;
-			hydrate(fields.holder);
-			warmedLines.delete(fields.holder);
-			this.#pairing.place(entry, ref.offset, ref.length);
-		}
 	}
 
 	/** Re-point at a newly published file holding the same entries, e.g. after a full rewrite. */
