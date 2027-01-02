@@ -43,9 +43,10 @@ interface Told {
 	readonly keys: PromiseWithResolvers<PaneRef | undefined>;
 }
 
-/** What was typed, or a command, whose ticket hears through `told` how it ran. */
+/** What was typed, a command, whose ticket hears through `told` how it ran, or a mark, which `reached` hears of. */
 type Body =
 	| { readonly kind: "typed"; readonly typed: Typed }
+	| { readonly kind: "mark"; readonly reached: () => void }
 	| { readonly kind: "command"; readonly run: Run; readonly told: Told };
 
 interface Entry<Origin> {
@@ -53,8 +54,6 @@ interface Entry<Origin> {
 	readonly origin: Origin;
 	readonly body: Body;
 	readonly bytes: number;
-	/** Hears that it is done with, when somebody waits for it. */
-	readonly done?: () => void;
 	/** Its client left before it ran: a command of it runs no more. */
 	left?: boolean;
 }
@@ -97,9 +96,13 @@ export class InputStream<Origin> {
 		return this.#waiting;
 	}
 
-	/** `done` hears once it went out or was dropped, after all that came before it. */
-	input(typed: Typed, to: Recipient, origin: Origin, done?: () => void): void {
-		this.#push({ body: { kind: "typed", typed }, to, origin, bytes: bytesOf(typed), done });
+	input(typed: Typed, to: Recipient, origin: Origin): void {
+		this.#push({ body: { kind: "typed", typed }, to, origin, bytes: bytesOf(typed) });
+	}
+
+	/** `reached` hears once all that `origin` sent before went out, was answered or was dropped. */
+	mark(reached: () => void, to: Recipient, origin: Origin): void {
+		this.#push({ body: { kind: "mark", reached }, to, origin, bytes: 0 });
 	}
 
 	/** Runs `run`, a command, on the pane `on` resolves to, in its place in the stream. */
@@ -155,18 +158,24 @@ export class InputStream<Origin> {
 		this.#pumping = true;
 		try {
 			for (let head = this.#queue[0]; head; head = this.#queue[0]) {
-				const pane = await this.#paneOf(head.to);
 				const { body } = head;
+				if (body.kind === "mark") {
+					this.#queue.shift();
+					body.reached();
+					continue;
+				}
+				const pane = await this.#paneOf(head.to);
 				if (body.kind === "command") {
 					this.#queue.shift();
 					await this.#runCommand(head, body, pane);
 					continue;
 				}
-				// What follows it and goes to the same pane goes with it.
+				// What follows it and goes to the same pane goes with it, and the marks between.
 				let count = 1;
 				while (true) {
 					const next = this.#queue[count];
-					if (next?.body.kind !== "typed" || !(await this.#isSameRecipient(next.to, head.to, pane))) break;
+					if (!next || next.body.kind === "command") break;
+					if (next.body.kind === "typed" && !(await this.#isSameRecipient(next.to, head.to, pane))) break;
 					count++;
 				}
 				const batch = this.#queue.splice(0, count);
@@ -176,11 +185,14 @@ export class InputStream<Origin> {
 					pane !== undefined &&
 					(await Promise.try(() => this.#port(pane).deliver(pane, typed)).catch(() => false));
 				for (const entry of batch) this.#waiting -= entry.bytes;
-				// Each it came from hears of it once.
-				if (!delivered) for (const origin of new Set(batch.map(entry => entry.origin))) this.#dropped(origin);
-				for (const entry of batch) entry.done?.();
-				// Without what came before it, what waits for the same pane would mean something else: half a line.
-				if (!delivered && pane) this.#dropFor(pane);
+				if (!delivered) {
+					// Each it came from hears of it once.
+					const typedBy = batch.flatMap(entry => (entry.body.kind === "typed" ? [entry.origin] : []));
+					for (const origin of new Set(typedBy)) this.#dropped(origin);
+					// Without what came before it, what waits for the same pane would mean something else: half a line.
+					if (pane) this.#dropFor(pane);
+				}
+				for (const entry of batch) if (entry.body.kind === "mark") entry.body.reached();
 			}
 		} finally {
 			this.#pumping = false;
@@ -210,7 +222,6 @@ export class InputStream<Origin> {
 			}
 			this.#waiting -= entry.bytes;
 			this.#dropped(entry.origin);
-			entry.done?.();
 		}
 		this.#queue.splice(0, this.#queue.length, ...kept);
 	}

@@ -106,7 +106,7 @@ export interface ViewLink {
 	readonly holding: boolean;
 	/**
 	 * What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. `done`
-	 * hears once the last of it went out or was dropped.
+	 * hears once all of it went out, was answered or was dropped.
 	 */
 	input(view: PaneView, input: readonly unknown[], seen: unknown, done: () => void): void;
 	/** Settles once all the client's stream took so far went out, was answered or was dropped. */
@@ -402,7 +402,6 @@ export class PaneView {
 
 	/** Input `n` is at its pane: once the program had time for it, and none came since, a step says so. */
 	#reached(n: number): void {
-		if (n < this.#typed.n) return;
 		this.#typed = { n, at: performance.now() };
 		clearTimeout(this.#answer);
 		if (!this.#ended) this.#answer = setTimeout(() => this.#changes(), ANSWER_MS);

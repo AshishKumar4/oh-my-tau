@@ -119,6 +119,11 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 			view.send([{ k: "F12" }], 0, words.length + 1);
 			view.send([{ k: "No-Such-Key" }], 0, words.length + 2);
 			await view.until(() => view.complete.has(words.length + 2));
+			// Nor is a picture complete up to a command that still runs, however long it takes.
+			view.send([{ c: "run-shell 'sleep 1'", n: 1 }], 0, words.length + 3);
+			const ran = wire.next(ranOf(1));
+			expect(await Promise.race([ran, view.until(() => view.complete.has(words.length + 3))])).toBeDefined();
+			await view.until(() => view.complete.has(words.length + 3));
 		},
 		60_000,
 	);

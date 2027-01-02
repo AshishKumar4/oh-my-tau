@@ -5,10 +5,11 @@
 //! input did, and nothing of what came after it. What is still on its way is typed onto that picture, from its cursor,
 //! and anew onto each such picture, however late or uneven the line brings them. No time is guessed from.
 //!
-//! It types only what is plain: letters at the end of a text, and taking them back. They show only where the program is
-//! known to show letters: it showed two different ones as they were typed, one after the other, and the cursor went
-//! nowhere else since, or is at a prompt where it did so before. One letter is no proof, since a program can take a
-//! single key and then ask for a password; nor is the same one twice, which can be what it shows for every letter of one.
+//! It types only what is plain: letters, and taking them back. What the user wrote behind the cursor moves with them;
+//! anything else there, as a word the program proposes, gives way. They show only where the program is known to show
+//! letters: two different ones stood there as they were typed, and the cursor went nowhere else since, or is in the same
+//! text, or at a prompt where that was so before. One letter is no proof, since a program can take a single key and then
+//! ask for a password; nor is the same one twice, which can be what it shows for every letter of one.
 
 use std::collections::VecDeque;
 
@@ -70,10 +71,19 @@ struct Place {
 struct Typed {
 	/// How many of the keys that is.
 	count: usize,
-	/// The first column they changed, and what each column shows from there on.
+	/// The first column they changed, and the letters from there to the cursor.
 	low: usize,
-	text: Vec<char>,
-	cursor: usize,
+	letters: Vec<char>,
+	/// What the line shows behind them, to where it is as before.
+	behind: Vec<char>,
+	/// The last column the cursor was in.
+	high: usize,
+}
+
+impl Typed {
+	fn cursor(&self) -> usize {
+		self.low + self.letters.len()
+	}
 }
 
 impl Place {
@@ -90,43 +100,60 @@ impl Place {
 		(0..column).map(|column| self.at(column)).collect()
 	}
 
-	/// Types `keys` at the cursor; those before column `from` are not the user's to take back.
-	fn typed(&self, keys: impl Iterator<Item = Key>, from: usize) -> Typed {
-		let mut typed = Typed { count: 0, low: self.column, text: Vec::new(), cursor: self.column };
+	/// Whether the lines read the same before `column`.
+	fn reads(&self, other: &Self, column: usize) -> bool {
+		(0..column).all(|column| self.at(column) == other.at(column))
+	}
+
+	/// The letters in `columns`; none when one of them is no plain one.
+	fn letters(&self, columns: std::ops::Range<usize>) -> Option<Vec<char>> {
+		columns.map(|column| self.at(column).chars().next().filter(|letter| is_plain(*letter) && self.at(column).chars().count() == 1)).collect()
+	}
+
+	/// Where what the program wrote behind the cursor by itself ends: at two blanks, or the edge of a box.
+	fn proposed(&self) -> usize {
+		(self.column..self.columns).find(|column| is_edge(self.at(*column)) || (self.at(*column) == " " && matches!(self.at(column + 1), " "))).unwrap_or(self.columns)
+	}
+
+	/// Types `keys` at the cursor, in the text the user wrote from column `own.start` to `own.end`.
+	fn typed(&self, keys: impl Iterator<Item = Key>, own: &std::ops::Range<usize>) -> Typed {
+		let mut typed = Typed { count: 0, low: self.column, letters: Vec::new(), behind: Vec::new(), high: self.column };
+		let Some(rest) = self.letters(self.column..own.end.max(self.column)) else { return typed };
+		let was = if rest.is_empty() { self.proposed() } else { own.end };
 		for key in keys {
-			let is_blank = |column: usize| column.checked_sub(typed.low).and_then(|index| typed.text.get(index)).map_or_else(|| self.at(column) == " ", |text| *text == ' ');
-			// At the end of a text alone: in one, a program inserts or overwrites. What stands further off, as the edge of a
-			// box or a hint in it, stays there. The last column wraps.
-			if typed.cursor + 1 >= self.columns || !is_blank(typed.cursor) || !is_blank(typed.cursor + 1) {
-				break;
-			}
 			match key {
 				Key::Letter(letter) => {
-					let index = typed.cursor - typed.low;
-					if index < typed.text.len() { typed.text[index] = letter } else { typed.text.push(letter) }
-					typed.cursor += 1;
+					// The last column wraps, in a box as on the screen; what stands off to the right stays there.
+					let end = typed.cursor() + 1 + rest.len();
+					if end >= self.columns || (end > was && (self.at(end - 1) != " " || self.at(end) != " ")) || is_edge(self.at(end)) {
+						break;
+					}
+					typed.letters.push(letter);
 				}
-				Key::Erase if typed.cursor > from => {
-					typed.cursor -= 1;
-					if typed.cursor < typed.low {
-						typed.low = typed.cursor;
-						typed.text.insert(0, ' ');
-					} else {
-						typed.text[typed.cursor - typed.low] = ' ';
+				Key::Erase if typed.cursor() > own.start => {
+					if typed.letters.pop().is_none() {
+						typed.low -= 1;
 					}
 				}
 				Key::Erase | Key::Other => break,
 			}
 			typed.count += 1;
+			typed.high = typed.high.max(typed.cursor());
+		}
+		// What is proposed goes on behind the letters it began with.
+		let goes_on = rest.is_empty() && typed.low == self.column && typed.letters.iter().enumerate().all(|(index, letter)| self.at(self.column + index).chars().eq([*letter]));
+		if typed.count > 0 && !goes_on {
+			// As far as the line ever went with them: a picture on the way can show that.
+			let blank = was.max(typed.high + rest.len()) - typed.cursor();
+			typed.behind = rest;
+			typed.behind.resize(blank.max(typed.behind.len()), ' ');
 		}
 		typed
 	}
 
 	/// Whether `next` is this line with `typed` in it, and the cursor behind it. It may stand elsewhere on the screen.
 	fn becomes(&self, next: &Self, typed: &Typed) -> bool {
-		next.column == typed.cursor
-			&& (0..typed.low).all(|column| self.at(column) == next.at(column))
-			&& typed.text.iter().enumerate().all(|(index, text)| next.at(typed.low + index).chars().eq([*text]))
+		next.column == typed.cursor() && self.reads(next, typed.low) && typed.letters.iter().enumerate().all(|(index, letter)| next.at(typed.low + index).chars().eq([*letter]))
 	}
 }
 
@@ -141,8 +168,8 @@ pub struct Echo {
 	is_elsewhere: bool,
 	/// What no complete picture showed yet, in the order it was typed.
 	inputs: VecDeque<Input>,
-	/// The column the user's own letters begin at: before it may be a prompt.
-	from: Option<usize>,
+	/// The columns of the user's own text in the line: before it may be a prompt, behind it something proposed.
+	own: Option<std::ops::Range<usize>>,
 	/// The program is known to show letters where the cursor is.
 	is_trusted: bool,
 	/// A letter or digit it showed as typed since that was last unknown.
@@ -195,38 +222,45 @@ impl Echo {
 		self.is_elsewhere = false;
 		let (Some(place), Some(next)) = (self.place.take(), next.clone()) else {
 			self.inputs.drain(..count);
-			return self.arrive(next, 0);
+			return self.arrive(None, next, 0);
 		};
 		let keys = || self.inputs.iter().take(count).map(|input| input.key);
-		let from = self.from.unwrap_or(place.column);
+		let own = self.own.clone().unwrap_or(place.column..place.column);
 		// The most of them the line shows: a busy program may not have come to the last ones yet.
-		let shown = (0..=count).rev().find(|count| {
-			let typed = place.typed(keys().take(*count), from);
-			typed.count == *count && place.becomes(&next, &typed)
+		let shown = (0..=count).rev().find_map(|count| {
+			let typed = place.typed(keys().take(count), &own);
+			(typed.count == count && place.becomes(&next, &typed)).then_some(typed)
 		});
-		let Some(shown) = shown else {
+		let Some(typed) = shown else {
 			// Something else came of it: another line, a prompt, a mark for each letter.
-			let letters = keys().rev().take_while(|key| matches!(key, Key::Letter(_))).collect::<Vec<_>>();
-			let is_own = letters.len() <= next.column
-				&& letters.iter().enumerate().all(|(index, key)| matches!(key, Key::Letter(letter) if next.at(next.column - 1 - index).chars().eq([*letter])));
+			let letters = keys().rev().map_while(|key| if let Key::Letter(letter) = key { Some(letter) } else { None }).collect::<Vec<_>>();
+			let is_own = letters.len() <= next.column && letters.iter().enumerate().all(|(index, letter)| next.at(next.column - 1 - index).chars().eq([*letter]));
+			let behind = if is_own { letters.len() } else { 0 };
 			// Nothing but letters went, where they were known to show: it is no such place, or not any more.
-			if letters.len() == count && count > 0 && !is_own { self.forget(&place) }
-			let own = if is_own { letters.len() } else { 0 };
+			let is_refused = letters.len() == count && count > 0 && !is_own;
+			if is_refused {
+				self.forget(&place);
+			}
 			self.inputs.drain(..count);
-			return self.arrive(Some(next), own);
+			return self.arrive((!is_refused).then_some(place), Some(next), behind);
 		};
-		let mut keys = self.inputs.drain(..shown).collect::<Vec<_>>().into_iter().peekable();
-		if let Some(first) = keys.peek() {
+		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
 			self.round_trip = Some(self.round_trip.map_or(took, |known| if took < known { took } else { known + (took - known) / 8 }));
-			self.from.get_or_insert(place.column);
+			// What the user wrote behind the cursor moved with it, if it is there still.
+			let rest = own.end.saturating_sub(place.column);
+			let is_there = (0..rest).all(|index| place.at(place.column + index) == next.at(next.column + index));
+			self.own = Some(own.start.min(typed.low)..next.column + if is_there { rest } else { 0 });
 		}
-		// A mark or a blank can stand for any letter of a password.
-		for letter in keys.filter_map(|input| if let Key::Letter(letter) = input.key { letter.is_alphanumeric().then_some(letter) } else { None }) {
+		// Only what stands there counts, not what was taken back: a program that hides letters shows nothing of either. A
+		// mark or a blank can stand for any letter of a password.
+		for letter in typed.letters.into_iter().filter(|letter| letter.is_alphanumeric()) {
 			self.is_trusted |= self.proof.is_some_and(|other| other != letter);
 			self.proof.get_or_insert(letter);
 		}
-		if self.is_trusted { self.learn(&next) }
+		if self.is_trusted {
+			self.learn(&next);
+		}
 		self.place = Some(next);
 		self.expire(now);
 	}
@@ -234,35 +268,42 @@ impl Echo {
 	/// A picture came that may hold some of what is on its way.
 	fn passed(&mut self, next: Option<Place>) {
 		let Some(place) = &mut self.place else { return };
-		let typed = place.typed(self.inputs.iter().map(|input| input.key), self.from.unwrap_or(place.column));
-		let (low, high) = (typed.low.min(place.column), (typed.low + typed.text.len()).max(place.column));
-		match next.filter(|next| (low..=high).contains(&next.column) && (0..low).all(|column| place.at(column) == next.at(column))) {
+		let typed = place.typed(self.inputs.iter().map(|input| input.key), &self.own.clone().unwrap_or(place.column..place.column));
+		match next.filter(|next| (typed.low..=typed.high).contains(&next.column) && place.reads(next, typed.low)) {
 			Some(next) => (place.line, self.is_elsewhere) = (next.line, false),
 			None => self.is_elsewhere = true,
 		}
 	}
 
-	/// The cursor is somewhere else, behind `own` letters typed there: what the program does with letters is known only
-	/// of a prompt it was at before.
-	fn arrive(&mut self, place: Option<Place>, own: usize) {
-		(self.is_trusted, self.proof, self.from) = (false, None, None);
+	/// The cursor went from `before` to somewhere else, behind `letters` typed there. What the program does with letters
+	/// is known only in the text the user wrote already, and at a prompt it was at before.
+	fn arrive(&mut self, before: Option<Place>, place: Option<Place>, letters: usize) {
+		let own = self.own.take().filter(|_| self.is_trusted);
+		(self.is_trusted, self.proof) = (false, None);
 		if let Some(place) = &place {
-			let from = place.column - own;
-			if self.prompts.contains(&place.before(from)) { (self.is_trusted, self.from) = (true, Some(from)) }
+			let from = place.column - letters;
+			let same = before.zip(own).filter(|(before, own)| (own.start..=own.end).contains(&place.column) && before.reads(place, place.column));
+			// An empty line is none the user was at before: a program can ask for a password without a word.
+			if let Some((before, own)) = same.filter(|_| !place.before(place.column).trim().is_empty()) {
+				let is_whole = before.reads(place, own.end);
+				(self.is_trusted, self.own) = (true, Some(own.start..if is_whole { own.end } else { place.column }));
+			} else if self.prompts.contains(&place.before(from)) {
+				(self.is_trusted, self.own) = (true, Some(from..place.column));
+			}
 		}
 		self.place = place;
 	}
 
 	/// Letters show behind what stands before the first of them.
 	fn learn(&mut self, place: &Place) {
-		let Some(prompt) = self.from.map(|from| place.before(from)).filter(|prompt| !prompt.trim().is_empty()) else { return };
+		let Some(prompt) = self.own.as_ref().map(|own| place.before(own.start)).filter(|prompt| !prompt.trim().is_empty()) else { return };
 		if self.prompts.contains(&prompt) { return }
 		if self.prompts.len() == PROMPTS { self.prompts.pop_front(); }
 		self.prompts.push_back(prompt);
 	}
 
 	fn forget(&mut self, place: &Place) {
-		let prompt = place.before(self.from.unwrap_or(place.column));
+		let prompt = place.before(self.own.as_ref().map_or(place.column, |own| own.start));
 		self.prompts.retain(|known| *known != prompt);
 	}
 
@@ -274,26 +315,36 @@ impl Echo {
 		self.inputs.retain(|input| input.number > done);
 		if let Some(place) = self.place.take() {
 			self.forget(&place);
-			self.arrive(Some(place), 0);
+			self.arrive(None, Some(place), 0);
 		}
 	}
 
 	/// What shows ahead of the screen; none while nothing does.
 	pub fn ahead(&self) -> Option<Ahead> {
 		let place = self.place.as_ref().filter(|_| self.is_trusted && !self.is_elsewhere && self.round_trip.is_some_and(|took| took >= WORTH_MS))?;
-		let typed = place.typed(self.inputs.iter().map(|input| input.key), self.from.unwrap_or(place.column));
-		(typed.count > 0).then(|| Ahead { line: place.line, column: typed.low, text: typed.text.iter().collect(), cursor: typed.cursor })
+		let typed = place.typed(self.inputs.iter().map(|input| input.key), &self.own.clone().unwrap_or(place.column..place.column));
+		(typed.count > 0).then(|| Ahead { line: place.line, column: typed.low, text: typed.letters.iter().chain(&typed.behind).collect(), cursor: typed.cursor() })
+	}
+
+	/// One for another view of the same program: it knows its prompts, and nothing of what is on its way.
+	pub fn again(&self) -> Self {
+		Self { round_trip: self.round_trip, prompts: self.prompts.clone(), ..Self::default() }
 	}
 
 	/// The view was opened anew, on the same program: what was on its way is not known to have arrived.
 	pub fn clear(&mut self) {
-		*self = Self { round_trip: self.round_trip, prompts: std::mem::take(&mut self.prompts), ..Self::default() };
+		*self = self.again();
 	}
 }
 
 /// A letter that takes one column everywhere: Latin, with its signs and accents.
 fn is_plain(letter: char) -> bool {
 	matches!(letter, ' '..='~' | '\u{a1}'..='\u{ac}' | '\u{ae}'..='\u{2ff}')
+}
+
+/// A line of a box: text in it ends before that.
+fn is_edge(text: &str) -> bool {
+	text.chars().next().is_some_and(|edge| matches!(edge, '\u{2500}'..='\u{259f}'))
 }
 
 #[cfg(test)]
@@ -326,6 +377,8 @@ mod tests {
 		prompt: &'static str,
 		/// Shown at the right of an empty line.
 		hint: &'static str,
+		/// Words it proposes: the rest of the first one that begins as the last word does stands behind the cursor.
+		words: &'static [&'static str],
 		shows: bool,
 		/// It shows this for every letter.
 		mask: Option<char>,
@@ -349,6 +402,7 @@ mod tests {
 				got: None,
 				prompt,
 				hint: "",
+				words: &[],
 				shows: true,
 				mask: None,
 				asks: None,
@@ -357,8 +411,17 @@ mod tests {
 			far
 		}
 
+		/// What the program proposes behind the cursor at the end of `line`.
+		fn proposes(&self, line: &str) -> String {
+			let last = line.rsplit(' ').next().filter(|last| !last.is_empty());
+			last.and_then(|last| self.words.iter().find_map(|word| word.strip_prefix(last))).unwrap_or("").to_owned()
+		}
+
 		fn show(&mut self, done: Option<u64>) {
 			let (line, column, mut cells) = self.here.clone();
+			if column == cells.len() {
+				cells.extend(self.proposes(&cells.concat()).chars().map(String::from));
+			}
 			if !self.hint.is_empty() && cells.len() == 2 {
 				cells.resize(30, " ".into());
 				cells.extend(self.hint.chars().map(String::from));
@@ -376,11 +439,11 @@ mod tests {
 			self.coming.push_back((self.arrives(self.coming.back().map(|(at, ..)| *at)), self.there.clone(), done));
 		}
 
-		/// A key: a letter, `\n` for Enter, `\u{8}` for the key that takes back.
+		/// A key: a letter, `\n` for Enter, `\u{8}` for the key that takes back, `\u{2}` for the arrow to the left.
 		fn press(&mut self, key: char) {
 			self.pressed += 1;
 			match key {
-				'\n' => self.echo.other(self.pressed, self.now),
+				'\n' | '\u{2}' => self.echo.other(self.pressed, self.now),
 				'\u{8}' => self.echo.erased(self.pressed, self.now),
 				letter => self.echo.typed(self.pressed, &letter.to_string(), self.now),
 			}
@@ -398,11 +461,12 @@ mod tests {
 						'\n' => self.there = (self.there.0 + 1, self.prompt.chars().count(), self.prompt.chars().map(String::from).collect()),
 						_ if !self.shows => continue,
 						'\u{8}' => {
-							self.there.2.pop();
 							self.there.1 -= 1;
+							self.there.2.remove(self.there.1);
 						}
+						'\u{2}' => self.there.1 -= 1,
 						letter => {
-							self.there.2.push(self.mask.unwrap_or(letter).to_string());
+							self.there.2.insert(self.there.1, self.mask.unwrap_or(letter).to_string());
 							self.there.1 += 1;
 							if let Some((_, question)) = self.asks.filter(|(key, _)| *key == letter) {
 								// What it wrote before the question is on its way by itself.
@@ -435,6 +499,9 @@ mod tests {
 		fn shown(&self) -> String {
 			let mut cells = self.here.2.clone();
 			let mut cursor = self.here.1;
+			if cursor == cells.len() {
+				cells.extend(self.proposes(&cells.concat()).chars().map(String::from));
+			}
 			if let Some(ahead) = self.echo.ahead() {
 				assert_eq!(ahead.line, self.here.0);
 				for (index, letter) in ahead.text.chars().enumerate() {
@@ -454,7 +521,9 @@ mod tests {
 			words.chars().filter(|key| {
 				self.press(*key);
 				typed.push(*key);
-				let is_late = self.shown() != format!("{typed}|");
+				// The rest of a word that was proposed may still stand there, and nothing else.
+				let shown = self.shown();
+				let is_late = shown.strip_prefix(&format!("{typed}|")).is_none_or(|rest| !rest.is_empty() && !self.words.iter().any(|word| word.ends_with(rest)));
 				self.wait(every);
 				is_late
 			}).count()
@@ -484,12 +553,12 @@ mod tests {
 	}
 
 	#[test]
-	fn whoever_types_on_sees_it_at_once_also_in_a_box_with_a_hint_and_on_an_uneven_line() {
+	fn whoever_types_on_sees_it_at_once_also_beside_hints_and_proposals_and_on_an_uneven_line() {
 		for (trip, late) in [(320, &[0][..]), (700, &[0]), (320, &[0, 700, 0, 0, 90, 1_300, 0, 0, 0, 40, 200, 0])] {
-			for hint in ["", "a hint at the right"] {
+			for (hint, words) in [("", &[][..]), ("a hint at the right", &[]), ("", &["please", "contact", "checks", "theory", "go"])] {
 				for every in [60, 120, 200, 400] {
 					let mut far = Far::new(trip, "> ");
-					(far.hint, far.late) = (hint, late);
+					(far.hint, far.words, far.late) = (hint, words, late);
 					let first = far.late_of("please check the status of the tests", every);
 					let most = (2 * trip + 2 * ANSWER + 2 * late.iter().max().unwrap()) / every + 2;
 					assert!(first as u64 <= most, "{trip} {late:?} {hint:?} {every}: {first} late");
@@ -500,6 +569,69 @@ mod tests {
 					assert_eq!(far.late_of("and then go on", every), 0, "{trip} {late:?} {hint:?} {every}");
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn what_stands_behind_the_cursor_moves_or_gives_way() {
+		let mut far = Far::new(500, "> ");
+		far.words = &["contact"];
+		far.late_of("go wst", 700);
+		// Back in the user's own text, what is typed there moves the rest along.
+		for _ in 0..2 {
+			far.press('\u{2}');
+		}
+		far.wait(700);
+		assert_eq!(far.shown(), "> go w|st");
+		for (key, shown) in [('e', "> go we|st"), ('\u{8}', "> go w|st"), ('\u{8}', "> go |st"), ('b', "> go b|st"), ('e', "> go be|st")] {
+			far.press(key);
+			assert_eq!(far.shown(), shown);
+			far.wait(130);
+			assert_eq!(far.shown(), shown);
+		}
+		far.wait(1_500);
+		assert_eq!((far.shown().as_str(), far.echo.ahead()), ("> go be|st", None));
+		// A word the program proposed goes on while the letters are its own, and is gone with the first that is not.
+		let mut far = Far::new(500, "> ");
+		far.words = &["contact"];
+		far.late_of("go c", 700);
+		for (key, shown) in [('o', "> go co|ntact"), ('n', "> go con|tact"), ('e', "> go cone|"), ('\u{8}', "> go con|tact")] {
+			far.press(key);
+			assert_eq!(far.shown(), shown);
+			far.wait(60);
+		}
+	}
+
+	#[test]
+	fn letters_taken_back_before_their_picture_prove_nothing() {
+		let mut far = Far::new(500, "Password: ");
+		far.shows = false;
+		for key in "ab\u{8}\u{8}hunter2".chars() {
+			far.press(key);
+			far.wait(if key == '\u{8}' { 700 } else { 10 });
+			assert_eq!(far.echo.ahead(), None);
+		}
+		far.press('\n');
+		far.wait(2_000);
+		// At the same question again.
+		for key in "hunter2".chars() {
+			far.press(key);
+			far.wait(100);
+			assert_eq!(far.echo.ahead(), None);
+		}
+	}
+
+	#[test]
+	fn a_question_without_a_word_is_none_it_was_at_before() {
+		let mut far = Far::new(500, "");
+		far.late_of("yes", 700);
+		far.press('\n');
+		far.wait(700);
+		far.shows = false;
+		for key in "hunter2".chars() {
+			far.press(key);
+			far.wait(40);
+			assert_eq!(far.echo.ahead(), None);
 		}
 	}
 

@@ -361,13 +361,10 @@ export class HubClient {
 	/**
 	 * What the user did in `view`, in order: each item to the pane they saw there, or behind the newest command whose number
 	 * is above `seen`, the last one whose outcome the user could see. A client without `seen` numbers no commands. `done`
-	 * hears once the last item that was typed went out or was dropped.
+	 * hears once all of it went out, was answered or was dropped.
 	 */
 	input(view: PaneView, input: readonly unknown[], seen: unknown, done: () => void): void {
-		const last = input.findLastIndex(item => isRecord(item) && typeof item.c !== "string" && typedOf(item));
-		// Nothing of it is typed: it is done once all before it is.
-		if (last < 0) void this.#stream.idle().then(done);
-		for (const [at, item] of input.entries()) {
+		for (const item of input) {
 			if (!isRecord(item)) continue;
 			if (this.#waiting + bytesOf(item) > WAITING_INPUT) return view.tooMuch();
 			const latest = this.#latest;
@@ -378,8 +375,9 @@ export class HubClient {
 				continue;
 			}
 			const typed = typedOf(item);
-			if (typed) this.#stream.input(typed, to, view, at === last ? done : undefined);
+			if (typed) this.#stream.input(typed, to, view);
 		}
+		this.#stream.mark(done, { pane: view.seen }, view);
 	}
 
 	/** Runs command `n` of the client; it hears the outcome at once, in a frame of its own, while the view is open. */
