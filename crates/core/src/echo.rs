@@ -175,6 +175,8 @@ pub struct Echo {
 	is_elsewhere: bool,
 	/// What no complete picture showed yet, in the order it was typed.
 	inputs: VecDeque<Input>,
+	/// How many of them another picture showed already: one without them is not from before them.
+	came: usize,
 	/// The columns of the user's own text in the line: before it may be a prompt, behind it something proposed.
 	own: Option<std::ops::Range<usize>>,
 	/// The program is known to show letters where the cursor is.
@@ -237,7 +239,7 @@ impl Echo {
 		// What a key did that is not plain, this picture tells, and nothing known before it holds. Of letters, the most the
 		// line shows: a busy program may not have come to the last ones yet.
 		let is_plain = !keys().any(|key| key == Key::Other);
-		let shown = (0..=count).rev().filter(|_| is_plain).find_map(|count| {
+		let shown = (std::mem::take(&mut self.came).min(count)..=count).rev().filter(|_| is_plain).find_map(|count| {
 			let typed = place.typed(keys().take(count), &own);
 			// While some are missing nothing else may have changed: the picture is complete, and could tell of another key.
 			let is_all = count == answered || next.cells[typed.cursor().min(next.cells.len())..].iter().eq(place.cells.iter().skip(place.column));
@@ -251,7 +253,9 @@ impl Echo {
 			self.inputs.drain(..count);
 			return self.arrive(Some(place), Some(next), behind);
 		};
-		self.gives_way |= !typed.letters.is_empty() && place.is_proposing(&own);
+		// What is proposed changes with a letter; by itself it can be something else.
+		let is_changed = typed.count == 0 && place.cells.iter().skip(place.column).ne(next.cells.iter().skip(next.column));
+		self.gives_way = (self.gives_way && !is_changed) || (!typed.letters.is_empty() && place.is_proposing(&own));
 		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
 			self.round_trip = Some(self.round_trip.map_or(took, |known| if took < known { took } else { known + (took - known) / 8 }));
@@ -275,16 +279,17 @@ impl Echo {
 	fn passed(&mut self, next: Option<Place>) {
 		let Some(place) = self.place.as_ref().filter(|_| !self.is_elsewhere) else { return };
 		let own = self.own.clone().unwrap_or(place.column..place.column);
-		let is_known = next.is_some_and(|next| {
-			(0..=self.inputs.len()).any(|count| {
-				let typed = place.typed(self.inputs.iter().take(count).map(|input| input.key), &own);
-				// The first letter stands there and the cursor before it: somebody else moved that. Behind a letter that came, it
-				// can be the word the program proposes.
-				let is_behind = count == 0 && self.inputs.front().is_some_and(|input| matches!(input.key, Key::Letter(letter) if next.at(next.column).chars().eq([letter]) && next.at(next.column) != place.at(next.column)));
-				typed.count == count && !is_behind && place.becomes(&next, &typed)
+		let came = next.and_then(|next| {
+			(self.came..=self.inputs.len()).rev().find(|count| {
+				let typed = place.typed(self.inputs.iter().take(*count).map(|input| input.key), &own);
+				// Without a letter, all behind the cursor is as it was: what stands there now came by itself, or is a letter that
+				// somebody else went back from.
+				let is_same = *count > 0 || next.cells.iter().skip(next.column).eq(place.cells.iter().skip(place.column));
+				typed.count == *count && is_same && place.becomes(&next, &typed)
 			})
 		});
-		if !is_known {
+		self.came = came.unwrap_or(0);
+		if came.is_none() {
 			self.is_elsewhere = true;
 			self.distrust();
 		}
@@ -298,6 +303,7 @@ impl Echo {
 	/// is not known any more. What the user wrote is, as long as the line reads the same.
 	fn arrive(&mut self, before: Option<Place>, place: Option<Place>, letters: usize) {
 		self.distrust();
+		self.came = 0;
 		self.own = place.as_ref().and_then(|place| {
 			let same = before.zip(self.own.take()).filter(|(before, own)| (own.start..=own.end).contains(&place.column) && before.reads(place, place.column));
 			match same {
@@ -758,6 +764,35 @@ mod tests {
 			assert_eq!(step(2, "$ abcPassword:", 5, "s"), None);
 			assert_eq!(step(3, "$ abcPassword:", 5, "e"), None);
 		}
+		// Also where words were proposed before, and letters took their place.
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		let mut step = |number: u64, text: &str, column: usize, types: &str| {
+			echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &cells(text) }, Some(number), number * 400);
+			echo.typed(number + 1, types, number * 400);
+			echo.ahead()
+		};
+		step(0, "> ", 2, "go");
+		step(1, "> go", 4, "c");
+		assert!(step(2, "> gocontact", 5, "o").is_none());
+		assert!(step(3, "> gocontact", 6, "").is_none());
+		assert!(step(3, "> gocontact", 6, "n").is_some());
+		step(4, "> gocontact", 7, "");
+		assert_eq!(step(4, "> goconPassword:", 7, "s"), None);
+	}
+
+	#[test]
+	fn a_letter_another_device_takes_away_does_not_come_back() {
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		for (number, done, text, types) in [(0, Some(0), "$ ", "ab"), (1, Some(1), "$ ab", "cd"), (2, None, "$ abcd", "")] {
+			echo.stepped(Seen { line: 0, column: text.len(), is_visible: true, columns: 40, cells: &cells(text) }, done, number * 400);
+			echo.typed(number + 1, types, number * 400);
+		}
+		assert_eq!(echo.ahead().map(|ahead| ahead.text), Some("cd".into()));
+		echo.stepped(Seen { line: 0, column: 5, is_visible: true, columns: 40, cells: &cells("$ abc") }, Some(2), 820);
+		echo.typed(3, "e", 830);
+		assert_eq!(echo.ahead(), None);
 	}
 
 	#[test]
