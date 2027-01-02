@@ -108,6 +108,11 @@ impl Place {
 		own.end <= self.column && self.at(self.column) != " "
 	}
 
+	/// Whether the same stands behind the cursor in both; what is missing is blank.
+	fn is_same_behind(&self, other: &Self) -> bool {
+		(0..self.columns.max(other.columns)).all(|index| self.at(self.column + index) == other.at(other.column + index))
+	}
+
 	/// The letters in `columns`; none when one of them is no plain one.
 	fn letters(&self, columns: std::ops::Range<usize>) -> Option<Vec<char>> {
 		columns.map(|column| self.at(column).chars().next().filter(|letter| is_plain(*letter) && self.at(column).chars().count() == 1)).collect()
@@ -171,11 +176,11 @@ pub struct Echo {
 	done: Option<u64>,
 	/// The cursor's line in the newest picture complete up to an input; none while there is no cursor.
 	place: Option<Place>,
-	/// Another picture came since, whose cursor went where none of this took it.
-	is_elsewhere: bool,
+	/// Another picture came since that no key of these leads to: the next complete one tells where things are.
+	is_lost: bool,
 	/// What no complete picture showed yet, in the order it was typed.
 	inputs: VecDeque<Input>,
-	/// How many of them another picture showed already: one without them is not from before them.
+	/// How many of them, at least, another picture showed already: one without them is not from before them.
 	came: usize,
 	/// The columns of the user's own text in the line: before it may be a prompt, behind it something proposed.
 	own: Option<std::ops::Range<usize>>,
@@ -227,8 +232,8 @@ impl Echo {
 			// It can hold some of what is on its way: the letters stay where they are, unless the cursor says otherwise.
 			return self.passed(next);
 		}
+		let was_lost = std::mem::take(&mut self.is_lost);
 		let count = self.inputs.iter().take_while(|input| input.number <= known).count();
-		self.is_elsewhere = false;
 		let (Some(place), Some(next)) = (self.place.take(), next.clone()) else {
 			self.inputs.drain(..count);
 			return self.arrive(None, next, 0);
@@ -238,11 +243,11 @@ impl Echo {
 		let own = self.own.clone().unwrap_or(place.column..place.column);
 		// What a key did that is not plain, this picture tells, and nothing known before it holds. Of letters, the most the
 		// line shows: a busy program may not have come to the last ones yet.
-		let is_plain = !keys().any(|key| key == Key::Other);
+		let is_plain = !was_lost && !keys().any(|key| key == Key::Other);
 		let shown = (std::mem::take(&mut self.came).min(count)..=count).rev().filter(|_| is_plain).find_map(|count| {
 			let typed = place.typed(keys().take(count), &own);
 			// While some are missing nothing else may have changed: the picture is complete, and could tell of another key.
-			let is_all = count == answered || next.cells[typed.cursor().min(next.cells.len())..].iter().eq(place.cells.iter().skip(place.column));
+			let is_all = count == answered || place.is_same_behind(&next);
 			(typed.count == count && is_all && place.becomes(&next, &typed)).then_some(typed)
 		});
 		let Some(typed) = shown else {
@@ -254,7 +259,7 @@ impl Echo {
 			return self.arrive(Some(place), Some(next), behind);
 		};
 		// What is proposed changes with a letter; by itself it can be something else.
-		let is_changed = typed.count == 0 && place.cells.iter().skip(place.column).ne(next.cells.iter().skip(next.column));
+		let is_changed = typed.count == 0 && !place.is_same_behind(&next);
 		self.gives_way = (self.gives_way && !is_changed) || (!typed.letters.is_empty() && place.is_proposing(&own));
 		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
@@ -277,22 +282,29 @@ impl Echo {
 	/// A picture came that may hold some of what is on its way: as far as one of the keys, or the program did something
 	/// else, and only the next complete one tells where things are.
 	fn passed(&mut self, next: Option<Place>) {
-		let Some(place) = self.place.as_ref().filter(|_| !self.is_elsewhere) else { return };
+		let Some(place) = self.place.as_ref().filter(|_| !self.is_lost) else { return };
 		let own = self.own.clone().unwrap_or(place.column..place.column);
 		let came = next.and_then(|next| {
-			(self.came..=self.inputs.len()).rev().find(|count| {
+			// The fewest: a letter that came and was taken back since looks as if neither had.
+			(self.came..=self.inputs.len()).find(|count| {
 				let typed = place.typed(self.inputs.iter().take(*count).map(|input| input.key), &own);
 				// Without a letter, all behind the cursor is as it was: what stands there now came by itself, or is a letter that
 				// somebody else went back from.
-				let is_same = *count > 0 || next.cells.iter().skip(next.column).eq(place.cells.iter().skip(place.column));
+				let is_same = *count > 0 || place.is_same_behind(&next);
 				typed.count == *count && is_same && place.becomes(&next, &typed)
 			})
 		});
-		self.came = came.unwrap_or(0);
-		if came.is_none() {
-			self.is_elsewhere = true;
-			self.distrust();
+		match came {
+			Some(came) => self.came = came,
+			None => self.lose(),
 		}
+	}
+
+	/// Where the cursor is, and what the program does there, only the next complete picture tells. What showed is done with.
+	fn lose(&mut self) {
+		self.inputs.drain(..std::mem::take(&mut self.came));
+		self.is_lost = true;
+		self.distrust();
 	}
 
 	fn distrust(&mut self) {
@@ -319,8 +331,7 @@ impl Echo {
 	pub fn expire(&mut self, now: u64) {
 		let (Some(done), Some(first)) = (self.done, self.inputs.front().copied()) else { return };
 		if now > first.at + SHOWN_MS {
-			self.is_elsewhere = true;
-			self.distrust();
+			self.lose();
 		}
 		if first.number > done || now <= first.at + self.round_trip.unwrap_or(0) + PATIENCE_MS { return }
 		self.inputs.retain(|input| input.number > done);
@@ -330,7 +341,7 @@ impl Echo {
 
 	/// What shows ahead of the screen; none while nothing does.
 	pub fn ahead(&self) -> Option<Ahead> {
-		let place = self.place.as_ref().filter(|_| self.is_trusted && !self.is_elsewhere && self.round_trip.is_some_and(|took| took >= WORTH_MS))?;
+		let place = self.place.as_ref().filter(|_| self.is_trusted && self.round_trip.is_some_and(|took| took >= WORTH_MS))?;
 		let own = self.own.clone().unwrap_or(place.column..place.column);
 		if place.is_proposing(&own) && !self.gives_way {
 			return None;
@@ -341,8 +352,8 @@ impl Echo {
 
 	/// The screen is another one now, of another size or the program's alternate one: nothing known of a line holds in it.
 	pub fn changed(&mut self) {
-		self.arrive(None, None, 0);
-		self.is_elsewhere = true;
+		self.lose();
+		(self.place, self.own) = (None, None);
 	}
 
 	/// The view was opened anew, on the same program: what was on its way is not known to have arrived.
@@ -796,6 +807,27 @@ mod tests {
 	}
 
 	#[test]
+	fn a_letter_typed_again_after_another_device_took_it_away_shows_once() {
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		echo.stepped(Seen { line: 0, column: 2, is_visible: true, columns: 40, cells: &cells("$ ") }, Some(0), 0);
+		echo.typed(1, "ab", 0);
+		let step = |echo: &mut Echo, at: u64, done: Option<u64>, text: &str| {
+			echo.stepped(Seen { line: 0, column: text.len(), is_visible: true, columns: 40, cells: &cells(text) }, done, at);
+			// As the user sees it: the picture, and what shows ahead on it.
+			echo.ahead().map_or_else(|| text.to_owned(), |ahead| format!("{}{}", &text[..ahead.column.min(text.len())], ahead.text.trim_end()))
+		};
+		step(&mut echo, 400, Some(1), "$ ab");
+		echo.typed(2, "cd", 410);
+		assert_eq!(step(&mut echo, 800, None, "$ abcd"), "$ abcd");
+		assert_eq!(step(&mut echo, 810, None, "$ abc"), "$ abc");
+		assert_eq!(step(&mut echo, 820, Some(2), "$ abc"), "$ abc");
+		echo.typed(3, "d", 830);
+		assert_eq!(step(&mut echo, 1_230, None, "$ abcd"), "$ abcd");
+		assert_eq!(step(&mut echo, 1_240, Some(3), "$ abcd"), "$ abcd");
+	}
+
+	#[test]
 	fn another_screen_that_reads_the_same_is_asked_anew() {
 		let line = ["$", " ", "a", "b"].map(String::from);
 		let seen = |column| Seen { line: 0, column, is_visible: true, columns: 40, cells: &line[..column] };
@@ -820,6 +852,8 @@ mod tests {
 		far.press('x');
 		far.wait(100);
 		far.press('\u{8}');
+		// Nor with a picture of something else in the meantime, as a bell.
+		far.tell(None);
 		for _ in 0..90 {
 			far.wait(10);
 			assert_eq!(far.shown(), "> ab|");
