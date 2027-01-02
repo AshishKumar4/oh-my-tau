@@ -17,9 +17,9 @@
  * - How much is on the way comes from WebSocket pings: the phone's pong for a ping comes after every byte before it
  *   arrived. A pong that takes longer than the shortest of late tells of a queue on the line, and less goes; one that does
  *   not, while more waited, lets more go. So what is on its way fills the line with hardly a queue, and a letter's screen
- *   waits some hundredths of a second behind it. Bytes a second are not measured: a page is a fifth of its size on the
- *   line, a film all of it, and pongs a dropout held back come all at once. A phone that answers no ping gets frames as
- *   they come, as before.
+ *   waits some tenths of a second behind it on a far line. Bytes a second are not measured: a page is a fifth of its size
+ *   on the line, a film all of it, and pongs a dropout held back come all at once. A phone that answers no ping gets
+ *   frames as they come, as before.
  * - A transport without pings of its own, as `omp remote stdio` over ssh, sends them as frames, `{t:"ping", n}`, once
  *   its client said it answers them with `{op:"pong", n:0}`; the client answers each as it reads it, `{op:"pong", n}`.
  *   Until then its frames go as they come, at the pace of the pipe.
@@ -99,8 +99,8 @@ interface Mark {
 	at: number;
 	/** Bytes that were on their way with it. */
 	flight: number;
-	/** More waited than could go. */
-	full: boolean;
+	/** More waited behind it than the window let go. */
+	full?: boolean;
 }
 
 export class Outbox {
@@ -115,8 +115,6 @@ export class Outbox {
 	/** Round trips seen lately, with when: each is shorter than those after it, so the first is the shortest of all. */
 	readonly #trips: { at: number; ms: number }[] = [];
 	#window = FIRST_WINDOW;
-	/** Up to here it grows fast: where a queue began last, or none did yet. */
-	#sure = MOST_WINDOW;
 	/** The newest mark that was out when it changed last: those up to it tell of the line as it was before. */
 	#changedAt = 0;
 	/** Whether the phone answers pings; undefined until it did or the patience ran out. */
@@ -255,12 +253,14 @@ export class Outbox {
 		const part = now - this.#urgentAt < TYPING_MS ? QUEUE_TYPING : QUEUE_LOADING;
 		const allowed = shortest + Math.max(QUEUE_MS, shortest * part);
 		const before = this.#window;
-		if (ms > allowed) {
-			// As much as would have been there in time, and a little more: a round trip with too little is lost to the line.
-			this.#sure = Math.max(LEAST_WINDOW, (confirmed.flight * allowed * 1.25) / ms);
-			this.#window = Math.max(LEAST_WINDOW, Math.floor(Math.min(before, Math.max(this.#sure, before / 4))));
-		} else if (confirmed.full)
-			this.#window = Math.min(MOST_WINDOW, before < this.#sure ? before * 2 : before + LEAST_WINDOW / 2);
+		// As much as would be there just in time. One trip alone may be a dropout's: it halves the window at most.
+		const fits =
+			ms > allowed
+				? Math.max(before / 2, Math.min(before, (confirmed.flight * allowed) / ms))
+				: confirmed.full
+					? before * Math.min(2, allowed / ms)
+					: before;
+		this.#window = Math.round(Math.min(MOST_WINDOW, Math.max(LEAST_WINDOW, fits)));
 		if (this.#window !== before) this.#changedAt = this.#nextMark - 1;
 	}
 
@@ -292,16 +292,19 @@ export class Outbox {
 	}
 
 	#pump(): void {
+		let full = false;
 		while (!this.#held && this.#queue.length > 0) {
 			const paced = this.#paced();
 			if (paced && this.#inFlight >= this.window) {
 				this.#awaitPong();
+				full = true;
 				break;
 			}
 			const at = this.#next();
 			// What is followed ahead of need fills half the window at most: what the user asks next waits less.
 			if (paced && this.#queue[at]!.later && this.#inFlight >= this.window / 2) {
 				this.#awaitPong();
+				full = true;
 				break;
 			}
 			const [waiting] = this.#queue.splice(at, 1);
@@ -314,6 +317,9 @@ export class Outbox {
 			if (waiting!.sent) queueMicrotask(waiting!.sent);
 		}
 		this.#mark();
+		// Told once something waits, not as the mark goes: a file makes its next piece only when the one before went.
+		const newest = this.#marks.at(-1);
+		if (full && newest) newest.full = true;
 		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
 		if (this.#stuck && this.flowing) {
 			this.#stuck = false;
@@ -363,7 +369,7 @@ export class Outbox {
 		if (this.#marks.length > 0 && upTo - lastUpTo < this.window / 2) return;
 		if (this.#marks.length >= MAX_PINGS) return;
 		const mark = this.#nextMark++;
-		this.#marks.push({ mark, upTo, at: this.#now(), flight: this.#inFlight, full: this.#queue.length > 0 });
+		this.#marks.push({ mark, upTo, at: this.#now(), flight: this.#inFlight });
 		this.#firstPingAt ??= this.#now();
 		this.#wire.ping(mark);
 	}

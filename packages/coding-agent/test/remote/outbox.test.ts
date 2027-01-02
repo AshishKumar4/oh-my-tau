@@ -67,10 +67,10 @@ describe("a phone's outbox", () => {
 
 	/**
 	 * A line of `perMs` bytes a millisecond, `oneWay` ms long, that stands still for `still` ms of each `every`: a film
-	 * crosses it, and from 6 s on the user types, a letter each 400 ms. Tells how long the letters took, and how much of the
-	 * line the film used before.
+	 * crosses it, and from 6 s on the user types, a letter each 400 ms. Tells how long the letters took,
+	 * the first ones by themselves, and how much of the line the film used before.
 	 */
-	function filmOver({
+	async function filmOver({
 		perMs,
 		oneWay,
 		every = 1,
@@ -90,8 +90,17 @@ describe("a phone's outbox", () => {
 			at(lastDown, go);
 		};
 		const film = "f".repeat(PIECE);
+		// A file goes a piece after the other: the next is made once the one before went to the socket.
+		let isWaiting = false;
 		const fill = () => {
-			while (outbox.flowing) outbox.send(film, "film");
+			if (isWaiting || !outbox.flowing) return;
+			isWaiting = true;
+			outbox.send(film, "film", {
+				sent: () => {
+					isWaiting = false;
+					fill();
+				},
+			});
 		};
 		const outbox: Outbox = new Outbox(
 			{
@@ -120,26 +129,35 @@ describe("a phone's outbox", () => {
 		for (let next = due.shift(); next && next.at < 38_000; next = due.shift()) {
 			now = next.at;
 			next.go();
-			fill();
+			// A sender hears that its frame went after the send returned.
+			await Bun.sleep(0);
 		}
+		// What the film had put on the line before the first letter has to leave it first.
+		const first = Math.max(...letters.splice(0, 8));
 		letters.sort((a, b) => a - b);
-		return { used, middle: letters[letters.length >> 1]!, late: letters[Math.floor(letters.length * 0.95)]! };
+		return {
+			used,
+			first,
+			middle: letters[letters.length >> 1]!,
+			late: letters[Math.floor(letters.length * 0.95)]!,
+		};
 	}
 
-	it("shows a letter soon while a film crosses a far line, and uses the line while nobody types", () => {
-		for (const [name, line, middle, late] of [
-			["over the ocean", { perMs: 92, oneWay: 160 }, 800, 1_300],
-			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 900, 2_200],
-			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 450, 700],
+	it("shows a letter soon while a film crosses a far line, and uses the line while nobody types", async () => {
+		for (const [name, line, first, middle, late] of [
+			["over the ocean", { perMs: 92, oneWay: 160 }, 1_500, 600, 1_000],
+			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 1_700, 800, 1_700],
+			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 600, 300, 450],
+			// It holds far more than what goes at first.
+			["wide and far", { perMs: 2_500, oneWay: 100 }, 1_000, 250, 400],
 		] as const) {
-			const film = filmOver(line);
-			expect([name, film.middle < middle, film.late < late, film.used > 0.6, film]).toEqual([
+			const film = await filmOver(line);
+			expect({
 				name,
-				true,
-				true,
-				true,
-				film,
-			]);
+				...film,
+				isSoon: film.first < first && film.middle < middle && film.late < late,
+				isUsed: film.used > 0.6,
+			}).toMatchObject({ name, isSoon: true, isUsed: true });
 		}
 	});
 
@@ -178,8 +196,9 @@ describe("a phone's outbox", () => {
 		// Several programs draw all the time: there is always a screen that could go.
 		for (let n = 0; n < 400; n++) outbox.send(screen(n, page(0).length), `v:${n % 4}`, { urgent: true });
 		while (out.slice(before).filter(text => text.startsWith('{"s"')).length < 20) pong(100);
-		const shares = out.slice(before).map(text => text.startsWith('{"s"'));
-		expect(shares.filter(isPage => !isPage).length).toBeLessThanOrEqual(21);
+		const pageAt = out.flatMap((text, at) => (at >= before && text.startsWith('{"s"') ? [at] : []));
+		// 20 pages, and hardly more screens among them.
+		expect(pageAt[19]! - before).toBeLessThanOrEqual(40);
 		while (out.length < 440) pong(100);
 		// A list that changes all the time takes no turn of a page's.
 		const change = '{"t":"sessions","changed":[{"pid":1}]}';
