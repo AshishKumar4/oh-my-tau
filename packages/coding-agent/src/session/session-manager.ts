@@ -21,7 +21,6 @@ import {
 	isEnotdir,
 	isEnotempty,
 	isFsError,
-	isRecord,
 	logger,
 	pathIsWithin,
 	spillIdOfFileName,
@@ -41,7 +40,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { ColdHistory, coldEntryBytes, materializeEntry, persistedLine } from "./cold-history";
+import { ColdHistory, coldEntryBytes, isColdEntry, materializeEntry, persistedLine } from "./cold-history";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -151,11 +150,7 @@ import {
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
-import {
-	forgetExternalizedBlobs,
-	prepareEntryForPersistence,
-	withStoredSnapcompactFrames,
-} from "./session-persistence";
+import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
@@ -1338,6 +1333,11 @@ export class SessionManager {
 	 */
 	#cold: ColdHistory | undefined;
 	#coldRevision = 0;
+	/**
+	 * Whether gc reads the journal this session writes (`isReadByGc`). Where it does not, nothing keeps a blob the
+	 * journal names: snapcompact frames are held as bytes, not as references the context reads back later.
+	 */
+	#gcReads = true;
 	/** The history index a cold load would write with the lines it walked, until it is written. */
 	#historyIndexWrite: HistoryIndexWrite | undefined;
 	/** The last entry of the active branch its reader keeps itself ({@link setReaderHeldThrough}). */
@@ -1606,7 +1606,7 @@ export class SessionManager {
 		}
 		const foreign = this.#foreignEntriesIn(content);
 		if (!foreign) return this.#moveOffSessionFile("replaced");
-		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
+		resolveBlobRefsInEntriesSync(foreign, this.#blobs, { frames: !this.#gcReads });
 		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
 		return contested;
 	}
@@ -1630,7 +1630,7 @@ export class SessionManager {
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		const foreign = this.#foreignEntriesIn(content);
 		if (!foreign) return this.#moveOffSessionFile("replaced");
-		await resolveBlobRefsInEntries(foreign, this.#blobs);
+		await resolveBlobRefsInEntries(foreign, this.#blobs, { frames: !this.#gcReads });
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
 		return contested;
@@ -1917,10 +1917,11 @@ export class SessionManager {
 		return persisted?.text ?? this.#serializedLine(entry);
 	}
 
-	#serializedLine(entry: FileEntry): string {
+	/** `entry`'s line, its blobs put in `blobs` (the session's store, or a projection that only hashes). */
+	#serializedLine(entry: FileEntry, blobs: BlobStore = this.#blobs): string {
 		// A full rewrite reads cold payloads into a copy, so serializing history never warms it.
 		const persisted = entry.type === "session" ? entry : materializeEntry(entry);
-		return `${stringifyJson(prepareEntryForPersistence(persisted, this.#blobs)) ?? "null"}\n`;
+		return `${stringifyJson(prepareEntryForPersistence(persisted, blobs)) ?? "null"}\n`;
 	}
 
 	/**
@@ -1930,10 +1931,24 @@ export class SessionManager {
 	#adoptPublishedFile(sessionFile: string, revision: number): void {
 		if (!(this.#storage instanceof FileSessionStorage) || this.#released) return;
 		const gcReads = isReadByGc(sessionFile);
+		this.#gcReads = gcReads;
 		if (this.#cold) this.#cold.reattach(sessionFile, gcReads);
 		else this.#cold = new ColdHistory(sessionFile, this.#blobs, gcReads);
 		this.#coldRevision = revision;
+		// Cooling first brings back what the file only names by blob, then the frames of all that stays are read in.
 		this.#coolHistory();
+		if (!gcReads) this.#holdFrames();
+	}
+
+	/** Read into memory the snapcompact frames warm compactions hold as blob references (see {@link #gcReads}). */
+	#holdFrames(): void {
+		const compactions = this.#entries.filter(entry => entry.type === "compaction" && !isColdEntry(entry));
+		try {
+			resolveBlobRefsInEntriesSync(compactions, this.#blobs, { frames: true });
+		} catch (error) {
+			// The file is published; frames the blob store cannot give back now stay references, as a load leaves them.
+			logger.warn("Snapcompact frames could not be read into memory", { error: String(error) });
+		}
 	}
 
 	/**
@@ -2030,24 +2045,23 @@ export class SessionManager {
 	 * ({@link setReaderHeldThrough}), and every other branch. Checkpoint and rewind entries stay warm: session setup
 	 * scans the whole branch for them. Skipped while memory may hold edits the file lacks.
 	 */
-	#coolHistory(): void {
+	#coolHistory(recoolWarmed = this.#readerHeldThrough !== undefined): void {
 		const cold = this.#cold;
 		if (!cold || this.#released || this.#rewriteRequired || this.#coldRevision !== this.#bodyRevision) return;
 		const hot = this.#hotHistory();
-		const held = this.#readerHeldThrough;
 		// A converted copy kept for the next request would hold the payload that just went to disk. What a read
-		// warmed goes back to disk only under a reader that holds it: any other lane keeps it as it always did.
+		// warmed goes back to disk under a reader that holds it, and when the branch read changes (`recoolWarmed`);
+		// any other lane keeps it as it always did.
 		cold.cool(
 			this.#entries,
 			entry => hot.has(entry) || holdsCheckpointState(entry),
-			entry => this.#serializedLine(entry).slice(0, -1),
-			// A snapcompact archive as the file holds it: its frames in the blob store, which the context reads back.
-			(key, value) =>
-				key === "preserveData" && isRecord(value) ? withStoredSnapcompactFrames(value, this.#blobs) : value,
+			(entry, blobs) => this.#serializedLine(entry, blobs).slice(0, -1),
 			entry => {
 				if (entry.type === "message") forgetConversion(entry.message);
+				// A watcher's copy holds the compaction's frames inline: it takes the cold one, which reads them back.
+				else if (entry.type === "compaction") this.noteMemoryOnlyChange(entry);
 			},
-			held !== undefined,
+			recoolWarmed,
 		);
 	}
 
@@ -3047,6 +3061,7 @@ export class SessionManager {
 		const resolvedSessionFile = path.resolve(sessionFile);
 		// A long session file loads as its history's skeletons, the payloads left on disk (`history-index.ts`).
 		const gcReads = isReadByGc(resolvedSessionFile);
+		this.#gcReads = gcReads;
 		const coldLoad =
 			loadedSession || !(this.#storage instanceof FileSessionStorage)
 				? undefined
@@ -3089,7 +3104,7 @@ export class SessionManager {
 
 		const migrated = migrateToCurrentVersion(fileEntries);
 		// A skeleton holds each payload left on disk as null: nothing there to resolve, and nothing read back.
-		await resolveBlobRefsInEntries(fileEntries, this.#blobs);
+		await resolveBlobRefsInEntries(fileEntries, this.#blobs, { frames: !gcReads });
 		if (coldLoad)
 			this.#cold = ColdHistory.fromSkeletons(
 				resolvedSessionFile,
@@ -4960,7 +4975,8 @@ export class SessionManager {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
-		this.#coolHistory();
+		// What the branch left warmed when the model read it goes back to disk.
+		this.#coolHistory(true);
 		this.#notifyNavigation();
 	}
 
@@ -4968,7 +4984,7 @@ export class SessionManager {
 	resetLeaf(): void {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(null);
-		this.#coolHistory();
+		this.#coolHistory(true);
 		this.#notifyNavigation();
 	}
 

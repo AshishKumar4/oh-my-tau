@@ -207,22 +207,6 @@ function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: 
 		: { ...persisted, withoutThinking: { ...view, archive: viewArchive } };
 }
 
-/**
- * `preserveData` as the session file holds it and a load reads it back: the snapcompact archive's frames in the blob
- * store, each frame's `data` its reference, every other field as it is. Context rebuilding reads a referenced frame
- * when it picks it (`resolveFrameData`), as it does for every compaction a resumed session loaded, so a running
- * session keeps one small reference per frame, not the base64 of every frame each of its compactions drew.
- */
-export function withStoredSnapcompactFrames(
-	preserveData: Record<string, unknown> | undefined,
-	blobStore: BlobStore,
-): Record<string, unknown> | undefined {
-	const archive = preserveData?.[SNAPCOMPACT_PRESERVE_KEY];
-	if (!preserveData || !isRecord(archive)) return preserveData;
-	const stored = persistSnapcompactArchive(archive, blobStore);
-	return stored === archive ? preserveData : { ...preserveData, [SNAPCOMPACT_PRESERVE_KEY]: stored };
-}
-
 function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>): boolean {
 	if (persistenceNodeNeedsRewrite(archive.frames, SNAPCOMPACT_FRAMES_KEY)) return true;
 	const view = archive.withoutThinking;

@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import { BLOB_PREFIX } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
-import type { BlobStore } from "./blob-store";
+import { type BlobStore, ProjectedBlobs } from "./blob-store";
 import type { SessionEntry, SessionMessageEntry } from "./session-entries";
 import { resolveBlobRefsInEntriesSync } from "./session-loader";
 
@@ -227,6 +227,23 @@ export function lineDigest(bytes: Uint8Array, seed: number): string {
 function provenBytes(ref: LineRef): Buffer | undefined {
 	const bytes = ref.file.read(ref.offset, ref.length);
 	return lineDigest(bytes, ref.seed) === ref.digest ? bytes : undefined;
+}
+
+/**
+ * `onDisk` as it gives memory back: where it holds a reference `projected` made of the very string memory holds at
+ * that place (an image's base64, a data URL, a frame), that string; everything else as it is.
+ */
+function readBackAs(onDisk: unknown, live: unknown, projected: ProjectedBlobs): unknown {
+	if (typeof onDisk === "string") {
+		return typeof live === "string" && onDisk !== live && projected.gaveRefFor(onDisk, live) ? live : onDisk;
+	}
+	if (Array.isArray(onDisk)) {
+		return Array.isArray(live) ? onDisk.map((item, index) => readBackAs(item, live[index], projected)) : onDisk;
+	}
+	if (!isRecord(onDisk) || !isRecord(live)) return onDisk;
+	const out: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(onDisk)) out[key] = readBackAs(value, Reflect.get(live, key), projected);
+	return out;
 }
 
 /** The entry as its line holds it, with blob refs resolved the way a load resolves them. */
@@ -588,14 +605,17 @@ export class ColdHistory {
 	 * history reads now. Entries a read warmed go cold again at the line they were read from.
 	 *
 	 * A cold entry still reading a file published before moves to its line here when that line has the digest of the
-	 * one it read; any other comes back into memory from the file it read, and is then a warm entry like the rest: no
-	 * cold entry keeps an earlier file open once this file holds the entries.
+	 * one it read (and, if the line names a blob, this is a file gc reads); any other comes back into memory from the
+	 * file it read, and is then a warm entry like the rest: no cold entry keeps an earlier file open once this file
+	 * holds the entries.
 	 *
 	 * A payload key of a warm entry goes to disk at its line only while the line holds it as a rewrite would write it
-	 * now (`lineOf`), so the file is the same whether it stays warm or not, and reads it back as memory holds it, or
-	 * as `storedForm` holds it (a snapcompact archive whose frames the blob store keeps, which the context reads back
-	 * alike), so what the model is sent never changes; a key the line holds otherwise (what persistence takes out of
-	 * it, such as a signature another record repeats) stays in memory. A rewrite copies the line only while the rest
+	 * now (`lineOf`, projecting through the `blobs` it is given), so the file is the same whether it stays warm or
+	 * not, and gives back what memory holds: the same, but for references the projection made of memory's own values
+	 * (an image, a snapcompact frame, which a read or the context takes from the blob store), so what the model is
+	 * sent never changes. A key the line holds otherwise (what persistence takes out of it, such as a signature
+	 * another record repeats) stays in memory. The decision reads the file only: the projection hashes, it writes no
+	 * blob, and no blob is read. A rewrite copies the line only while the rest
 	 * of the entry is what the line holds; one changed since its line was written is written anew. A line that names a
 	 * blob lets its payload go only in a file `gc` reads: that file keeps the blob.
 	 * Entries without a complete line in the file (still buffered, or never written) stay warm, and so does everything
@@ -605,8 +625,7 @@ export class ColdHistory {
 	cool(
 		entries: readonly SessionEntry[],
 		isHot: (entry: SessionEntry) => boolean,
-		lineOf: (entry: SessionEntry) => string,
-		storedForm: (key: string, value: unknown) => unknown,
+		lineOf: (entry: SessionEntry, blobs: BlobStore) => string,
 		onCooled?: (entry: SessionEntry) => void,
 		/** Put back on disk what a read warmed, at the line it was read from. */
 		recoolWarmed = false,
@@ -620,7 +639,13 @@ export class ColdHistory {
 			const current = coldRefs.get(holder);
 			if (current && current.file !== file) {
 				const position = this.#pairing.position(entry);
-				if (position && position.length === current.length && position.digest === current.digest) {
+				// A line that names a blob moves only to a file gc reads: elsewhere the entry comes back into memory.
+				if (
+					position &&
+					position.length === current.length &&
+					position.digest === current.digest &&
+					(this.#gcReads || provenBytes(position)?.includes(BLOB_REF_MARK) === false)
+				) {
 					this.#pairing.forget(entry);
 					Object.assign(current, { file, offset: position.offset });
 					continue;
@@ -645,17 +670,16 @@ export class ColdHistory {
 			const found = this.#readLine(entry, line, lineOf);
 			if (!found || (!this.#gcReads && found.bytes.includes(BLOB_REF_MARK))) continue;
 			const raw = payloadHolder(found.raw);
-			const read = payloadHolder(found.read);
 			const written = payloadHolder(found.written);
 			const keys = fields.keys.filter(key => {
 				if (!Object.hasOwn(holder, key)) return false;
 				const value = Reflect.get(holder, key);
 				if (value === undefined) return false;
+				const onDisk = Reflect.get(raw, key);
 				// The line holds the key as a rewrite would write it now,
-				if (stringifyJson(Reflect.get(raw, key)) !== stringifyJson(Reflect.get(written, key))) return false;
-				// and reads it back as memory holds it, or as its stored form, which the context reads back alike.
-				const onDisk = stringifyJson(Reflect.get(read, key));
-				return onDisk === stringifyJson(value) || onDisk === stringifyJson(storedForm(key, value));
+				if (stringifyJson(onDisk) !== stringifyJson(Reflect.get(written, key))) return false;
+				// and gives back what memory holds.
+				return stringifyJson(readBackAs(onDisk, value, found.projected)) === stringifyJson(value);
 			});
 			if (keys.length === 0) continue;
 			// A rewrite copies the line while the entry is what the line holds. One whose other fields changed since
@@ -672,18 +696,19 @@ export class ColdHistory {
 	}
 
 	/**
-	 * What `line` holds for `entry`: as its bytes parse (`raw`), as a load reads them back (`read`), and what a rewrite
-	 * would write for the entry now (`written`). Undefined when the file no longer holds the line, or it is no record
-	 * of the entry.
+	 * What `line` holds for `entry` as its bytes parse (`raw`), and what a rewrite would write for the entry now
+	 * (`written`), projected through `projected`, which holds what the projection would have stored. Undefined when
+	 * the file no longer holds the line, or it is no record of the entry.
 	 */
 	#readLine(
 		entry: SessionEntry,
 		line: LineRef,
-		lineOf: (entry: SessionEntry) => string,
-	): { raw: SessionEntry; read: SessionEntry; written: SessionEntry; bytes: Buffer } | undefined {
+		lineOf: (entry: SessionEntry, blobs: BlobStore) => string,
+	): { raw: SessionEntry; written: SessionEntry; projected: ProjectedBlobs; bytes: Buffer } | undefined {
+		const projected = new ProjectedBlobs(this.#blobs.dir);
 		let written: SessionEntry;
 		try {
-			written = JSON.parse(lineOf(entry));
+			written = JSON.parse(lineOf(entry, projected));
 		} catch {
 			// An entry that cannot be written now is no line's: it stays warm, and the rewrite that meets it says why.
 			return undefined;
@@ -691,18 +716,14 @@ export class ColdHistory {
 		const bytes = provenBytes(line);
 		// The file no longer holds the line as it was paired (another writer changed it): the entry stays warm.
 		if (!bytes) return undefined;
-		const text = bytes.toString("utf8");
 		let raw: SessionEntry;
-		let read: SessionEntry;
 		try {
-			raw = JSON.parse(text);
-			read = JSON.parse(text);
+			raw = JSON.parse(bytes.toString("utf8"));
 		} catch {
 			// Not a record: no entry's line.
 			return undefined;
 		}
 		if (raw.id !== entry.id) return undefined;
-		resolveBlobRefsInEntriesSync([read], this.#blobs);
-		return { raw, read, written, bytes };
+		return { raw, written, projected, bytes };
 	}
 }

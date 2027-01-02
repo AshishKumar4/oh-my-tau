@@ -627,16 +627,16 @@ function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobR
 
 /**
  * Collect the blob references in session image blocks and provider image URLs.
- * Snapcompact frames stay as references until context rebuilding selects them.
+ * Snapcompact frames stay as references until context rebuilding selects them, unless `frames` asks for them too.
  */
-function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
-	if (key !== "frames" && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
+function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string, frames = false): void {
+	if ((frames || key !== "frames") && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
 		sites.push(fieldSite(value, "data", value.data, false));
 		return;
 	}
 
 	if (Array.isArray(value)) {
-		for (const item of value) collectBlobRefSites(item, sites, key);
+		for (const item of value) collectBlobRefSites(item, sites, key, frames);
 		return;
 	}
 
@@ -652,7 +652,7 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
-	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
+	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey, frames);
 }
 
 /**
@@ -697,10 +697,10 @@ function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
 	});
 }
 
-function blobRefSites(values: readonly unknown[]): BlobRefSite[] {
+function blobRefSites(values: readonly unknown[], frames = false): BlobRefSite[] {
 	const sites: BlobRefSite[] = [];
 	for (const value of values) {
-		if (containsBlobRef(value)) collectBlobRefSites(value, sites);
+		if (containsBlobRef(value)) collectBlobRefSites(value, sites, undefined, frames);
 	}
 	return sites;
 }
@@ -709,11 +709,11 @@ function blobSiteKey(site: BlobRefSite): string {
 	return `${site.asDataUrl ? "url" : "base64"}:${site.ref}`;
 }
 
-async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
+async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore, frames = false): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
 	await Promise.all(
-		blobRefSites(values).map(async site => {
+		blobRefSites(values, frames).map(async site => {
 			const key = blobSiteKey(site);
 			let data = resolved.get(key);
 			if (!data) {
@@ -741,15 +741,28 @@ function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	return sessionEntries;
 }
 
+/** What {@link resolveBlobRefsInEntries} restores besides images: snapcompact frames too, for a journal gc does not read. */
+export interface BlobResolution {
+	frames?: boolean;
+}
+
 /** Restore the image data that persistence externalized to the blob store, in place. */
-export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
-	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
+export async function resolveBlobRefsInEntries(
+	entries: FileEntry[],
+	blobStore: BlobStore,
+	options?: BlobResolution,
+): Promise<void> {
+	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore, options?.frames);
 }
 
 /** Synchronous {@link resolveBlobRefsInEntries}. */
-export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: BlobStore): void {
+export function resolveBlobRefsInEntriesSync(
+	entries: FileEntry[],
+	blobStore: BlobStore,
+	options?: BlobResolution,
+): void {
 	const resolved = new Map<string, string>();
-	for (const site of blobRefSites(entriesForBlobResolution(entries))) {
+	for (const site of blobRefSites(entriesForBlobResolution(entries), options?.frames)) {
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
