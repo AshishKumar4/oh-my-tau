@@ -50,6 +50,11 @@ export interface Step {
 	pane?: { id: string; pid: number };
 	/** Something the client sent since the step before went nowhere. */
 	lost?: true;
+	/**
+	 * This picture is complete up to the client's input of that number: it holds what the program made of it, and
+	 * nothing that came after. 0 in the first step; then once for each number that is newest for a moment.
+	 */
+	typed?: number;
 	end?: string;
 }
 

@@ -279,8 +279,7 @@ impl PrefixLatch {
 	}
 }
 
-/// The cursor as the computer told it last, on line `line`, and what each column shows of the line of the guesses
-/// ([`TypedAhead::line`]), else of the cursor's.
+/// The cursor as the computer told it last, on line `line`, and what each column of that line shows.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SeenLine {
 	pub line: i64,
@@ -312,41 +311,47 @@ impl TypedAhead {
 		Arc::new(Self(Mutex::new(Echo::default())))
 	}
 
-	/// The line of what shows ahead; none while nothing is guessed.
-	pub fn line(&self) -> Option<i64> {
-		self.echo().line()
+	/// Whether something typed waits for its picture.
+	pub fn is_waiting(&self) -> bool {
+		self.echo().is_waiting()
 	}
 
-	pub fn typed(&self, text: String, seen: SeenLine, now_ms: u64) {
-		self.echo().typed(&text, seen.seen(), now_ms);
+	/// `text` was typed, as input `number`: they count up from 1 in each opening of the view.
+	pub fn typed(&self, number: u64, text: String, now_ms: u64) {
+		self.echo().typed(number, &text, now_ms);
 	}
 
 	/// The key that takes back the letter before the cursor.
-	pub fn erased(&self, seen: SeenLine, now_ms: u64) {
-		self.echo().erased(seen.seen(), now_ms);
+	pub fn erased(&self, number: u64, now_ms: u64) {
+		self.echo().erased(number, now_ms);
 	}
 
 	/// Anything else that went to the program.
-	pub fn other(&self, now_ms: u64) {
-		self.echo().other(now_ms);
+	pub fn other(&self, number: u64, now_ms: u64) {
+		self.echo().other(number, now_ms);
 	}
 
-	/// The computer told of the screen.
-	pub fn stepped(&self, seen: SeenLine, now_ms: u64) {
-		self.echo().stepped(seen.seen(), now_ms);
+	/// The computer told of the screen; `done`: this picture is complete up to that input.
+	pub fn stepped(&self, seen: SeenLine, done: Option<u64>, now_ms: u64) {
+		self.echo().stepped(seen.seen(), done, now_ms);
 	}
 
-	/// To be asked every now and then while [`TypedAhead::line`] is one: what the screen never told of ends.
+	/// To be asked every now and then while something waits: what the program never showed ends.
 	pub fn expire(&self, now_ms: u64) {
 		self.echo().expire(now_ms);
 	}
 
-	pub fn ahead(&self, now_ms: u64) -> Option<AheadText> {
-		let ahead = self.echo().ahead(now_ms)?;
+	pub fn ahead(&self) -> Option<AheadText> {
+		let ahead = self.echo().ahead()?;
 		Some(AheadText { line: ahead.line, column: column(ahead.column), text: ahead.text, cursor: column(ahead.cursor) })
 	}
 
-	/// The screen is another one now, of another size or pane.
+	/// The screen is another one now, of another size or the program's alternate one: told before its first picture.
+	pub fn changed(&self) {
+		self.echo().changed();
+	}
+
+	/// The view was opened anew, on the same program.
 	pub fn clear(&self) {
 		self.echo().clear();
 	}

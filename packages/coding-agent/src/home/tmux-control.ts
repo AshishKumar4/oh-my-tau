@@ -19,6 +19,8 @@ export interface ControlHandlers {
 	output(pane: string, data: Uint8Array): void;
 	/** A notification other than output, such as `%layout-change @1 …`, without its line end. */
 	notice(line: string): void;
+	/** It reads what panes write, and tmux pauses one for it once it fell behind: it is not to miss that. */
+	readonly follows?: boolean;
 }
 
 /** Which of the replies after one line of commands belong to it: asked with those so far, true while more do. */
@@ -34,6 +36,12 @@ export function commands(count: number): Expecting {
 	return replies => replies.length < count && replies.at(-1)?.ok !== false;
 }
 
+/**
+ * After this long without a word from tmux it is asked for one. Of a client that fell behind, tmux (3.6) can keep lines
+ * back until it has something else to write to it: that it paused a pane, or its reply to a command. The pane would show
+ * what it did then until the user typed.
+ */
+const STILL_MS = 500;
 /** How long reading a flood of output goes on before other work gets a turn. */
 const TURN_MS = 8;
 const NEWLINE = 0x0a;
@@ -68,6 +76,8 @@ interface Pending {
 	settled?: (replies: Reply[]) => void;
 	/** tmux may take its time with it: it runs what the user bound to a key, such as a script. */
 	patient: boolean;
+	/** Nobody waits for it: it only makes tmux say something. */
+	isNudge: boolean;
 	done: PromiseWithResolvers<Reply[]>;
 }
 
@@ -92,6 +102,9 @@ export class TmuxControl {
 	#over = false;
 	#waiting: Timer | undefined;
 	#rest = new Uint8Array(0);
+	/** When tmux said something last, and the timer that asks for a word once all is still after it. */
+	#stirredAt = 0;
+	#still: Timer | undefined;
 
 	/**
 	 * Starts `command`, a `tmux … -C attach-session …` with `env`, once its tmux is one whose control mode cannot end
@@ -118,22 +131,47 @@ export class TmuxControl {
 	 * before the parser reads on: what comes after the last reply comes after it.
 	 */
 	send(line: string, expecting: Expecting, { settled, patient = false }: Sending = {}): Promise<Reply[]> {
+		return this.#ask(line, { expecting, settled, patient, isNudge: false });
+	}
+
+	#ask(line: string, asked: Omit<Pending, "replies" | "done">): Promise<Reply[]> {
 		if (this.#over) return Promise.reject(new Error(this.#exit));
 		const done = Promise.withResolvers<Reply[]>();
-		this.#pending.push({ expecting, replies: [], settled, patient, done });
+		this.#pending.push({ ...asked, replies: [], done });
 		if (!this.#waiting) this.#wait();
 		this.#child.stdin.write(encoder.encode(`${line}\n`));
 		this.#child.stdin.flush();
 		return done.promise;
 	}
 
+	/** tmux said something, other than the word it was asked for: once it says no more, it is asked for one. */
+	#stir(): void {
+		if (!this.#handlers.follows) return;
+		this.#stirredAt = performance.now();
+		this.#still ??= setTimeout(() => this.#isStill(), STILL_MS);
+	}
+
+	#isStill(): void {
+		this.#still = undefined;
+		if (this.#over) return;
+		const left = this.#stirredAt + STILL_MS - performance.now();
+		if (left > 1) this.#still = setTimeout(() => this.#isStill(), left);
+		else
+			// Nothing to do for a server that runs, and no hook of the user's runs after it, as after most commands.
+			void this.#ask("start-server", { expecting: commands(1), patient: false, isNudge: true }).catch(
+				() => undefined,
+			);
+	}
+
 	/**
 	 * A while for tmux to answer the first line that waits, from the last reply on, unless that line may take its time:
 	 * a client whose commands tmux leaves unanswered ends, for the replies after them could not be told apart any more.
+	 * The word it is asked for when all is still has no such time: nobody waits for it, and a terminal nobody types in
+	 * goes on once tmux does.
 	 */
 	#wait(): void {
 		clearTimeout(this.#waiting);
-		const first = this.#pending[0];
+		const first = this.#pending.find(pending => !pending.isNudge);
 		this.#waiting =
 			first && !first.patient
 				? setTimeout(() => {
@@ -169,6 +207,7 @@ export class TmuxControl {
 		this.#over = true;
 		this.#exit = why;
 		clearTimeout(this.#waiting);
+		clearTimeout(this.#still);
 		for (const pending of this.#pending.splice(0)) pending.done.reject(new Error(why));
 	}
 
@@ -228,6 +267,7 @@ export class TmuxControl {
 			} else block.reply.lines.push(text);
 			return;
 		}
+		if (startsWith(line, "%output ") || startsWith(line, "%extended-output ")) this.#stir();
 		if (startsWith(line, "%output ")) {
 			const space = line.indexOf(0x20, 8);
 			this.#handlers.output(decoder.decode(line.subarray(8, space)), unescape(line, space + 1));
@@ -254,6 +294,7 @@ export class TmuxControl {
 	#replied(reply: Reply): void {
 		const pending = this.#pending[0];
 		if (!pending) return;
+		if (!pending.isNudge) this.#stir();
 		pending.replies.push(reply);
 		if (!pending.expecting(pending.replies)) {
 			this.#pending.shift();

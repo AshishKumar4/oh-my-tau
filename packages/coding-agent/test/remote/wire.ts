@@ -197,18 +197,37 @@ export interface Line {
 	ms: number;
 }
 
+/** One way of a slow line: what goes in comes out `ms` later, `bytesPerSecond` at the most, and in its order. */
+export class Way {
+	readonly #under: (() => void)[] = [];
+	/** When it has carried all it was given. */
+	#freeAt = 0;
+
+	constructor(
+		readonly ms: number,
+		readonly bytesPerSecond = Number.POSITIVE_INFINITY,
+	) {}
+
+	carry(bytes: number, arrive: () => void): void {
+		const now = performance.now();
+		this.#freeAt = Math.max(now, this.#freeAt) + (bytes * 1000) / this.bytesPerSecond;
+		this.#under.push(arrive);
+		// Timers take whole milliseconds, so one due a little later may fire first: each brings what is next in line.
+		setTimeout(() => this.#under.shift()!(), this.#freeAt + this.ms - now);
+	}
+}
+
 /** One connection to a hub over a child's stdin and stdout, and the bytes that went each way. */
 export class Wire extends Frames implements AsyncDisposable {
 	readonly child: Bun.Subprocess<"pipe", "pipe", "pipe">;
 	bytesIn = 0;
 	bytesOut = 0;
-	readonly #line: Line | undefined;
-	/** When the slow line has delivered all the hub gave it. */
-	#freeAt = 0;
+	/** The slow line to the hub and back, if it is on one. */
+	readonly #line: { up: Way; down: Way } | undefined;
 
 	constructor(command: readonly string[], env?: Record<string, string>, keep = false, line?: Line) {
 		super(keep);
-		this.#line = line;
+		this.#line = line && { up: new Way(line.ms), down: new Way(line.ms, line.bytesPerSecond) };
 		this.child = Bun.spawn([...command], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		if (line) this.send({ op: "pong", n: 0 });
 		void this.#read();
@@ -236,17 +255,11 @@ export class Wire extends Frames implements AsyncDisposable {
 				take(chunk);
 				continue;
 			}
-			// Each chunk arrives once the line carried it, in order: timers due later fire later.
-			const now = performance.now();
-			this.#freeAt = Math.max(now, this.#freeAt) + chunk.length / (line.bytesPerSecond / 1000);
 			const arrived = Promise.withResolvers<void>();
-			setTimeout(
-				() => {
-					take(chunk);
-					arrived.resolve();
-				},
-				this.#freeAt + line.ms - now,
-			);
+			line.down.carry(chunk.length, () => {
+				take(chunk);
+				arrived.resolve();
+			});
 			last = arrived.promise;
 		}
 		await last;
@@ -265,7 +278,7 @@ export class Wire extends Frames implements AsyncDisposable {
 			this.child.stdin.write(text);
 			this.child.stdin.flush();
 		};
-		if (this.#line) setTimeout(write, this.#line.ms);
+		if (this.#line) this.#line.up.carry(text.length, write);
 		else write();
 	}
 

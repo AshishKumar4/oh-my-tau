@@ -96,6 +96,137 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 	);
 
 	keysTest(
+		"says which input a picture is complete up to: it holds all of that and nothing after it, however fast it is typed",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell();
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const view = new ScreenClient(wire, "a", 120);
+			view.open(pane, 100, 30, false);
+			await view.until(() => view.complete.has(0) && (view.text()[view.cursor[0]] ?? "") === "$");
+			const words = ": the quick brown fox jumps over";
+			for (const [at, letter] of [...words].entries()) {
+				view.send([{ t: letter }], 0, at + 1);
+				// As fingers do: some together, some apart.
+				await Bun.sleep([5, 20, 90, 140][at % 4]!);
+			}
+			await view.until(() => view.complete.has(words.length));
+			expect(view.complete.size).toBeGreaterThan(8);
+			view.complete.delete(0);
+			for (const [typed, line] of view.complete)
+				expect([typed, line]).toEqual([typed, `$ ${words.slice(0, typed)}`.trimEnd()]);
+			// A key no program answers counts as well, and so does one tmux does not know.
+			view.send([{ k: "F12" }], 0, words.length + 1);
+			view.send([{ k: "No-Such-Key" }], 0, words.length + 2);
+			await view.until(() => view.complete.has(words.length + 2));
+			// Nor is a picture complete up to a command that still runs, however long it takes.
+			view.send([{ c: "run-shell 'sleep 1'", n: 1 }], 0, words.length + 3);
+			const ran = wire.next(ranOf(1));
+			expect(await Promise.race([ran, view.until(() => view.complete.has(words.length + 3))])).toBeDefined();
+			await view.until(() => view.complete.has(words.length + 3));
+		},
+		60_000,
+	);
+
+	keysTest(
+		"goes on with a program that writes as its window takes the size of the view",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell([
+				"sh",
+				"-c",
+				"i=0; while :; do i=$((i+1)); printf '\\r%s ' $i; sleep 0.002; done",
+			]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			await wire.next(frame => frame.t === "ready");
+			// What it writes before its first picture is there comes from a pane nobody shows yet.
+			const still: number[] = [];
+			for (let at = 0; at < 24; at++) {
+				const view = new ScreenClient(wire, at);
+				view.open(pane, 80 + at, 24 + (at % 3));
+				await view.until(() => /\d/.test(view.text()[0] ?? ""));
+				const shown = view.text()[0];
+				await view.until(() => view.text()[0] !== shown, 1_000).catch(() => still.push(at));
+				wire.send({ v: view.v, close: true });
+				await Bun.sleep(100);
+			}
+			expect(still).toEqual([]);
+		},
+		60_000,
+	);
+
+	keysTest(
+		"goes on with a program that writes while the computer is too busy to open its view",
+		async () => {
+			await using home = new Home();
+			// Much at a time, as a program that draws its whole screen: a second of it is more than the pipes between hold.
+			const draws = `p=$(printf '%02500d' 0); i=0; while :; do i=$((i+1)); printf '\\033[H\\033[2J%s\\n%s' $i $p; sleep 0.01; done`;
+			const pane = await home.shell(["sh", "-c", draws]);
+			// A hook of the user's runs for what they do, not for what the computer asks by itself once all is still.
+			await home.tmux(["set-hook", "-g", "after-start-server", "set-option -g @asked yes"]).catch(() => undefined);
+			await home.tmux(["set-hook", "-g", "after-display-message", "set-option -ag @messages x"]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			await wire.next(frame => frame.t === "ready");
+			// tmux pauses a pane for a client a second behind: also while that takes the first picture of it, wherever in its
+			// opening it stands still.
+			const still: number[] = [];
+			for (const [at, ms] of [2, 5, 8, 12, 16, 20, 25, 30, 40, 60].entries()) {
+				const view = new ScreenClient(wire, `view ${at}`);
+				view.open(pane, 100, 30, false);
+				await Bun.sleep(ms);
+				wire.child.kill("SIGSTOP");
+				await Bun.sleep(1_600);
+				wire.child.kill("SIGCONT");
+				await view.until(() => /\d/.test(view.text()[0] ?? ""));
+				await Bun.sleep(700);
+				const shown = view.text()[0];
+				await Bun.sleep(700);
+				if (view.text()[0] === shown) still.push(ms);
+				wire.send({ v: view.v, close: true });
+				await Bun.sleep(300);
+			}
+			expect(still).toEqual([]);
+			const messages = async () => (await home.tmux(["show-options", "-gqv", "@messages"])).trim().length;
+			const idle = new ScreenClient(wire, "idle");
+			await home.tmux(["respawn-pane", "-k", "-t", /%\d+$/.exec(pane.id)![0], "printf quiet; sleep 60"]);
+			idle.open(
+				{ id: pane.id, pid: Number((await home.tmux(["display-message", "-p", "#{pane_pid}"])).trim()) },
+				100,
+				30,
+				false,
+			);
+			await idle.until(() => idle.text()[0] === "quiet");
+			const before = await messages();
+			await Bun.sleep(1_500);
+			expect(await messages()).toBe(before);
+		},
+		60_000,
+	);
+
+	keysTest(
+		"never shows what a program left as the one that took its pane over",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell(["sh", "-c", "printf 'Password: '; sleep 60"]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const view = new ScreenClient(wire, "a");
+			view.open(pane, 100, 30, false);
+			await view.until(() => view.text()[0] === "Password:");
+			const shown: string[] = [];
+			const apply = view.apply.bind(view);
+			view.apply = step => {
+				apply(step);
+				if (step.pane) shown.push(view.text()[0]!);
+			};
+			await home.tmux(["respawn-pane", "-k", "-t", /%\d+$/.exec(pane.id)![0], "printf 'another program'; sleep 60"]);
+			await view.until(() => view.text()[0] === "another program");
+			expect(shown).toHaveLength(1);
+			expect(shown[0]).not.toContain("Password");
+		},
+		60_000,
+	);
+
+	keysTest(
 		"never lets one client's command redirect another's typing",
 		async () => {
 			await using home = new Home();

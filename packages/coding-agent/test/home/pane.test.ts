@@ -525,8 +525,34 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 	);
 
 	windowsTest(
-		"comes back at once from a stopped server, puts the pane away within the time tmux has to answer, and goes in again once the server goes on",
+		"goes on with a pane nobody types in once a stopped server does, however long that took",
 		async () => {
+			await using lab = new Lab();
+			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "quiet", "--", ...LINES]);
+			const server = Number((await lab.tmux(["display-message", "-p", "#{pid}"])).trim());
+			await using pty = new Pty(66, 25);
+			await using home = new Home(lab, pty);
+			await home.listing("quiet");
+			await home.open();
+			// What Home asks as it opens the window has to be answered in time: the pane is one at rest.
+			await until(() => pty.sees("ready"), "the window's first frame");
+			await Bun.sleep(300);
+			process.kill(server, "SIGSTOP");
+			await Bun.sleep(7_000);
+			process.kill(server, "SIGCONT");
+			await Bun.sleep(300);
+			expect(pty.sees("tmux did not answer")).toBe(false);
+			pty.type("after\r");
+			await until(() => showing(lab, "=work:", "got:after"), "what was typed, in the same pane");
+			expect(home.inSidebar()).toBe(false);
+		},
+		TEST_MS,
+	);
+
+	// Home asks tmux for a word once all is still: what is typed after that waits no longer for its answer.
+	windowsTest.each([0, 800])(
+		"comes back at once from a stopped server, puts the pane away within the time tmux has to answer, and goes in again once the server goes on: typed %i ms after it stopped",
+		async still => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "stopped", "--", ...LINES]);
 			const server = Number((await lab.tmux(["display-message", "-p", "#{pid}"])).trim());
@@ -537,6 +563,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			const clients = await clientsOf(home.child.pid);
 			process.kill(server, "SIGSTOP");
 			try {
+				await Bun.sleep(still);
 				pty.type("unanswered\r");
 				const back = Date.now();
 				await home.back();

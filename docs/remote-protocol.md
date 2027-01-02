@@ -156,7 +156,7 @@ A client shows a pane without a terminal emulator of its own. The service keeps 
 | --- | --- |
 | `{v, op:"view", pane:{id, pid}, columns, rows, sizes}` | Opens a view; `v` is the client's name for it, a string or a number, new for each view |
 | `{v, ack:n}` | The client has step `n` |
-| `{v, input:[...], seen}` | What the user does, in order, and the last command whose outcome the user could see ([below](#one-stream)) |
+| `{v, input:[...], seen, typed}` | What the user does, in order, and the last command whose outcome the user could see ([below](#one-stream)). `typed` numbers the inputs of a view, from 1 up; without it no step tells of them |
 | `{v, size:[columns, rows]}` | The room changed |
 | `{v, sizes:true}` | Gives the window the size of the room again |
 | `{v, close:true}` | Closes the view. It has no answer. What was typed before still reaches the pane, also when the view closes before its first step, once the pane shows as the one named |
@@ -188,6 +188,7 @@ A view is a tmux client, attached to the pane's session as Home is. So tmux coun
 | `sizes: true \| false` | This view has the window's size now, or lost it |
 | `pane: {id, pid}` | The view shows this pane from now on: tmux made it the active one after the one before ended |
 | `lost: true` | Something this client sent since the step before went nowhere |
+| `typed: n` | With this step the picture is complete up to input `n`: it holds what the program made of it in 50 ms or more, and nothing this client sent after it. Another client can have typed in the same pane meanwhile. 0 in the first step; told anew with `pane`. A client shows what it typed since at the cursor of this picture, before the steps with it come |
 | `end: reason` | `closed`, `changed`, or a sentence for the user, with `lost: true` beside it when something was dropped. Nothing follows |
 
 Steps of a view come in order; acknowledge each one as it arrives. A step holds everything that changed since the one before, and they come never more than 60 a second, and only as fast as the network takes them. Two may always be on the way. More may follow while the oldest one on the way left less than a round trip ago, and a quarter more (at least 1/60 s): the round trip is the shortest the acks measured in the last 10 s, none when none came in that time. So on a long but fast network steps flow as they come, and on a slow one the acks come later and the steps wait: either way the screen shows the newest state about a round trip later, never a backlog. Answers of `lines` wait for the same: while the connection takes nothing more, they wait their turn, 64 at most; one more is answered with a sentence saying so.

@@ -14,29 +14,41 @@
  *   on a slow line those lines come less often.
  * - What waits is bounded as the socket bounds what it holds: more than 16 MiB waiting, as for a phone that reads
  *   nothing for long while much is said, ends the connection rather than drop a frame that what follows builds on.
- * - The line's pace comes from WebSocket pings: the phone's pong for a ping comes after every byte before it arrived,
- *   so the pongs tell the round trip and what the line delivers while it is kept busy, with no help from the app. On
- *   the way are twice the bytes the line holds (its best rate of late times its shortest round trip, as BBR keeps
- *   it): enough to keep it full, and a frame that waits waits about two round trips at most. A phone that answers no
- *   ping gets frames as they come, as before.
+ * - How much is on the way comes from WebSocket pings: the phone's pong for a ping comes after every byte before it
+ *   arrived. A pong that takes longer than the shortest of late tells of a queue on the line, and less goes; one that does
+ *   not, while more waited, lets more go. So what is on its way fills the line with hardly a queue, and a letter's screen
+ *   waits some tenths of a second behind it on a far line. Bytes a second are not measured: a page is a fifth of its size
+ *   on the line, a film all of it, and pongs a dropout held back come all at once. A phone that answers no ping gets
+ *   frames as they come, as before.
  * - A transport without pings of its own, as `omp remote stdio` over ssh, sends them as frames, `{t:"ping", n}`, once
  *   its client said it answers them with `{op:"pong", n:0}`; the client answers each as it reads it, `{op:"pong", n}`.
  *   Until then its frames go as they come, at the pace of the pipe.
  */
 
-/** How many bytes may be on their way before the line's pace is known, and at least. */
+/** How many bytes may be on their way at first. */
 const FIRST_WINDOW = 64 * 1024;
-/** Bytes on the way, in round trips of the line's best rate. */
-const GAIN = 2;
+/** And at least, however slow the line: the next frame always goes once this much is there. */
+const LEAST_WINDOW = 16 * 1024;
+const MOST_WINDOW = 4 * 1024 * 1024;
+/**
+ * What may queue on the line, in its round trips, and at least: little while the user is in a terminal, whose letters wait
+ * behind it, and while only streams ahead of need go, which what the user asks next waits behind; more else, which keeps
+ * an uneven line full for what is loaded.
+ */
+const QUEUE_LITTLE = 1 / 4;
+const QUEUE_LOADING = 2;
+const QUEUE_MS = 40;
+/** The user is in a terminal for this long after its last screen. */
+const TYPING_MS = 3_000;
 /** A frame this large or larger waits for the frames of other streams. */
 export const LARGE_FRAME = 4 * 1024;
 /**
  * The largest frame a stream that has much to send makes at a time, as a file in pieces: a word waits behind what is on
  * the way, at most a window and one frame, so one of these never holds it longer than half the least window does.
  */
-export const PIECE = FIRST_WINDOW / 2;
-/** Round trips and rates are those of this long. */
-const MEMORY_MS = 10_000;
+export const PIECE = LEAST_WINDOW;
+/** The shortest round trip is that of this long: a phone moves from one network to another. */
+const MEMORY_MS = 30_000;
 /** A phone that answered no ping in this long gets frames as they come. */
 const PONG_PATIENCE_MS = 5_000;
 const MAX_PINGS = 8;
@@ -86,6 +98,10 @@ interface Mark {
 	/** Bytes sent up to and with this mark. */
 	upTo: number;
 	at: number;
+	/** Bytes that were on their way with it. */
+	flight: number;
+	/** What waited behind it that the window did not let go, if anything did: what the user asked for, or only streams ahead. */
+	waits?: "asked" | "ahead";
 }
 
 export class Outbox {
@@ -97,12 +113,11 @@ export class Outbox {
 	#confirmed = 0;
 	#marks: Mark[] = [];
 	#nextMark = 1;
-	/** Round trips and delivery rates seen lately, with when. */
-	#trips: { at: number; ms: number }[] = [];
-	/** The line's best delivery rates of late, bytes a millisecond, with when; and the last pong, with whether the line
-	 * was kept busy since it. */
-	#rates: { at: number; perMs: number }[] = [];
-	#lastPong: { at: number; busy: boolean } | undefined;
+	/** Round trips seen lately, with when: each is shorter than those after it, so the first is the shortest of all. */
+	readonly #trips: { at: number; ms: number }[] = [];
+	#window = FIRST_WINDOW;
+	/** The newest mark that was out when it changed last: those up to it tell of the line as it was before. */
+	#changedAt = 0;
 	/** Whether the phone answers pings; undefined until it did or the patience ran out. */
 	#pongs: boolean | undefined;
 	/** Pings go as frames of a client that did not say yet that it answers them: none go, and frames as they come. */
@@ -115,6 +130,8 @@ export class Outbox {
 	#stuck = false;
 	/** Looks again once the patience for a first pong is over, so a queue never waits on a phone that answers none. */
 	#patience: NodeJS.Timeout | undefined;
+	/** When a screen of a terminal came last. */
+	#urgentAt = Number.NEGATIVE_INFINITY;
 	readonly #onFlowing: () => void;
 	readonly #now: () => number;
 
@@ -138,13 +155,9 @@ export class Outbox {
 		return this.#queue.reduce((bytes, { later, text }) => (later ? bytes : bytes + text.length), 0) < window;
 	}
 
-	/** Bytes that may be on their way now: twice what the line holds, once its pace is known. */
+	/** Bytes that may be on their way now. */
 	get window(): number {
-		const now = this.#now();
-		const trip = Math.min(...this.#trips.filter(t => now - t.at < MEMORY_MS).map(t => t.ms));
-		const rate = Math.max(...this.#rates.filter(r => now - r.at < MEMORY_MS).map(r => r.perMs));
-		if (!Number.isFinite(trip) || !Number.isFinite(rate)) return FIRST_WINDOW;
-		return Math.max(FIRST_WINDOW, Math.ceil(GAIN * trip * rate));
+		return this.#window;
 	}
 
 	/** Streams followed ahead of need. */
@@ -161,6 +174,7 @@ export class Outbox {
 	/** Queues `text` of `stream`. */
 	send(text: string, stream: string, { merge, barrier, urgent, sent }: How = {}): boolean {
 		if (this.#closed) return false;
+		if (urgent) this.#urgentAt = this.#now();
 		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
 			const merged = merge!(last.text, text);
@@ -223,18 +237,33 @@ export class Outbox {
 		this.#pongs = true;
 		const confirmed = this.#marks[at]!;
 		this.#marks = this.#marks.slice(at + 1);
-		const bytes = confirmed.upTo - this.#confirmed;
 		this.#confirmed = confirmed.upTo;
-		this.#trips = [...this.#trips.filter(t => now - t.at < MEMORY_MS), { at: now, ms: now - confirmed.at }];
-		// A rate counts only of a stretch the line was kept busy all along: one with gaps tells of the app, not the line.
-		const last = this.#lastPong;
-		if (last?.busy && now > last.at)
-			this.#rates = [
-				...this.#rates.filter(r => now - r.at < MEMORY_MS),
-				{ at: now, perMs: bytes / (now - last.at) },
-			];
+		this.#fit(confirmed, now);
 		this.#pump();
-		this.#lastPong = { at: now, busy: this.#queue.length > 0 || this.#inFlight >= this.window / 2 };
+	}
+
+	/** More may be on its way, or less, as the trip of `confirmed` tells. */
+	#fit(confirmed: Mark, now: number): void {
+		const ms = now - confirmed.at;
+		const trips = this.#trips;
+		while (trips.length > 0 && trips.at(-1)!.ms >= ms) trips.pop();
+		trips.push({ at: now, ms });
+		while (now - trips[0]!.at > MEMORY_MS) trips.shift();
+		// What is on its way now was sent under another window: it tells nothing of this one.
+		if (confirmed.mark <= this.#changedAt) return;
+		const shortest = trips[0]!.ms;
+		const little = now - this.#urgentAt < TYPING_MS || confirmed.waits === "ahead";
+		const allowed = shortest + Math.max(QUEUE_MS, shortest * (little ? QUEUE_LITTLE : QUEUE_LOADING));
+		const before = this.#window;
+		// As much as would be there just in time. One trip alone may be a dropout's: it halves the window at most.
+		const fits =
+			ms > allowed
+				? Math.max(before / 2, Math.min(before, (confirmed.flight * allowed) / ms))
+				: confirmed.waits
+					? before * Math.min(2, allowed / ms)
+					: before;
+		this.#window = Math.round(Math.min(MOST_WINDOW, Math.max(LEAST_WINDOW, fits)));
+		if (this.#window !== before) this.#changedAt = this.#nextMark - 1;
 	}
 
 	close(): void {
@@ -265,18 +294,14 @@ export class Outbox {
 	}
 
 	#pump(): void {
+		let waits: Mark["waits"];
 		while (!this.#held && this.#queue.length > 0) {
-			const paced = this.#paced();
-			if (paced && this.#inFlight >= this.window) {
+			if (this.#paced() && this.#inFlight >= this.window) {
 				this.#awaitPong();
+				waits = this.#queue.every(waiting => waiting.later) ? "ahead" : "asked";
 				break;
 			}
 			const at = this.#next();
-			// What is followed ahead of need fills half the window at most: what the user asks next waits less.
-			if (paced && this.#queue[at]!.later && this.#inFlight >= this.window / 2) {
-				this.#awaitPong();
-				break;
-			}
 			const [waiting] = this.#queue.splice(at, 1);
 			this.#queued -= waiting!.text.length;
 			const sent = this.#wire.send(waiting!.text);
@@ -286,6 +311,9 @@ export class Outbox {
 			if (waiting!.sent) queueMicrotask(waiting!.sent);
 		}
 		this.#mark();
+		// Told once something waits, not as the mark goes: a file makes its next piece only when the one before went.
+		const newest = this.#marks.at(-1);
+		if (waits && newest) newest.waits = waits;
 		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
 		if (this.#stuck && this.flowing) {
 			this.#stuck = false;
@@ -335,7 +363,7 @@ export class Outbox {
 		if (this.#marks.length > 0 && upTo - lastUpTo < this.window / 2) return;
 		if (this.#marks.length >= MAX_PINGS) return;
 		const mark = this.#nextMark++;
-		this.#marks.push({ mark, upTo, at: this.#now() });
+		this.#marks.push({ mark, upTo, at: this.#now(), flight: this.#inFlight });
 		this.#firstPingAt ??= this.#now();
 		this.#wire.ping(mark);
 	}

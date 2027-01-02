@@ -40,6 +40,8 @@ export class ScreenClient {
 	pane: { id: string; pid: number } | undefined;
 	/** Steps that said something it sent went nowhere. */
 	lost = 0;
+	/** The cursor's line in each picture that was complete up to an input, by its number. */
+	readonly complete = new Map<number, string>();
 	/** Every step, as it came. */
 	readonly steps: Frame[] = [];
 	#heard = Promise.withResolvers<void>();
@@ -65,6 +67,7 @@ export class ScreenClient {
 		if (pane) this.pane = pane;
 		if (lost) this.lost++;
 		this.apply(frame as Step);
+		if (typeof frame.typed === "number") this.complete.set(frame.typed, this.text()[this.cursor[0]] ?? "");
 		const n = Number(frame.n);
 		if (this.#ackMs > 0) setTimeout(() => this.#ack(n), this.#ackMs);
 		else this.#ack(n);
@@ -76,9 +79,12 @@ export class ScreenClient {
 		if (this.ended === undefined) this.#wire.send({ v: this.v, ack: n });
 	}
 
-	/** What the user does; with `seen`, the last command whose outcome they could see, as a client of the stream. */
-	send(input: Frame[], seen?: number): void {
-		this.#wire.send({ v: this.v, input, ...(seen === undefined ? {} : { seen }) });
+	/**
+	 * What the user does; with `seen`, the last command whose outcome they could see, as a client of the stream; `typed`
+	 * is its number.
+	 */
+	send(input: Frame[], seen?: number, typed?: number): void {
+		this.#wire.send({ v: this.v, input, ...(seen === undefined ? {} : { seen }), typed });
 	}
 
 	/** Until no step came for `ms`. */
