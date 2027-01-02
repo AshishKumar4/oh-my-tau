@@ -6,7 +6,8 @@
 //! and anew onto each such picture, however late or uneven the line brings them. No time is guessed from.
 //!
 //! It types only what is plain: letters, and taking them back. What the user wrote behind the cursor moves with them;
-//! anything else there, as a word the program proposes, gives way.
+//! anything else there, as a word the program proposes, gives way, once a letter was seen to take its place: it can as
+//! well be the question for a password.
 //!
 //! They show only where the program is known to show letters: two different ones stood there as they were typed, and
 //! since then nothing but letters was typed or taken back, and no picture showed anything else. One letter is no proof, since a program
@@ -17,6 +18,8 @@ use std::collections::VecDeque;
 
 /// How long the program may take to show a letter, beyond the round trip, before it is known to do something else with it.
 const PATIENCE_MS: u64 = 1_000;
+/// How long a letter shows that nothing came back for, as on a line that hangs.
+const SHOWN_MS: u64 = 8_000;
 /// On a line where the answer is there faster than this, the letter itself is as soon as one shown ahead would be. The
 /// answer comes some 50 ms after the letter: the computer waits that long for the program.
 const WORTH_MS: u64 = 100;
@@ -100,6 +103,11 @@ impl Place {
 		(0..column).all(|column| self.at(column) == other.at(column))
 	}
 
+	/// Whether something stands at the cursor that is not the user's `own`.
+	fn is_proposing(&self, own: &std::ops::Range<usize>) -> bool {
+		own.end <= self.column && self.at(self.column) != " "
+	}
+
 	/// The letters in `columns`; none when one of them is no plain one.
 	fn letters(&self, columns: std::ops::Range<usize>) -> Option<Vec<char>> {
 		columns.map(|column| self.at(column).chars().next().filter(|letter| is_plain(*letter) && self.at(column).chars().count() == 1)).collect()
@@ -173,6 +181,8 @@ pub struct Echo {
 	is_trusted: bool,
 	/// A letter or digit it showed as typed since that was last unknown.
 	proof: Option<char>,
+	/// Since then a letter took the place of something that stood at the cursor and was not the user's.
+	gives_way: bool,
 	/// From a letter's key to the picture complete with it, the shortest of late.
 	round_trip: Option<u64>,
 }
@@ -241,6 +251,7 @@ impl Echo {
 			self.inputs.drain(..count);
 			return self.arrive(Some(place), Some(next), behind);
 		};
+		self.gives_way |= !typed.letters.is_empty() && place.is_proposing(&own);
 		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
 			self.round_trip = Some(self.round_trip.map_or(took, |known| if took < known { took } else { known + (took - known) / 8 }));
@@ -274,14 +285,19 @@ impl Echo {
 			})
 		});
 		if !is_known {
-			(self.is_elsewhere, self.is_trusted, self.proof) = (true, false, None);
+			self.is_elsewhere = true;
+			self.distrust();
 		}
+	}
+
+	fn distrust(&mut self) {
+		(self.is_trusted, self.proof, self.gives_way) = (false, None, false);
 	}
 
 	/// The cursor went from `before` to somewhere else, behind `letters` typed there: what the program does with letters
 	/// is not known any more. What the user wrote is, as long as the line reads the same.
 	fn arrive(&mut self, before: Option<Place>, place: Option<Place>, letters: usize) {
-		(self.is_trusted, self.proof) = (false, None);
+		self.distrust();
 		self.own = place.as_ref().and_then(|place| {
 			let same = before.zip(self.own.take()).filter(|(before, own)| (own.start..=own.end).contains(&place.column) && before.reads(place, place.column));
 			match same {
@@ -293,9 +309,13 @@ impl Echo {
 	}
 
 	/// Lets go of letters the program had and never showed: to be asked while some wait, since a program that does
-	/// nothing for a key tells nothing of it either. What did not reach it yet stays, however long the line takes.
+	/// nothing for a key tells nothing of it either. What did not reach it yet is still to come, and shows for a while only.
 	pub fn expire(&mut self, now: u64) {
-		let (Some(done), Some(first)) = (self.done, self.inputs.front()) else { return };
+		let (Some(done), Some(first)) = (self.done, self.inputs.front().copied()) else { return };
+		if now > first.at + SHOWN_MS {
+			self.is_elsewhere = true;
+			self.distrust();
+		}
 		if first.number > done || now <= first.at + self.round_trip.unwrap_or(0) + PATIENCE_MS { return }
 		self.inputs.retain(|input| input.number > done);
 		let place = self.place.take();
@@ -305,7 +325,11 @@ impl Echo {
 	/// What shows ahead of the screen; none while nothing does.
 	pub fn ahead(&self) -> Option<Ahead> {
 		let place = self.place.as_ref().filter(|_| self.is_trusted && !self.is_elsewhere && self.round_trip.is_some_and(|took| took >= WORTH_MS))?;
-		let typed = place.typed(self.inputs.iter().map(|input| input.key), &self.own.clone().unwrap_or(place.column..place.column));
+		let own = self.own.clone().unwrap_or(place.column..place.column);
+		if place.is_proposing(&own) && !self.gives_way {
+			return None;
+		}
+		let typed = place.typed(self.inputs.iter().map(|input| input.key), &own);
 		(typed.count > 0).then(|| Ahead { line: place.line, column: typed.low, text: typed.letters.iter().chain(&typed.behind).collect(), cursor: typed.cursor() })
 	}
 
@@ -583,7 +607,11 @@ mod tests {
 		let mut far = Far::new(500, "> ");
 		far.words = &["contact"];
 		far.late_of("go c", 700);
-		for (key, shown) in [('o', "> go co|ntact"), ('n', "> go con|tact"), ('e', "> go cone|"), ('\u{8}', "> go con|")] {
+		// The first letter on a proposal shows what becomes of one.
+		far.press('o');
+		assert_eq!(far.shown(), "> go c|ontact");
+		far.wait(700);
+		for (key, shown) in [('n', "> go con|tact"), ('t', "> go cont|act"), ('e', "> go conte|"), ('\u{8}', "> go cont|")] {
 			far.press(key);
 			assert_eq!(far.shown(), shown);
 			far.wait(60);
@@ -699,12 +727,37 @@ mod tests {
 		assert_eq!(echo.ahead(), None);
 		// Nor as soon as the first picture of it is there.
 		let mut echo = Echo::default();
-		for (done, text, column, types) in [(Some(0), "$ ", 2, "ab"), (Some(1), "$ ab", 4, "c"), (None, "$ abc", 4, "d")] {
+		for (number, text, types) in [(0, "$ ", "ab"), (1, "$ ab", "c")] {
 			let line = cells(text);
-			echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &line }, done, column as u64 * 400);
-			echo.typed(column as u64, types, column as u64 * 400);
+			echo.stepped(Seen { line: 0, column: text.len(), is_visible: true, columns: 40, cells: &line }, Some(number), number * 400);
+			echo.typed(number + 1, types, number * 400);
 		}
+		assert!(echo.ahead().is_some());
+		echo.stepped(Seen { line: 0, column: 4, is_visible: true, columns: 40, cells: &cells("$ abc") }, None, 800);
 		assert_eq!(echo.ahead(), None);
+		echo.typed(3, "d", 810);
+		assert_eq!(echo.ahead(), None);
+	}
+
+	#[test]
+	fn a_question_at_the_cursor_is_no_word_proposed() {
+		// It comes by itself, or with the letter before it.
+		for with_letter in [false, true] {
+			let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+			let mut echo = Echo::default();
+			let mut step = |number: u64, text: &str, column: usize, types: &str| {
+				echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &cells(text) }, Some(number), number * 400);
+				echo.typed(number + 1, types, number * 400);
+				echo.ahead()
+			};
+			step(0, "$ ", 2, "ab");
+			assert!(step(1, "$ ab", 4, "c").is_some());
+			if !with_letter {
+				step(2, "$ abc", 5, "");
+			}
+			assert_eq!(step(2, "$ abcPassword:", 5, "s"), None);
+			assert_eq!(step(3, "$ abcPassword:", 5, "e"), None);
+		}
 	}
 
 	#[test]
@@ -940,9 +993,14 @@ mod tests {
 		far.shows = false;
 		far.press('q');
 		assert_eq!(far.shown(), "> heyq|");
-		// While it is on its way it stays, however long the line takes.
-		far.echo.expire(far.now + 20_000);
+		// While it is on its way it stays, for a while.
+		far.echo.expire(far.now + 7_000);
 		assert_eq!(far.shown(), "> heyq|");
+		let mut hanging = Far::new(500, "> ");
+		hanging.late_of("hey", 700);
+		hanging.press('q');
+		hanging.echo.expire(hanging.now + 9_000);
+		assert_eq!((hanging.shown().as_str(), hanging.echo.is_waiting()), ("> hey|", true));
 		far.wait(9_000);
 		far.echo.expire(far.now);
 		assert_eq!((far.shown().as_str(), far.echo.is_waiting()), ("> hey|", false));
