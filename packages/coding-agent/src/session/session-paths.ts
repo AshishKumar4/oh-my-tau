@@ -549,6 +549,23 @@ function isFoundByManagedScan(file: string): boolean {
 }
 
 /**
+ * Whether `gc` reads `sessionFile` when it gathers the blobs transcripts name: it lies where the managed scan finds
+ * it, or the custom-files registry records it. Only such a journal keeps a blob it names from being collected; a
+ * payload that names one leaves memory for the journal's line alone in a journal gc reads.
+ */
+export function isReadByGc(sessionFile: string): boolean {
+	const resolved = path.resolve(sessionFile);
+	if (isFoundByManagedScan(resolved)) return true;
+	try {
+		return fs.readFileSync(path.join(getCustomSessionFilesDir(), hashPath(resolved)), "utf8").trim() === resolved;
+	} catch (error) {
+		// No record, or none that can be read: gc is not known to read the journal, so it keeps what names a blob.
+		if (!isEnoent(error)) logger.debug("Custom session file record unreadable", { error });
+		return false;
+	}
+}
+
+/**
  * Record a session's exact file in the persistent custom-files registry when
  * the managed-root glob scan cannot fully account for it. Idempotent: the
  * marker is keyed by a hash of the resolved file, and its content is the

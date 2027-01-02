@@ -12,6 +12,7 @@
  * copies a cold entry's line as it stands instead of reading the payload back (see {@link persistedLine}).
  */
 import * as fs from "node:fs";
+import { BLOB_PREFIX } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import type { BlobStore } from "./blob-store";
 import type { SessionEntry, SessionMessageEntry } from "./session-entries";
@@ -36,8 +37,17 @@ const PRUNED_RESULT_FIELDS = ["details", "providerPayload"];
 const PRUNED_TASK_RESULT_FIELDS = ["providerPayload"];
 const CUSTOM_MESSAGE_FIELDS = ["content", "details"];
 const CUSTOM_FIELDS = ["data"];
+/**
+ * A compaction's archive (snapcompact text and frame refs) and the user's words it kept: the context reads them of
+ * the latest compaction alone, which the history keeps in memory; every earlier one is read back when asked for.
+ */
+const COMPACTION_FIELDS = ["preserveData", "userWords"];
 
 const READ_CHUNK_BYTES = 16 * 1024 * 1024;
+/** The skeleton fingerprint of an entry no rewrite may copy: it matches no entry's. */
+const NEVER_COPIED = "";
+/** How a line names a blob: every reference is a JSON string that starts with the blob prefix. */
+export const BLOB_REF_MARK = `"${BLOB_PREFIX}`;
 /** How many entries a scan looks past an unmatched one before treating a line as foreign. */
 const PAIRING_LOOKAHEAD = 8;
 
@@ -63,6 +73,8 @@ export function coldKeysFor(
 			return CUSTOM_MESSAGE_FIELDS;
 		case "custom":
 			return CUSTOM_FIELDS;
+		case "compaction":
+			return COMPACTION_FIELDS;
 		default:
 			return undefined;
 	}
@@ -245,9 +257,19 @@ export function fingerprintOf(skeleton: string | Uint8Array): string {
  * still what its line says has the fingerprint the history index gives that line.
  */
 function skeletonFingerprint(entry: SessionEntry, holder: object, keys: readonly string[]): string {
+	return fingerprintOf(skeletonJson(entry, holder, keys));
+}
+
+/** `entry` as JSON with each of `keys` of its payload `holder` as `null`. */
+function skeletonJson(entry: SessionEntry, holder: object, keys: readonly string[]): string {
 	const skeleton =
 		holder === entry ? withColdAsNull(entry, keys) : { ...entry, message: withColdAsNull(holder, keys) };
-	return fingerprintOf(stringifyJson(skeleton) ?? "");
+	return stringifyJson(skeleton) ?? "";
+}
+
+/** The object holding `entry`'s payload: its message, or the entry itself. */
+function payloadHolder(entry: SessionEntry): object {
+	return entry.type === "message" ? entry.message : entry;
 }
 
 /**
@@ -483,14 +505,18 @@ class LinePairing {
 export class ColdHistory {
 	#pairing: LinePairing;
 	readonly #blobs: BlobStore;
+	/** Whether `gc` reads the file (`isReadByGc`): only then may a payload whose line names a blob leave memory. */
+	#gcReads: boolean;
 
 	/**
-	 * Start reading `path`, whose lines after the title slot and header are the manager's entries in order. `scanned`:
-	 * the file is open as `fd`, and a scan read its lines up to byte `end` as the first `count` entries.
+	 * Start reading `path`, whose lines after the title slot and header are the manager's entries in order; `gcReads`:
+	 * whether `gc` reads it. `scanned`: the file is open as `fd`, and a scan read its lines up to byte `end` as the
+	 * first `count` entries.
 	 */
-	constructor(path: string, blobs: BlobStore, scanned?: { fd: number; end: number; count: number }) {
+	constructor(path: string, blobs: BlobStore, gcReads: boolean, scanned?: { fd: number; end: number; count: number }) {
 		this.#pairing = new LinePairing(new SourceFile(path, scanned?.fd), scanned);
 		this.#blobs = blobs;
+		this.#gcReads = gcReads;
 	}
 
 	/**
@@ -504,8 +530,9 @@ export class ColdHistory {
 		end: number,
 		lines: readonly SkeletonEntry[],
 		blobs: BlobStore,
+		gcReads: boolean,
 	): ColdHistory {
-		const history = new ColdHistory(path, blobs, { fd, end, count: lines.length });
+		const history = new ColdHistory(path, blobs, gcReads, { fd, end, count: lines.length });
 		const file = history.#pairing.file;
 		for (const { entry, offset, length, cold, fingerprint, digest, seed, toolCallIds } of lines) {
 			if (!cold) {
@@ -551,8 +578,9 @@ export class ColdHistory {
 	}
 
 	/** Re-point at a newly published file holding the same entries, e.g. after a full rewrite. */
-	reattach(path: string): void {
+	reattach(path: string, gcReads: boolean): void {
 		this.#pairing = new LinePairing(new SourceFile(path));
+		this.#gcReads = gcReads;
 	}
 
 	/**
@@ -563,10 +591,13 @@ export class ColdHistory {
 	 * one it read; any other comes back into memory from the file it read, and is then a warm entry like the rest: no
 	 * cold entry keeps an earlier file open once this file holds the entries.
 	 *
-	 * A warm entry goes cold at a line only while what a rewrite would write for it now (`lineOf`) is that line, byte
-	 * for byte by its digest: the file is then the same whether it stays warm or not. Of its payload keys, those the
-	 * line reads back as the entry holds them go to disk; one the line holds otherwise (what persistence takes out of
-	 * it, such as a signature another record repeats) stays in memory, so what the model is sent never changes.
+	 * A payload key of a warm entry goes to disk at its line only while the line holds it as a rewrite would write it
+	 * now (`lineOf`), so the file is the same whether it stays warm or not, and reads it back as memory holds it, or
+	 * as `storedForm` holds it (a snapcompact archive whose frames the blob store keeps, which the context reads back
+	 * alike), so what the model is sent never changes; a key the line holds otherwise (what persistence takes out of
+	 * it, such as a signature another record repeats) stays in memory. A rewrite copies the line only while the rest
+	 * of the entry is what the line holds; one changed since its line was written is written anew. A line that names a
+	 * blob lets its payload go only in a file `gc` reads: that file keeps the blob.
 	 * Entries without a complete line in the file (still buffered, or never written) stay warm, and so does everything
 	 * while the file holds a record split over lines (see {@link SourceFile.wholeRecords}). `isHot` only ever sees
 	 * warm entries, so it may read any field.
@@ -575,6 +606,7 @@ export class ColdHistory {
 		entries: readonly SessionEntry[],
 		isHot: (entry: SessionEntry) => boolean,
 		lineOf: (entry: SessionEntry) => string,
+		storedForm: (key: string, value: unknown) => unknown,
 		onCooled?: (entry: SessionEntry) => void,
 		/** Put back on disk what a read warmed, at the line it was read from. */
 		recoolWarmed = false,
@@ -610,16 +642,26 @@ export class ColdHistory {
 			}
 			this.#pairing.forget(entry);
 			warmedLines.delete(holder);
-			const read = this.#readAsWritten(entry, line, lineOf);
-			if (!read) continue;
-			const source = read.type === "message" ? read.message : read;
+			const found = this.#readLine(entry, line, lineOf);
+			if (!found || (!this.#gcReads && found.bytes.includes(BLOB_REF_MARK))) continue;
+			const raw = payloadHolder(found.raw);
+			const read = payloadHolder(found.read);
+			const written = payloadHolder(found.written);
 			const keys = fields.keys.filter(key => {
 				if (!Object.hasOwn(holder, key)) return false;
 				const value = Reflect.get(holder, key);
-				return value !== undefined && stringifyJson(Reflect.get(source, key)) === stringifyJson(value);
+				if (value === undefined) return false;
+				// The line holds the key as a rewrite would write it now,
+				if (stringifyJson(Reflect.get(raw, key)) !== stringifyJson(Reflect.get(written, key))) return false;
+				// and reads it back as memory holds it, or as its stored form, which the context reads back alike.
+				const onDisk = stringifyJson(Reflect.get(read, key));
+				return onDisk === stringifyJson(value) || onDisk === stringifyJson(storedForm(key, value));
 			});
 			if (keys.length === 0) continue;
-			const warm = skeletonFingerprint(entry, holder, keys);
+			// A rewrite copies the line while the entry is what the line holds. One whose other fields changed since
+			// the line was written (a count set after the append) is written anew by every rewrite: never copied.
+			const same = skeletonJson(found.raw, raw, keys) === skeletonJson(found.written, written, keys);
+			const warm = same ? skeletonFingerprint(entry, holder, keys) : NEVER_COPIED;
 			if (entry.type === "message" && entry.message.role === "assistant" && keys.includes("content"))
 				keptToolCallIds.set(holder, toolCallIdsIn(entry.message.content));
 			coldRefs.set(holder, { ...line, id: entry.id, keys, blobs: this.#blobs, warm, loaded });
@@ -630,27 +672,37 @@ export class ColdHistory {
 	}
 
 	/**
-	 * The entry `line` holds, read back, when it is what a rewrite would write for `entry` now (`lineOf`): the same
-	 * bytes by their digest. Undefined for any other line.
+	 * What `line` holds for `entry`: as its bytes parse (`raw`), as a load reads them back (`read`), and what a rewrite
+	 * would write for the entry now (`written`). Undefined when the file no longer holds the line, or it is no record
+	 * of the entry.
 	 */
-	#readAsWritten(
+	#readLine(
 		entry: SessionEntry,
 		line: LineRef,
 		lineOf: (entry: SessionEntry) => string,
-	): SessionEntry | undefined {
-		let written: Buffer;
+	): { raw: SessionEntry; read: SessionEntry; written: SessionEntry; bytes: Buffer } | undefined {
+		let written: SessionEntry;
 		try {
-			written = Buffer.from(lineOf(entry), "utf8");
+			written = JSON.parse(lineOf(entry));
 		} catch {
 			// An entry that cannot be written now is no line's: it stays warm, and the rewrite that meets it says why.
 			return undefined;
 		}
-		if (written.length !== line.length || lineDigest(written, line.seed) !== line.digest) return undefined;
+		const bytes = provenBytes(line);
+		// The file no longer holds the line as it was paired (another writer changed it): the entry stays warm.
+		if (!bytes) return undefined;
+		const text = bytes.toString("utf8");
+		let raw: SessionEntry;
+		let read: SessionEntry;
 		try {
-			return readEntry({ ...line, id: entry.id, keys: [], blobs: this.#blobs, warm: "" });
+			raw = JSON.parse(text);
+			read = JSON.parse(text);
 		} catch {
-			// The file no longer holds the line as it was written (another writer changed it): the entry stays warm.
+			// Not a record: no entry's line.
 			return undefined;
 		}
+		if (raw.id !== entry.id) return undefined;
+		resolveBlobRefsInEntriesSync([read], this.#blobs);
+		return { raw, read, written, bytes };
 	}
 }

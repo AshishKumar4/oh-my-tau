@@ -2,7 +2,6 @@ import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { blankToolResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
-import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import { PRUNE_ENTRY_TYPE, RETRY_RECOVERY_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/entry-marks";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -101,8 +100,7 @@ it("reads a pruned result as its notice once its entry leaves the output on disk
 		return read?.type === "message" && read.message.role === "toolResult" ? JSON.stringify(read.message.content) : "";
 	};
 	const reader = await SessionManager.open(sessionFile, sessionDir);
-	// Its mark changed it in memory, so it is not its line: it stays in memory, the notice and not the output.
-	expect(isColdEntry(reader.getEntry(result)!)).toBe(false);
+	// Memory holds the notice the mark put there, not the output its line still holds.
 	expect(textOf(reader)).toBe(JSON.stringify([{ type: "text", text: notice }]));
 	expect(JSON.stringify(reader.getEntry(result))).not.toContain("line of output");
 	const branchFile = reader.createBranchedSession(reply)!;

@@ -21,6 +21,7 @@ import {
 	isEnotdir,
 	isEnotempty,
 	isFsError,
+	isRecord,
 	logger,
 	pathIsWithin,
 	spillIdOfFileName,
@@ -143,6 +144,7 @@ import {
 	computeDefaultSessionDir,
 	computeDefaultSessionDirAsync,
 	hasPositiveMovedProjectEvidence,
+	isReadByGc,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
@@ -1925,8 +1927,9 @@ export class SessionManager {
 	 */
 	#adoptPublishedFile(sessionFile: string, revision: number): void {
 		if (!(this.#storage instanceof FileSessionStorage) || this.#released) return;
-		if (this.#cold) this.#cold.reattach(sessionFile);
-		else this.#cold = new ColdHistory(sessionFile, this.#blobs);
+		const gcReads = isReadByGc(sessionFile);
+		if (this.#cold) this.#cold.reattach(sessionFile, gcReads);
+		else this.#cold = new ColdHistory(sessionFile, this.#blobs, gcReads);
 		this.#coldRevision = revision;
 		this.#coolHistory();
 	}
@@ -2036,6 +2039,9 @@ export class SessionManager {
 			this.#entries,
 			entry => hot.has(entry) || holdsCheckpointState(entry),
 			entry => this.#serializedLine(entry).slice(0, -1),
+			// A snapcompact archive as the file holds it: its frames in the blob store, which the context reads back.
+			(key, value) =>
+				key === "preserveData" && isRecord(value) ? withStoredSnapcompactFrames(value, this.#blobs) : value,
 			entry => {
 				if (entry.type === "message") forgetConversion(entry.message);
 			},
@@ -3038,10 +3044,11 @@ export class SessionManager {
 
 		const resolvedSessionFile = path.resolve(sessionFile);
 		// A long session file loads as its history's skeletons, the payloads left on disk (`history-index.ts`).
+		const gcReads = isReadByGc(resolvedSessionFile);
 		const coldLoad =
 			loadedSession || !(this.#storage instanceof FileSessionStorage)
 				? undefined
-				: await loadColdSession(resolvedSessionFile);
+				: await loadColdSession(resolvedSessionFile, gcReads);
 		const loaded =
 			(coldLoad && coldLoadResult(coldLoad)) ??
 			loadedSession ??
@@ -3088,6 +3095,7 @@ export class SessionManager {
 				coldLoad.stat.size,
 				coldLoad.lines,
 				this.#blobs,
+				gcReads,
 			);
 		// loadEntriesFromFile guarantees entries[0] is a valid session header.
 		const header = fileEntries[0] as SessionHeader;
@@ -4580,10 +4588,7 @@ export class SessionManager {
 			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
 			details: options.details,
 			fromExtension: options.fromExtension,
-			// Held as the file holds it: the frames in the blob store, read back when the context picks them.
-			preserveData: this.#persist
-				? withStoredSnapcompactFrames(options.preserveData, this.#blobs)
-				: options.preserveData,
+			preserveData: options.preserveData,
 			userWords: options.userWords,
 		};
 		this.#recordEntry(entry);

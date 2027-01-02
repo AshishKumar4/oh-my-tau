@@ -5,7 +5,11 @@ import { isColdEntry, materializeEntry } from "@oh-my-pi/pi-coding-agent/session
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import { assistantMsg, userMsg } from "../utilities";
+import { useOwnAgentDir } from "../helpers/own-agent-dir";
+
+useOwnAgentDir("@pi-cold-history-agent-");
 
 function toolResult(toolCallId: string, text: string) {
 	return {
@@ -444,5 +448,55 @@ it("leaves on disk what a line holds as the entry does, and keeps in memory what
 	expect(isColdEntry(entry)).toBe(true);
 	expect(JSON.stringify(entry)).toBe(live);
 	expect(fs.readFileSync(writer.getSessionFile()!, "utf8")).not.toContain('"structuredContent"');
+	await writer.close();
+});
+
+it("leaves the archive of a compaction a later one superseded on disk, and reads it back when asked", async () => {
+	await using root = await TempDir.create("@pi-cold-compaction-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const archive = (name: string) => ({
+		[snapcompact.PRESERVE_KEY]: {
+			// No frame: a line that names a blob goes cold only in a journal gc reads (compaction-frames.test.ts).
+			frames: [],
+			totalChars: 100,
+			truncatedChars: 0,
+			text: `${name} ${"archived turn ".repeat(20_000)}`,
+		},
+	});
+	const users: string[] = [];
+	const turns = (from: number, to: number) => {
+		for (let turn = from; turn < to; turn++) {
+			users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+			writer.appendMessage(assistantMsg(`answer ${turn}`));
+		}
+	};
+	turns(0, 10);
+	const first = writer.appendCompaction("first summary", undefined, users[8]!, 1000, {
+		method: "snapcompact",
+		preserveData: archive("first"),
+		userWords: "the user's words up to the first",
+	});
+	turns(10, 20);
+	const second = writer.appendCompaction("second summary", undefined, users[18]!, 1000, {
+		method: "snapcompact",
+		preserveData: archive("second"),
+		userWords: "the user's words up to the second",
+	});
+	writer.appendMessage(userMsg("after both"));
+	await writer.flush();
+
+	// The latest compaction is what the model reads; the one it superseded leaves its archive on disk.
+	expect(isColdEntry(writer.getEntry(second)!)).toBe(false);
+	const superseded = writer.getEntry(first)!;
+	expect(isColdEntry(superseded)).toBe(true);
+	const reopened = await SessionManager.open(sessionFile);
+	expect(JSON.stringify(writer.buildSessionContext())).toBe(JSON.stringify(reopened.buildSessionContext()));
+	expect(JSON.stringify(materializeEntry(superseded))).toBe(JSON.stringify(reopened.getEntry(first)));
+	// Asked for, the archive comes back whole.
+	expect(superseded.type === "compaction" && snapcompact.getPreservedArchive(superseded.preserveData)?.text).toBe(
+		`first ${"archived turn ".repeat(20_000)}`,
+	);
+	await reopened.close();
 	await writer.close();
 });

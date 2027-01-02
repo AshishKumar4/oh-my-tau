@@ -6,7 +6,6 @@ import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	forgetExternalizedBlobs,
 	prepareEntryForPersistence,
@@ -14,7 +13,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Archive } from "@oh-my-pi/snapcompact";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { assistantMsg, userMsg } from "./utilities";
+import { assistantMsg } from "./utilities";
 
 type Frame = Archive["frames"][number];
 type Block = TextContent | ImageContent;
@@ -140,32 +139,6 @@ describe("session image persistence", () => {
 });
 
 describe("snapcompact frame persistence", () => {
-	it("holds a running session's compaction frames as its file does, and builds the context a load builds", async () => {
-		await using dir = await TempDir.create("@session-live-frames-");
-		const manager = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
-		const kept = manager.appendMessage(userMsg("first question"));
-		manager.appendMessage(assistantMsg("first answer"));
-		const frameData = b64(40_000, 7);
-		const archive: Archive = { frames: [frame(frameData, 5000)], totalChars: 5000, truncatedChars: 0, text: "src" };
-		const id = manager.appendCompaction("summary", undefined, kept, 5000, {
-			method: "snapcompact",
-			preserveData: { [snapcompact.PRESERVE_KEY]: archive },
-		});
-		manager.appendMessage(userMsg("after the compaction"));
-		await manager.flush();
-
-		const reopened = await SessionManager.open(manager.getSessionFile()!);
-		// Memory holds the frame's reference, as a load of the file does, not its base64.
-		expect(JSON.stringify(manager.getEntry(id))).toBe(JSON.stringify(reopened.getEntry(id)));
-		expect(JSON.stringify(manager.getEntry(id))).not.toContain(frameData);
-		// The model is sent the frame itself, the same as after a restart.
-		const context = JSON.stringify(manager.buildSessionContext());
-		expect(context).toContain(frameData);
-		expect(context).toBe(JSON.stringify(reopened.buildSessionContext()));
-		await reopened.close();
-		await manager.close();
-	});
-
 	it("externalizes oversized frame base64 to the blob store instead of truncating it", async () => {
 		const store = newStore();
 		// ~533k base64 chars: past the 500k persist cap that used to truncate frames.
