@@ -190,6 +190,8 @@ pub struct Echo {
 	proof: Option<char>,
 	/// Since then a letter took the place of something that stood at the cursor and was not the user's.
 	gives_way: bool,
+	/// Something stood at the cursor before a letter was typed there: it is no word proposed for one.
+	was_there: bool,
 	/// From a letter's key to the picture complete with it, the shortest of late.
 	round_trip: Option<u64>,
 }
@@ -264,9 +266,9 @@ impl Echo {
 			self.gives_way = false;
 		}
 		if !typed.letters.is_empty() && place.is_proposing(&own) {
-			// It gave way, or goes on with the letters; where one letter alone was written over, as Vim's `R` does, the rest is
-			// the user's text.
-			let goes_on = typed.behind.is_empty();
+			// It gave way, or was proposed for these letters and goes on with them. Where the rest is left as it was, each is
+			// written over one of a text, as Vim's `R` does.
+			let goes_on = typed.behind.is_empty() && !self.was_there;
 			let is_left = (next.column..next.columns).all(|column| next.at(column) == place.at(column)) && next.at(next.column) != " ";
 			self.gives_way = goes_on || !is_left;
 		}
@@ -332,6 +334,7 @@ impl Echo {
 				None => (letters > 0).then(|| place.column - letters..place.column),
 			}
 		});
+		self.was_there = place.as_ref().is_some_and(|place| place.is_proposing(&self.own.clone().unwrap_or(place.column..place.column)));
 		self.place = place;
 	}
 
@@ -804,12 +807,16 @@ mod tests {
 	#[test]
 	fn text_written_over_letter_by_letter_stays() {
 		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
-		let mut echo = Echo::default();
-		// Vim's `R`: each letter takes the place of one.
-		for (number, text, types) in [(0, "abcdefgh", "x"), (1, "abxdefgh", "y"), (2, "abxyefgh", "z"), (3, "abxyzfgh", "w")] {
-			echo.stepped(Seen { line: 0, column: 2 + number, is_visible: true, columns: 40, cells: &cells(text) }, Some(number as u64), number as u64 * 400);
-			echo.typed(number as u64 + 1, types, number as u64 * 400);
-			assert_eq!(echo.ahead(), None, "{text}");
+		// Vim's `R`: each letter takes the place of one, also where it is the same.
+		for types in ["xyzw", "cdzw"] {
+			let mut echo = Echo::default();
+			let mut text = cells("abcdefgh");
+			for (number, letter) in types.chars().enumerate() {
+				echo.stepped(Seen { line: 0, column: 2 + number, is_visible: true, columns: 40, cells: &text }, Some(number as u64), number as u64 * 400);
+				echo.typed(number as u64 + 1, &letter.to_string(), number as u64 * 400);
+				assert_eq!(echo.ahead(), None, "{text:?}");
+				text[2 + number] = letter.to_string();
+			}
 		}
 	}
 
