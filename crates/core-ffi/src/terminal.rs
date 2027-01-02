@@ -346,6 +346,11 @@ impl TypedAhead {
 		Some(AheadText { line: ahead.line, column: column(ahead.column), text: ahead.text, cursor: column(ahead.cursor) })
 	}
 
+	/// The screen is another one now, of another size or the program's alternate one: told before its first picture.
+	pub fn changed(&self) {
+		self.echo().changed();
+	}
+
 	/// The view was opened anew, on the same program.
 	pub fn clear(&self) {
 		self.echo().clear();

@@ -267,7 +267,10 @@ impl Echo {
 		let is_known = next.is_some_and(|next| {
 			(0..=self.inputs.len()).any(|count| {
 				let typed = place.typed(self.inputs.iter().take(count).map(|input| input.key), &own);
-				typed.count == count && place.becomes(&next, &typed)
+				// The first letter stands there and the cursor before it: somebody else moved that. Behind a letter that came, it
+				// can be the word the program proposes.
+				let is_behind = count == 0 && self.inputs.front().is_some_and(|input| matches!(input.key, Key::Letter(letter) if next.at(next.column).chars().eq([letter]) && next.at(next.column) != place.at(next.column)));
+				typed.count == count && !is_behind && place.becomes(&next, &typed)
 			})
 		});
 		if !is_known {
@@ -304,6 +307,12 @@ impl Echo {
 		let place = self.place.as_ref().filter(|_| self.is_trusted && !self.is_elsewhere && self.round_trip.is_some_and(|took| took >= WORTH_MS))?;
 		let typed = place.typed(self.inputs.iter().map(|input| input.key), &self.own.clone().unwrap_or(place.column..place.column));
 		(typed.count > 0).then(|| Ahead { line: place.line, column: typed.low, text: typed.letters.iter().chain(&typed.behind).collect(), cursor: typed.cursor() })
+	}
+
+	/// The screen is another one now, of another size or the program's alternate one: nothing known of a line holds in it.
+	pub fn changed(&mut self) {
+		self.arrive(None, None, 0);
+		self.is_elsewhere = true;
 	}
 
 	/// The view was opened anew, on the same program: what was on its way is not known to have arrived.
@@ -687,6 +696,32 @@ mod tests {
 			echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &line }, Some(number), number * 400);
 			echo.typed(number + 1, types, number * 400);
 		}
+		assert_eq!(echo.ahead(), None);
+		// Nor as soon as the first picture of it is there.
+		let mut echo = Echo::default();
+		for (done, text, column, types) in [(Some(0), "$ ", 2, "ab"), (Some(1), "$ ab", 4, "c"), (None, "$ abc", 4, "d")] {
+			let line = cells(text);
+			echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &line }, done, column as u64 * 400);
+			echo.typed(column as u64, types, column as u64 * 400);
+		}
+		assert_eq!(echo.ahead(), None);
+	}
+
+	#[test]
+	fn another_screen_that_reads_the_same_is_asked_anew() {
+		let line = ["$", " ", "a", "b"].map(String::from);
+		let seen = |column| Seen { line: 0, column, is_visible: true, columns: 40, cells: &line[..column] };
+		let mut echo = Echo::default();
+		echo.stepped(seen(2), Some(0), 0);
+		echo.typed(1, "ab", 0);
+		echo.stepped(seen(4), Some(1), 400);
+		echo.typed(2, "c", 410);
+		assert!(echo.ahead().is_some());
+		echo.changed();
+		echo.stepped(seen(4), None, 420);
+		assert_eq!(echo.ahead(), None);
+		echo.stepped(seen(4), Some(2), 800);
+		echo.typed(3, "s", 810);
 		assert_eq!(echo.ahead(), None);
 	}
 
