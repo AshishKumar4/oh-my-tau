@@ -541,6 +541,9 @@ pub struct ReadFrame {
 	pub size: Option<u64>,
 	#[serde(default)]
 	pub mtime: Option<f64>,
+	/// Which file it is: another once it is another or was written to.
+	#[serde(default)]
+	pub mark: Option<String>,
 	#[serde(default)]
 	pub same: bool,
 	#[serde(default)]
@@ -607,23 +610,24 @@ pub enum Fetched {
 #[derive(Debug, Default)]
 pub struct Fetch {
 	head: Option<(String, Facts)>,
+	/// Which file it is, as the computer marks it.
+	mark: Option<String>,
 	have: u64,
 }
 
-/// The first bytes of a file, `at` of them, of a read that broke off: what the next one goes on from, while the file is
-/// still the one they are of.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+/// The first bytes of a file, `at` of them, of a read that broke off: what the next one goes on from, while the computer
+/// still marks the file so.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Part {
-	pub size: u64,
-	pub mtime: f64,
+	pub mark: String,
 	pub at: u64,
 }
 
 impl Fetch {
 	/// What came so far, for a read that goes on from it: asked with it, the next frame this takes is the head of that one.
 	pub fn part(&self) -> Option<Part> {
-		let (_, Facts { size, mtime }) = self.head.as_ref()?;
-		(self.have > 0).then_some(Part { size: *size, mtime: *mtime, at: self.have })
+		let mark = self.mark.clone().filter(|_| self.have > 0)?;
+		Some(Part { mark, at: self.have })
 	}
 
 	/// Takes the next frame of the read; what it now stands at, or nothing for a frame that tells nothing.
@@ -644,7 +648,7 @@ impl Fetch {
 					return Some(Fetched::Same { path, facts });
 				}
 				// Where the bytes go on: at the first, unless the file is still the one a read before broke off in.
-				(self.head, self.have) = (Some((path, facts)), frame.at.unwrap_or(0));
+				(self.head, self.mark, self.have) = (Some((path, facts)), frame.mark, frame.at.unwrap_or(0));
 				Vec::new()
 			}
 			None => {
@@ -930,18 +934,23 @@ mod tests {
 		let mut changed = Fetch::default();
 		changed.take(head(6));
 		assert_eq!(changed.take(frame(serde_json::json!({"id": "r", "error": "It changed while it was read.", "changed": true}))), Some(Fetched::Changed));
-		// Broken off, it is asked for from there on, and whole with what came before; changed since, from the first on.
+		// Broken off, it is asked for from there on, and whole with what came before; another since, from the first on. A
+		// computer that marks no file is asked for all of it.
+		let marked = |mark: &str, at: u64| frame(serde_json::json!({"id": "s", "path": "/a/b.md", "kind": "file", "size": 6, "mtime": 1.5, "mark": mark, "at": at}));
 		let mut broken = Fetch::default();
 		assert_eq!(broken.part(), None);
-		broken.take(head(6));
+		broken.take(marked("one", 0));
 		assert_eq!(broken.part(), None);
 		broken.take(frame(serde_json::json!({"id": "r", "at": 0, "data": "YWJj"})));
-		assert_eq!(broken.part(), Some(Part { size: 6, mtime: 1.5, at: 3 }));
-		let goes_on = frame(serde_json::json!({"id": "s", "path": "/a/b.md", "kind": "file", "size": 6, "mtime": 1.5, "at": 3}));
-		assert_eq!(broken.take(goes_on), Some(Fetched::Bytes { bytes: vec![], have: 3, size: 6, whole: None }));
+		assert_eq!(broken.part(), Some(Part { mark: "one".into(), at: 3 }));
+		assert_eq!(broken.take(marked("one", 3)), Some(Fetched::Bytes { bytes: vec![], have: 3, size: 6, whole: None }));
 		assert!(matches!(broken.take(frame(serde_json::json!({"id": "s", "at": 3, "data": "ZGVm", "end": true}))), Some(Fetched::Bytes { have: 6, whole: Some(_), .. })));
-		broken.take(head(9));
+		broken.take(marked("another", 0));
 		assert_eq!(broken.part(), None);
+		let mut unmarked = Fetch::default();
+		unmarked.take(head(6));
+		unmarked.take(frame(serde_json::json!({"id": "r", "at": 0, "data": "YWJj"})));
+		assert_eq!(unmarked.part(), None);
 		let same = frame(serde_json::json!({"id": "r", "path": "/a", "kind": "file", "size": 6, "mtime": 1.0, "same": true, "end": true}));
 		assert_eq!(Fetch::default().take(same), Some(Fetched::Same { path: "/a".into(), facts: Facts { size: 6, mtime: 1.0 } }));
 		let folder = frame(serde_json::json!({"id": "r", "path": "/a", "kind": "folder", "end": true}));

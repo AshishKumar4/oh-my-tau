@@ -7,12 +7,13 @@
  *   client {id, op:"list", path, base?}        hub {t:"list", id, path, entries, more?}, in pieces, the last without
  *                                              `more`; an entry is {name, kind, size, mtime, link?}
  *   client {id, op:"read", path, base?, have?, part?}
- *                                              hub {t:"read", id, path, kind, size, mtime, same?, at?, end?}, then the
+ *                                              hub {t:"read", id, path, kind, size, mtime, mark, same?, at?, end?}, then the
  *                                              bytes as {t:"read", id, at, data, end?}, base64, in order; `have` is the
  *                                              {size, mtime} a client keeps, and `same` says they still hold: no bytes
- *                                              follow. `part` is {size, mtime, at}, the first `at` bytes of a read that
- *                                              broke off: while they hold, the head says `at` too, and the bytes go on
- *                                              there. A folder is answered {t:"read", id, path, kind:"folder", end}.
+ *                                              follow. `mark` is another once the file is another or was written to.
+ *                                              `part` is {mark, at}, the first `at` bytes of a read that broke off:
+ *                                              while the mark holds, the head says `at` too, and the bytes go on there.
+ *                                              A folder is answered {t:"read", id, path, kind:"folder", end}.
  *   client {id, op:"read", most, path, base? | pid, entry, index}   a picture, in a file or of an entry, as WebP with
  *                                              its longer side at most `most` pixels, answered as a file is
  *   client {id, op:"stop", read}               gives up the list or read of that id
@@ -76,6 +77,11 @@ function factsOf(stat: Stats): Facts {
 		size: stat.size,
 		mtime: stat.mtimeMs,
 	};
+}
+
+/** Which file it is, and as of when: nobody sets the time of a change, unlike a file's `mtime`. */
+function markOf(stat: Stats): string {
+	return `${stat.dev}.${stat.ino}.${stat.ctimeMs}`;
 }
 
 /** What went wrong with a path, as the user reads it. */
@@ -311,13 +317,23 @@ export class Files {
 		if (facts.kind !== "file") throw new Error("It is not a file");
 		const handle = await fs.promises.open(where, "r");
 		try {
-			const { size, mtime } = factsOf(await handle.stat());
+			const opened = await handle.stat();
+			const { size, mtime } = factsOf(opened);
+			const mark = markOf(opened);
 			const have = isRecord(request.have) ? request.have : undefined;
 			const same = have?.size === size && have?.mtime === mtime;
 			const part = isRecord(request.part) ? request.part : undefined;
-			const holds = part?.size === size && part?.mtime === mtime && isCount(part?.at) && part.at < size;
-			const from = holds ? Number(part.at) : 0;
-			const head = { t: "read", id, path: where, kind: "file", size, mtime, ...(from > 0 ? { at: from } : {}) };
+			const from = part?.mark === mark && isCount(part.at) && part.at < size ? part.at : 0;
+			const head = {
+				t: "read",
+				id,
+				path: where,
+				kind: "file",
+				size,
+				mtime,
+				mark,
+				...(from > 0 ? { at: from } : {}),
+			};
 			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, signal);
 			await this.#piece(head, signal);
 			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
@@ -330,8 +346,8 @@ export class Files {
 				if (bytesRead === 0) throw new Changed();
 				sent.update(buffer.subarray(0, bytesRead));
 				// Changed meanwhile: a log that only grew still begins with what went out; what was written anew does not,
-				// however long it is. Of a read that went on, the first bytes went out in another.
-				if (end && factsOf(await handle.stat()).mtime !== mtime) {
+				// however long it is. Of a read that went on, the first bytes went out in another: it has the mark alone.
+				if (end && markOf(await handle.stat()) !== mark) {
 					if (from > 0 || (await beginning(handle, size, signal)) !== sent.digest("hex")) throw new Changed();
 				}
 				const data = buffer.toString("base64", 0, bytesRead);

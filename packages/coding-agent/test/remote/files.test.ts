@@ -262,20 +262,30 @@ describe("the files of a computer", () => {
 			// Broken off, a read goes on where it was while the file is that one, and begins again once it is another.
 			const all = crypto.getRandomValues(new Uint8Array(PIECE_BYTES * 2 + 5));
 			fs.writeFileSync(file, all);
-			const { size, mtimeMs: mtime } = fs.statSync(file);
-			const rest = async (id: string, part: object): Promise<[unknown, Buffer]> => {
+			const rest = async (id: string, part?: object): Promise<[unknown, Buffer, unknown]> => {
 				const own = () => sent.filter(frame => frame.id === id);
 				files.receive({ id, op: "read", path: file, part });
 				await until(() => {
 					next?.();
 					return own().at(-1)?.end === true;
 				}, "the rest");
-				return [own()[0]!.at, Buffer.concat(own().map(frame => Buffer.from(String(frame.data ?? ""), "base64")))];
+				return [
+					own()[0]!.at,
+					Buffer.concat(own().map(frame => Buffer.from(String(frame.data ?? ""), "base64"))),
+					own()[0]!.mark,
+				];
 			};
 			const at = PIECE_BYTES + 3;
-			expect(await rest("goes on", { size, mtime, at })).toEqual([at, Buffer.from(all.subarray(at))]);
-			expect(await rest("another", { size, mtime: mtime - 1, at })).toEqual([undefined, Buffer.from(all)]);
-			expect(await rest("past its end", { size, mtime, at: size })).toEqual([undefined, Buffer.from(all)]);
+			const [, , mark] = await rest("whole");
+			expect(await rest("goes on", { mark, at })).toEqual([at, Buffer.from(all.subarray(at)), mark]);
+			expect(await rest("past its end", { mark, at: all.length })).toEqual([undefined, Buffer.from(all), mark]);
+			// Another file in its place, as large and as old as it was.
+			const { atime, mtime } = fs.statSync(file);
+			const other = crypto.getRandomValues(new Uint8Array(all.length));
+			fs.writeFileSync(`${file}.new`, other);
+			fs.utimesSync(`${file}.new`, atime, mtime);
+			fs.renameSync(`${file}.new`, file);
+			expect((await rest("another", { mark, at })).slice(0, 2)).toEqual([undefined, Buffer.from(other)]);
 		} finally {
 			files.close();
 		}
