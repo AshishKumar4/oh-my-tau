@@ -68,7 +68,7 @@ describe("a phone's outbox", () => {
 	/**
 	 * A line of `perMs` bytes a millisecond, `oneWay` ms long, that stands still for `still` ms of each `every`: a film
 	 * crosses it, and from 6 s on the user types, a letter each 400 ms. `ahead`: the
-	 * film goes ahead of need until then. Tells how long the letters took, the first ones by themselves, and how much of
+	 * film goes ahead of need, until then or always. Tells how long the letters took, the first ones by themselves, and how much of
 	 * the line the film used before.
 	 */
 	async function filmOver({
@@ -76,13 +76,13 @@ describe("a phone's outbox", () => {
 		oneWay,
 		every = 1,
 		still = 0,
-		ahead = false,
+		ahead,
 	}: {
 		perMs: number;
 		oneWay: number;
 		every?: number;
 		still?: number;
-		ahead?: boolean;
+		ahead?: "until typing" | "always";
 	}) {
 		let [now, freeAt, lastDown, lastUp, arrived, used] = [0, 0, 0, 0, 0, 0];
 		const due: { at: number; go: () => void }[] = [];
@@ -130,20 +130,23 @@ describe("a phone's outbox", () => {
 			fill,
 			() => now,
 		);
-		outbox.later("film", ahead);
+		outbox.later("film", ahead !== undefined);
 		fill();
 		at(6_000, () => {
 			used = arrived / (perMs * (6_000 - oneWay));
-			outbox.later("film", false);
+			outbox.later("film", ahead === "always");
 		});
-		for (let time = 6_000; time < 36_000; time += 400)
-			at(time, () => outbox.send(`key ${time} `.padEnd(300), "view", { urgent: true }));
-		for (let next = due.shift(); next && next.at < 38_000; next = due.shift()) {
+		// Each key takes its way to the PC first. All of them are waited for: the slowest are those that count.
+		const typed = Array.from({ length: 75 }, (_, n) => 6_000 + n * 400);
+		for (const time of typed)
+			at(over(time + oneWay), () => outbox.send(`key ${time} `.padEnd(300), "view", { urgent: true }));
+		for (let next = due.shift(); next && letters.length < typed.length; next = due.shift()) {
 			now = next.at;
 			next.go();
 			// A sender hears that its frame went after the send returned.
 			await Bun.sleep(0);
 		}
+		expect(letters).toHaveLength(typed.length);
 		// What the film had put on the line before the first letter has to leave it first.
 		const first = Math.max(...letters.splice(0, 8));
 		letters.sort((a, b) => a - b);
@@ -157,14 +160,15 @@ describe("a phone's outbox", () => {
 
 	it("shows a letter soon while a film crosses a far line, and uses the line while nobody types", async () => {
 		for (const [name, line, used, first, middle, late] of [
-			["over the ocean", { perMs: 92, oneWay: 160 }, 0.9, 1_500, 600, 1_000],
-			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 0.6, 1_700, 800, 1_700],
-			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 0.9, 600, 300, 450],
+			["over the ocean", { perMs: 92, oneWay: 160 }, 0.9, 1_500, 700, 1_000],
+			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 0.6, 1_800, 800, 2_000],
+			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 0.9, 600, 350, 450],
 			// It holds far more than what goes at first.
-			["wide and far", { perMs: 2_500, oneWay: 100 }, 0.8, 1_000, 250, 400],
+			["wide and far", { perMs: 2_500, oneWay: 100 }, 0.8, 600, 350, 450],
 			// A session warmed, which the user opens as they go into a terminal.
-			["ahead of need", { perMs: 92, oneWay: 160, ahead: true }, 0.75, 1_000, 600, 1_000],
-			["ahead, wide and far", { perMs: 2_500, oneWay: 100, ahead: true }, 0.3, 500, 250, 400],
+			["warmed, then open", { perMs: 92, oneWay: 160, ahead: "until typing" }, 0.75, 1_000, 700, 1_000],
+			["warmed, wide and far", { perMs: 2_500, oneWay: 100, ahead: "until typing" }, 0.3, 500, 350, 450],
+			["warmed all along", { perMs: 92, oneWay: 160, ahead: "always" }, 0.75, 1_000, 700, 1_000],
 		] as const) {
 			const film = await filmOver(line);
 			expect({
@@ -226,9 +230,13 @@ describe("a phone's outbox", () => {
 		}
 		expect(out).toContain(page(99));
 		while (outbox.send("{}", "main") === false) pong(100);
-		for (let n = 0; n < 40; n++) outbox.send(page(n), "s:8");
+		// As many pages as it takes until one waits for the line.
+		for (let n = 0; outbox.send(page(n), "s:8"); n++);
 		before = out.length;
 		outbox.send(screen(900, 60), "v:9", { urgent: true });
+		// What comes while nothing can go costs the screen that waits nothing.
+		for (let n = 0; n < 100; n++) outbox.send("{}", "main");
+		expect(out).toHaveLength(before);
 		pong(100);
 		expect(out[before]).toBe(screen(900, 60));
 	});

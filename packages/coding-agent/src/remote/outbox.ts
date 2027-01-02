@@ -130,7 +130,7 @@ export class Outbox {
 	#stuck = false;
 	/** Looks again once the patience for a first pong is over, so a queue never waits on a phone that answers none. */
 	#patience: NodeJS.Timeout | undefined;
-	/** When a screen of a terminal went last. */
+	/** When a screen of a terminal came last. */
 	#urgentAt = Number.NEGATIVE_INFINITY;
 	readonly #onFlowing: () => void;
 	readonly #now: () => number;
@@ -174,6 +174,7 @@ export class Outbox {
 	/** Queues `text` of `stream`. */
 	send(text: string, stream: string, { merge, barrier, urgent, sent }: How = {}): boolean {
 		if (this.#closed) return false;
+		if (urgent) this.#urgentAt = this.#now();
 		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
 			const merged = merge!(last.text, text);
@@ -295,15 +296,14 @@ export class Outbox {
 	#pump(): void {
 		let waits: Mark["waits"];
 		while (!this.#held && this.#queue.length > 0) {
-			const at = this.#next();
 			if (this.#paced() && this.#inFlight >= this.window) {
 				this.#awaitPong();
-				waits = this.#queue[at]!.later ? "ahead" : "asked";
+				waits = this.#queue.every(waiting => waiting.later) ? "ahead" : "asked";
 				break;
 			}
+			const at = this.#next();
 			const [waiting] = this.#queue.splice(at, 1);
 			this.#queued -= waiting!.text.length;
-			if (waiting!.urgent) this.#urgentAt = this.#now();
 			const sent = this.#wire.send(waiting!.text);
 			if (sent === 0) return this.close();
 			this.#sent += waiting!.text.length;
