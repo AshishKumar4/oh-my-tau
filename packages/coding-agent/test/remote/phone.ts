@@ -18,7 +18,7 @@ import { getConfigDirName, isRecord } from "@oh-my-pi/pi-utils";
 import { connectPayload, pairProof } from "../../src/remote/identity";
 import { connectService } from "../../src/remote/service";
 import { until } from "../home/lab";
-import { type Frame, Frames, type Home } from "./wire";
+import { type Frame, Frames, type Home, Way } from "./wire";
 
 const SERVE = path.join(import.meta.dir, "fixtures", "serve.ts");
 
@@ -220,9 +220,7 @@ export class Network {
 	readonly #ends = new Set<Bun.Socket<End>>();
 	#asleep = false;
 	readonly #waiting: (() => void)[] = [];
-	#slow: { bytesPerMs: number; ms: number } | undefined;
-	/** When the slow line to the phone has sent all it was given. */
-	#freeAt = 0;
+	#slow: { toPhone: Way; toPc: Way } | undefined;
 
 	constructor(target: number) {
 		const handlers = {
@@ -278,19 +276,12 @@ export class Network {
 		if (this.#asleep) return void this.#waiting.push(() => this.#write(bytes, to));
 		const slow = this.#slow;
 		if (!slow) return this.#write(bytes, to);
-		const now = performance.now();
-		let at = now + slow.ms;
-		if (to.data.isPhone) {
-			this.#freeAt = Math.max(now, this.#freeAt) + bytes.length / slow.bytesPerMs;
-			at = this.#freeAt + slow.ms;
-		}
-		// Each way, later bytes are due no earlier than those before them: timers keep their order.
-		setTimeout(() => this.#write(bytes, to), at - now);
+		(to.data.isPhone ? slow.toPhone : slow.toPc).carry(bytes.length, () => this.#write(bytes, to));
 	}
 
 	/** A line of `bytesPerSecond` to the phone, which takes `ms` each way. */
 	slow(bytesPerSecond: number, ms: number): void {
-		this.#slow = { bytesPerMs: bytesPerSecond / 1000, ms };
+		this.#slow = { toPhone: new Way(ms, bytesPerSecond), toPc: new Way(ms) };
 	}
 
 	#write(bytes: Buffer, to: Bun.Socket<End>): void {
