@@ -1,8 +1,11 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { holdsCheckpointState } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import { historyIndexPath } from "@oh-my-pi/pi-coding-agent/session/history-index";
+import { copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { packSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -110,14 +113,15 @@ it("opens a long session from the skeletons of its history and reads it as it wa
 
 	for (const pass of ["walked", "indexed"]) {
 		const reader = await SessionManager.open(sessionFile);
-		// History before the last compaction stays on disk, what the model reads does not, nor checkpoint state.
+		// Nothing of the history is read at open but checkpoint state; what the model reads is read when it is asked.
 		expect(isColdEntry(reader.getEntry(replies[3]!)!)).toBe(true);
-		expect(isColdEntry(reader.getEntry(replies[63]!)!)).toBe(false);
+		expect(isColdEntry(reader.getEntry(replies[63]!)!)).toBe(true);
 		expect(isColdEntry(reader.getEntry(checkpoint)!)).toBe(false);
-		const cold = coldCount(reader);
-		expect(cold).toBeGreaterThan(100);
 		expect(JSON.stringify(reader.buildSessionContext().messages)).toBe(written.context);
-		expect(coldCount(reader)).toBe(cold);
+		expect(isColdEntry(reader.getEntry(replies[63]!)!)).toBe(false);
+		// History before the last compaction stays on disk.
+		expect(isColdEntry(reader.getEntry(replies[3]!)!)).toBe(true);
+		expect(coldCount(reader)).toBeGreaterThan(100);
 		expect(readings(reader)).toEqual(written);
 		if (pass === "walked") await reader.writeHistoryIndex();
 		await reader.close();
@@ -125,7 +129,7 @@ it("opens a long session from the skeletons of its history and reads it as it wa
 	expect(fs.existsSync(historyIndexPath(sessionFile)!)).toBe(true);
 });
 
-it("opens a long session again from its index and the history the model reads, not the payloads before", async () => {
+it("opens a long session again reading its file once and parsing none of its payloads", async () => {
 	await using root = await TempDir.create("@pi-history-index-read-");
 	const { sessionFile, writer } = writeLongSession(root.path());
 	await writer.close();
@@ -134,10 +138,20 @@ it("opens a long session again from its index and the history the model reads, n
 	await first.close();
 	const size = fs.statSync(sessionFile).size;
 
+	// The JSON text parsed while the session opens.
+	let parsed = 0;
+	const parseJson = JSON.parse;
+	const spy = spyOn(JSON, "parse").mockImplementation((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+		parsed += text.length;
+		return parseJson(text, reviver);
+	});
 	const before = bytesRead();
 	const reader = await SessionManager.open(sessionFile);
 	const read = bytesRead() - before;
-	expect(read).toBeLessThan(size * 0.25);
+	spy.mockRestore();
+	// The file is read once, each line proven by the index; only skeletons and the index are parsed.
+	expect(read).toBeLessThan(size * 1.5);
+	expect(parsed).toBeLessThan(size * 0.25);
 	expect(JSON.stringify(reader.buildSessionContext().messages)).toContain("the newest reply");
 	await reader.close();
 });
@@ -274,3 +288,245 @@ it("opens a long session with a bad record as the full load does, with or withou
 		}
 	}
 }, 180_000);
+
+/** Open `sessionFile` once and write its history index. */
+async function indexSession(sessionFile: string): Promise<void> {
+	const manager = await SessionManager.open(sessionFile);
+	await manager.writeHistoryIndex();
+	await manager.close();
+	expect(fs.existsSync(historyIndexPath(sessionFile)!)).toBe(true);
+}
+
+/** The entries as the full loader reads the file, every payload included. */
+async function fullyLoaded(sessionFile: string): Promise<string> {
+	return JSON.stringify((await loadSessionFile(sessionFile)).entries.slice(1));
+}
+
+/** Every file below `directory`, by its path relative to it. */
+function filesBelow(directory: string): string[] {
+	return fs
+		.readdirSync(directory, { recursive: true, encoding: "utf8" })
+		.filter(name => fs.statSync(path.join(directory, name)).isFile());
+}
+
+it("reads what the file holds after an edit in place of the same length and growth, and a rewrite keeps it", async () => {
+	await using root = await TempDir.create("@pi-history-index-edit-");
+	const { sessionFile, writer, users, replies } = writeLongSession(root.path());
+	await writer.close();
+	await indexSession(sessionFile);
+	// Another tool edits a kept user turn and an output left on disk in place, then a writer appends.
+	const text = fs.readFileSync(sessionFile, "utf8");
+	fs.writeFileSync(sessionFile, text.replace('"turn 5"', '"turn X"').replace("output 7 ", "OUTPUT 7 "));
+	const lastLine = text.trimEnd().split("\n").at(-1)!;
+	const appended = {
+		...JSON.parse(lastLine),
+		id: "grown001",
+		parentId: JSON.parse(lastLine).id,
+		message: assistantMsg("grown"),
+	};
+	fs.appendFileSync(sessionFile, `${JSON.stringify(appended)}\n`);
+
+	const reader = await SessionManager.open(sessionFile);
+	expect(JSON.stringify(reader.getEntry(users[5]!))).toContain("turn X");
+	expect(JSON.stringify(reader.getEntriesView())).toBe(await fullyLoaded(sessionFile));
+	const edited = reader.getEntry(replies[9]!)!;
+	if (edited.type !== "message" || edited.message.role !== "assistant") throw new Error("expected a reply");
+	edited.message.content = [{ type: "text", text: "edited in memory" }];
+	await reader.rewriteEntries();
+	await reader.close();
+	const rewritten = fs.readFileSync(sessionFile, "utf8");
+	expect(rewritten).toContain('"turn X"');
+	expect(rewritten).not.toContain('"turn 5"');
+	expect(rewritten).toContain("OUTPUT 7 ");
+});
+
+it("reads the file as it is whatever character of its index is changed", async () => {
+	await using root = await TempDir.create("@pi-history-index-damaged-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	await writer.close();
+	await indexSession(sessionFile);
+	const indexFile = historyIndexPath(sessionFile)!;
+	const index = fs.readFileSync(indexFile, "latin1");
+	const full = await fullyLoaded(sessionFile);
+	const damages = 24;
+	for (let damage = 0; damage < damages; damage++) {
+		// A character of the same class, so most damage leaves the index JSON.
+		let at = Math.floor((index.length * (damage + 0.5)) / damages);
+		while (!/[0-9a-z]/.test(index[at]!)) at++;
+		const char = index[at]!;
+		const other = /[0-9]/.test(char)
+			? String((Number(char) + 1) % 10)
+			: char === "z"
+				? "a"
+				: String.fromCharCode(char.charCodeAt(0) + 1);
+		fs.writeFileSync(indexFile, `${index.slice(0, at)}${other}${index.slice(at + 1)}`, "latin1");
+		const reader = await SessionManager.open(sessionFile);
+		expect({ at, entries: JSON.stringify(reader.getEntriesView()) }).toEqual({ at, entries: full });
+		await reader.close();
+	}
+	// Not an index at all, a `null` in its place, or cut short.
+	for (const damaged of ["null\n", "[]\n[1]\n", index.slice(0, index.length >> 1)]) {
+		fs.writeFileSync(indexFile, damaged, "latin1");
+		const reader = await SessionManager.open(sessionFile);
+		expect(JSON.stringify(reader.getEntriesView())).toBe(full);
+		await reader.close();
+	}
+}, 120_000);
+
+it("takes no history index into a copy of the artifacts or a pack, and keeps one readable by its owner alone", async () => {
+	await using root = await TempDir.create("@pi-history-index-copies-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	await writer.close();
+	await indexSession(sessionFile);
+	const indexFile = historyIndexPath(sessionFile)!;
+	expect(fs.statSync(indexFile).mode & 0o777).toBe(0o600);
+	// A subagent's own index, and a write of one in progress, deeper in the tree.
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	fs.mkdirSync(path.join(artifacts, "Sub1"), { recursive: true });
+	fs.writeFileSync(path.join(artifacts, "Sub1", "history.v2.idx"), "{}\n");
+	fs.writeFileSync(path.join(artifacts, "history.v2.idx.1.abc.tmp"), "{}\n");
+	fs.writeFileSync(path.join(artifacts, "Sub1", "notes.txt"), "kept\n");
+
+	const fork = path.join(path.dirname(sessionFile), "fork.jsonl");
+	fs.copyFileSync(sessionFile, fork);
+	await copySessionArtifacts(sessionFile, fork);
+	expect(filesBelow(fork.slice(0, -".jsonl".length))).toEqual([path.join("Sub1", "notes.txt")]);
+
+	const pack = path.join(root.path(), "session.tar");
+	await packSession(sessionFile, pack);
+	const packed = fs.readFileSync(pack, "latin1");
+	expect(packed).toContain("notes.txt");
+	expect(packed).not.toContain("history.v");
+});
+
+it("leaves an index of another version unread and removes it with the next write", async () => {
+	await using root = await TempDir.create("@pi-history-index-version-");
+	const { sessionFile, writer, users } = writeLongSession(root.path());
+	await writer.close();
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	const older = path.join(artifacts, "history.v1.idx");
+	fs.mkdirSync(artifacts, { recursive: true });
+	fs.writeFileSync(older, `${JSON.stringify({ v: 1 })}\n[0,0,"x",null,{"type":"message","id":"${users[5]}"}]\n`);
+	const reader = await SessionManager.open(sessionFile);
+	expect(JSON.stringify(reader.getEntriesView())).toBe(await fullyLoaded(sessionFile));
+	await reader.writeHistoryIndex();
+	await reader.close();
+	expect(fs.existsSync(older)).toBe(false);
+	expect(fs.existsSync(historyIndexPath(sessionFile)!)).toBe(true);
+});
+
+it("keeps checkpoint state in memory whatever spelling its line gives the keys that tell it", async () => {
+	await using root = await TempDir.create("@pi-history-index-escapes-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const dispatch = {
+		tool: "checkpoint",
+		mode: "execute",
+		exitCode: 0,
+		inner: { startedAt: "2026-01-01T00:00:00.000Z" },
+	};
+	writer.appendMessage(userMsg("start"));
+	writer.appendMessage(toolCallReply(0));
+	const viaBash = writer.appendMessage(toolResult(0, "bash", { exitCode: 0, toolCommands: [dispatch] }));
+	for (let turn = 1; turn < 64; turn++) {
+		writer.appendMessage(userMsg(`turn ${turn}`));
+		writer.appendMessage(toolCallReply(turn));
+		writer.appendMessage(toolResult(turn));
+	}
+	const last = writer.appendMessage(userMsg("last"));
+	writer.appendCompaction("summary", undefined, last, 1000);
+	await writer.close();
+	// Another writer spelled the key with an escape: the same JSON.
+	const text = fs.readFileSync(sessionFile, "utf8");
+	fs.writeFileSync(sessionFile, text.replace('"toolCommands"', '"tool\\u0043ommands"'));
+	expect(fs.readFileSync(sessionFile, "utf8")).toContain("tool\\u0043ommands");
+
+	for (const pass of ["walked", "indexed"]) {
+		const reader = await SessionManager.open(sessionFile);
+		const entry = reader.getEntry(viaBash)!;
+		expect({ pass, cold: isColdEntry(entry) }).toEqual({ pass, cold: false });
+		expect(holdsCheckpointState(entry)).toBe(true);
+		if (pass === "walked") await reader.writeHistoryIndex();
+		await reader.close();
+	}
+});
+
+it("reads at open none of a long history the model does not read: past a /clear, or all before the first ask", async () => {
+	await using root = await TempDir.create("@pi-history-index-clear-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const sessionFile = writer.getSessionFile()!;
+	const replies: string[] = [];
+	for (let turn = 0; turn < 64; turn++) {
+		writer.appendMessage(userMsg(`turn ${turn}`));
+		replies.push(writer.appendMessage(toolCallReply(turn)));
+		writer.appendMessage(toolResult(turn));
+	}
+	writer.appendResetBoundary();
+	writer.appendMessage(userMsg("after the clear"));
+	writer.appendMessage(assistantMsg("the newest reply"));
+	await writer.close();
+
+	const reader = await SessionManager.open(sessionFile);
+	// Nothing is read back at open, long as the branch is without a compaction.
+	expect(replies.every(id => isColdEntry(reader.getEntry(id)!))).toBe(true);
+	expect(JSON.stringify(reader.buildSessionContext().messages)).toContain("the newest reply");
+	// What the /clear ended stays on disk.
+	expect(replies.every(id => isColdEntry(reader.getEntry(id)!))).toBe(true);
+	await reader.close();
+});
+
+it("opens a session whatever stands in the way of its index, and writes one or says why not", async () => {
+	await using root = await TempDir.create("@pi-history-index-blocked-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	await writer.close();
+	const full = await fullyLoaded(sessionFile);
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	fs.rmSync(artifacts, { recursive: true, force: true });
+
+	// The artifacts path is a file.
+	fs.writeFileSync(artifacts, "not a directory\n");
+	let reader = await SessionManager.open(sessionFile);
+	expect(JSON.stringify(reader.getEntriesView())).toBe(full);
+	await reader.writeHistoryIndex();
+	await reader.close();
+	fs.rmSync(artifacts);
+
+	// The index path is a directory with something in it: publishing fails.
+	fs.mkdirSync(path.join(historyIndexPath(sessionFile)!, "inside"), { recursive: true });
+	reader = await SessionManager.open(sessionFile);
+	expect(JSON.stringify(reader.getEntriesView())).toBe(full);
+	await reader.writeHistoryIndex();
+	await reader.close();
+	expect(fs.readdirSync(artifacts).filter(name => name.endsWith(".tmp"))).toEqual([]);
+	fs.rmSync(historyIndexPath(sessionFile)!, { recursive: true });
+
+	// The folder cannot be written.
+	fs.chmodSync(artifacts, 0o500);
+	try {
+		reader = await SessionManager.open(sessionFile);
+		expect(JSON.stringify(reader.getEntriesView())).toBe(full);
+		await reader.writeHistoryIndex();
+		await reader.close();
+	} finally {
+		fs.chmodSync(artifacts, 0o700);
+	}
+	expect(fs.existsSync(historyIndexPath(sessionFile)!)).toBe(false);
+});
+
+it("writes its index under a name of its own beside another writer's, and removes only writes left long ago", async () => {
+	await using root = await TempDir.create("@pi-history-index-writers-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	await writer.close();
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	fs.mkdirSync(artifacts, { recursive: true });
+	const busy = path.join(artifacts, "history.v2.idx.4242.busy.tmp");
+	const left = path.join(artifacts, "history.v2.idx.4243.left.tmp");
+	fs.writeFileSync(busy, "in progress\n");
+	fs.writeFileSync(left, "abandoned\n");
+	const longAgo = new Date(Date.now() - 2 * 60 * 60_000);
+	fs.utimesSync(left, longAgo, longAgo);
+
+	await indexSession(sessionFile);
+	expect(fs.readFileSync(busy, "utf8")).toBe("in progress\n");
+	expect(fs.existsSync(left)).toBe(false);
+});
