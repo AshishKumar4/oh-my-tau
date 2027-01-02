@@ -4,7 +4,7 @@ import { polyphonicRecallEnabled } from "../../config";
 import { generateId, stableMemoryId } from "../../util/ids";
 import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
-import { EpisodicGraph } from "../episodic-graph";
+import { type ContentTokens, EpisodicGraph } from "../episodic-graph";
 import { type ExtractedFactCategories, heuristicExtractFacts } from "../extraction";
 import { clipHead } from "../text-window";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
@@ -30,7 +30,7 @@ type ConsolidateOptions = {
 	scope?: string;
 	veracity?: string | null;
 	/** Content tokens shared by the consolidations of one batch (see {@link IngestOptions.tokenSets}). */
-	tokenSets?: Map<string, ReadonlySet<string>>;
+	tokenSets?: Map<string, ContentTokens>;
 };
 
 const CONTAMINATED_VERACITY: Record<string, true> = {
@@ -512,7 +512,7 @@ function ingestIntoEpisodicGraph(
 	beam: BeamMemoryState,
 	memoryId: string,
 	summary: string,
-	tokenSets: Map<string, ReadonlySet<string>> | undefined,
+	tokenSets: Map<string, ContentTokens> | undefined,
 ): void {
 	try {
 		episodicGraphOf(beam).ingestMemory(summary, memoryId, {
@@ -1108,14 +1108,15 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 	let rows = eligibleWorkingRows(beam, sourceSession(beam));
 	if (rows.length === 0)
 		return { dry_run: dryRun, status: "no_op", message: "No old working memories to consolidate" };
-	// The memories each summary is linked against are read and tokenized once for the whole sleep, before the rows are
-	// claimed: from the claim to the last summary nothing else runs, so a process ended in between loses no more.
-	const tokenSets = new Map<string, ReadonlySet<string>>();
+	// The memories each summary is linked against are tokenized once for the whole sleep, before the rows are claimed:
+	// from the claim to the last summary no more runs than the summaries, so a process ended in between loses no more.
+	// Each ingest still reads every memory, and tokenizes again one another session changed since.
+	const tokenSets = new Map<string, ContentTokens>();
 	if (!dryRun) {
 		try {
 			episodicGraphOf(beam).fillTokenSets(tokenSets);
 		} catch {
-			// Graph enrichment is best-effort: the ingests read what they still lack.
+			// Graph enrichment is best-effort: the ingests tokenize what they still lack.
 		}
 		const claimTs = isoNow();
 		const ids = rows.map(row => rowValue(row, "id")).filter((id): id is string => id !== null);
