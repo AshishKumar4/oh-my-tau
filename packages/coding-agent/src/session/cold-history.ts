@@ -189,7 +189,7 @@ function withColdAsNull(value: object, cold: readonly string[]): Record<string, 
 }
 
 /** The fingerprint of an entry's skeleton, its JSON with each cold payload value written as `null`. */
-export function fingerprintOf(skeleton: string): string {
+export function fingerprintOf(skeleton: string | Uint8Array): string {
 	return Bun.hash(skeleton).toString(36);
 }
 

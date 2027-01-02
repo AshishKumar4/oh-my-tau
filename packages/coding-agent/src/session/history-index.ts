@@ -41,6 +41,8 @@ const ZERO = 0x30;
 const LOWER_E = 0x65;
 const UPPER_E = 0x45;
 const LITERALS = [Buffer.from("true"), Buffer.from("false"), Buffer.from("null")];
+const NULL_BYTES = Buffer.from("null");
+const NEWLINE_BYTES = Buffer.from("\n");
 
 const READ_CHUNK_BYTES = 16 * 1024 * 1024;
 /** What is read at a time of a file's first lines, which are short but for a header that carries much. */
@@ -62,8 +64,8 @@ const TEMPORARY_PATTERN = /^history\.v\d+\.idx\..+\.tmp$/;
 const STALE_WRITE_MS = 60 * 60_000;
 /** How many records a write hands to the file between turns of the event loop. */
 const WRITE_SLICE_RECORDS = 8_192;
-/** The payload keys a record may name. */
-const COLD_KEYS: ReadonlySet<string> = new Set(["content", "details", "providerPayload", "data"]);
+/** The payload keys a record may name, and the number each is hashed as. */
+const COLD_KEY_CODES: Readonly<Record<string, number>> = { content: 1, details: 2, providerPayload: 3, data: 4 };
 
 /** Where the payloads of a line left on disk are: key, start and end within the line, in the order of the line. */
 type ColdCuts = [key: string, start: number, end: number][];
@@ -480,16 +482,30 @@ function skeletonText(source: Buffer, start: number, end: number, cold: ColdCuts
 
 /** A digest of the line `source[start, end)` and of the record of it that places `cold` in it. */
 function recordDigest(source: Buffer, start: number, end: number, cold: ColdCuts | undefined): string {
-	const shape = Bun.hash(JSON.stringify([end - start, cold ?? null]));
-	return Bun.hash(source.subarray(start, end), shape).toString(36);
+	// FNV-1a over the record's numbers seeds the hash of the line's bytes.
+	let shape = Math.imul(0x811c9dc5 ^ (end - start), 0x01000193);
+	for (const [key, cutStart, cutEnd] of cold ?? []) {
+		shape = Math.imul(shape ^ COLD_KEY_CODES[key]!, 0x01000193);
+		shape = Math.imul(shape ^ cutStart, 0x01000193);
+		shape = Math.imul(shape ^ cutEnd, 0x01000193);
+	}
+	return Bun.hash(source.subarray(start, end), shape >>> 0).toString(36);
 }
 
-/** The line `source[start, end)` as `record` reads it, when its digest proves the line and the record; else undefined. */
-function provenLine(source: Buffer, start: number, end: number, record: IndexRecord): ReadLine | undefined {
-	if (recordDigest(source, start, end, record.cold) !== record.digest) return undefined;
-	const text = record.cold ? skeletonText(source, start, end, record.cold) : source.toString("utf8", start, end);
-	const entry = parseEntry(text);
-	return entry && { record, text, entry };
+/** The parts of the skeleton bytes of the line `source[start, end)`: each payload `cold` places in it as `null`. */
+function skeletonParts(
+	source: Buffer,
+	start: number,
+	end: number,
+	cold: ColdCuts | undefined,
+	into: Uint8Array[],
+): void {
+	let from = start;
+	for (const [, cutStart, cutEnd] of cold ?? []) {
+		into.push(source.subarray(from, start + cutStart), NULL_BYTES);
+		from = start + cutEnd;
+	}
+	into.push(source.subarray(from, end), NEWLINE_BYTES);
 }
 
 /** Read `fd` from `from` to `to` in chunks and hand each complete line to `visit`; false when the last one has no end. */
@@ -604,7 +620,8 @@ function recordOf(value: unknown): IndexRecord | undefined {
 	for (const cut of cold) {
 		if (!Array.isArray(cut) || cut.length !== 3) return undefined;
 		const [key, start, end] = cut;
-		if (typeof key !== "string" || !COLD_KEYS.has(key) || !isCount(start) || !isCount(end)) return undefined;
+		if (typeof key !== "string" || !Object.hasOwn(COLD_KEY_CODES, key) || !isCount(start) || !isCount(end))
+			return undefined;
 		if (start < after || end <= start || end > length) return undefined;
 		after = end;
 	}
@@ -708,6 +725,124 @@ async function removeLeftovers(directory: string): Promise<void> {
 	}
 }
 
+/** What a read of a session file's lines gives: their skeletons, the records of them, and the bytes walked. */
+interface LinesRead {
+	lines: SkeletonEntry[];
+	records: IndexRecord[];
+	walkedBytes: number;
+}
+
+/** A line of a chunk: walked, with its skeleton parsed; or proven, its skeleton parsed with the chunk's others. */
+interface ChunkLine {
+	offset: number;
+	length: number;
+	record: IndexRecord;
+	walked?: { entry: SessionEntry; fingerprint: string };
+}
+
+/**
+ * Read the lines of `fd` from `from` to `to` as skeletons: a line `indexed` holds a record of is taken when the record's
+ * digest proves it (and where it ends is not searched for), any other is walked. The skeletons of the proven lines of
+ * each chunk are parsed at once. Undefined when a line is none the cold load takes, or the last has no newline.
+ */
+function readLinesProven(fd: number, from: number, to: number, indexed: readonly IndexRecord[]): LinesRead | undefined {
+	const read: LinesRead = { lines: [], records: [], walkedBytes: 0 };
+	let next = 0;
+	let carry = Buffer.alloc(0);
+	let position = from;
+	while (position < to) {
+		const length = Math.min(READ_CHUNK_BYTES, to - position);
+		const bytes = Buffer.allocUnsafe(carry.length + length);
+		carry.copy(bytes);
+		let filled = 0;
+		while (filled < length) {
+			const got = fs.readSync(fd, bytes, carry.length + filled, length - filled, position + filled);
+			if (got === 0) throw new Error("Session file ended while it was read");
+			filled += got;
+		}
+		const base = position - carry.length;
+		position += length;
+		const chunk: ChunkLine[] = [];
+		const skeletons: Uint8Array[] = [];
+		let lineStart = 0;
+		for (;;) {
+			const offset = base + lineStart;
+			while (next < indexed.length && indexed[next]!.offset < offset) next++;
+			const record = indexed[next];
+			if (record?.offset === offset) {
+				const end = lineStart + record.length;
+				if (
+					end < bytes.length &&
+					bytes[end] === NEWLINE &&
+					recordDigest(bytes, lineStart, end, record.cold) === record.digest
+				) {
+					skeletonParts(bytes, lineStart, end, record.cold, skeletons);
+					chunk.push({ offset, length: record.length, record });
+					lineStart = end + 1;
+					continue;
+				}
+			}
+			const lineEnd = bytes.indexOf(NEWLINE, lineStart);
+			if (lineEnd === -1) break;
+			const line = walkLine(bytes, lineStart, lineEnd, offset);
+			if (!line) return undefined;
+			read.walkedBytes += lineEnd - lineStart + 1;
+			chunk.push({
+				offset,
+				length: lineEnd - lineStart,
+				record: line.record,
+				walked: { entry: line.entry, fingerprint: fingerprintOf(line.text) },
+			});
+			lineStart = lineEnd + 1;
+		}
+		if (!takeChunk(chunk, Buffer.concat(skeletons), read)) return undefined;
+		carry = Buffer.from(bytes.subarray(lineStart));
+	}
+	return carry.length === 0 ? read : undefined;
+}
+
+/** Whether `value` is an object, as every line the walk or a digest vouched for parses to. */
+function isEntryObject(value: unknown): value is SessionEntry {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Add the lines of a chunk to `read`, the proven ones with the skeletons `skeletons` holds for them, one per line in
+ * order; false when those do not parse to as many objects, or an entry has no id (the migrations index those first).
+ */
+function takeChunk(chunk: readonly ChunkLine[], skeletons: Buffer, read: LinesRead): boolean {
+	let parsed: unknown[] = [];
+	if (skeletons.length > 0) {
+		try {
+			parsed = Bun.JSONL.parse(skeletons);
+		} catch {
+			return false;
+		}
+	}
+	let next = 0;
+	let at = 0;
+	for (const line of chunk) {
+		let taken = line.walked;
+		if (!taken) {
+			const entry = parsed[next++];
+			const end = skeletons.indexOf(NEWLINE, at);
+			if (!isEntryObject(entry) || end === -1) return false;
+			taken = { entry, fingerprint: fingerprintOf(skeletons.subarray(at, end)) };
+			at = end + 1;
+		}
+		if (typeof taken.entry.id !== "string" || taken.entry.id.length === 0) return false;
+		read.records.push(line.record);
+		read.lines.push({
+			entry: taken.entry,
+			offset: line.offset,
+			length: line.length,
+			cold: line.record.cold?.map(([key]) => key),
+			fingerprint: taken.fingerprint,
+		});
+	}
+	return next === parsed.length;
+}
+
 /** A session file read as the skeletons of its entries (see {@link ColdHistory.fromSkeletons}). */
 export interface ColdLoad {
 	/** The file, open for the cold history to read lines from. */
@@ -763,35 +898,9 @@ async function readColdSession(filePath: string, fd: number): Promise<ColdLoad |
 
 	const indexPath = historyIndexPath(filePath);
 	const indexed = indexPath ? await readIndexRecords(indexPath, header.id) : [];
-	const lines: SkeletonEntry[] = [];
-	const records: IndexRecord[] = [];
-	let next = 0;
-	let walkedBytes = 0;
-	const ended = readLines(fd, prefix.bodyStart, stat.size, (source, start, end, offset) => {
-		while (next < indexed.length && indexed[next]!.offset < offset) next++;
-		const record = indexed[next];
-		let line =
-			record?.offset === offset && record.length === end - start
-				? provenLine(source, start, end, record)
-				: undefined;
-		if (!line) {
-			line = walkLine(source, start, end, offset);
-			if (!line) return false;
-			walkedBytes += end - start + 1;
-		}
-		// A file without ids is one the migrations index first.
-		if (typeof line.entry.id !== "string" || line.entry.id.length === 0) return false;
-		records.push(line.record);
-		lines.push({
-			entry: line.entry,
-			offset,
-			length: end - start,
-			cold: line.record.cold?.map(([key]) => key),
-			fingerprint: fingerprintOf(line.text),
-		});
-		return true;
-	});
-	if (ended !== "done") return undefined;
+	const read = readLinesProven(fd, prefix.bodyStart, stat.size, indexed);
+	if (!read) return undefined;
+	const { lines, records, walkedBytes } = read;
 	const indexWrite =
 		indexPath && (walkedBytes >= INDEX_REFRESH_BYTES || (indexed.length === 0 && records.length > 0))
 			? new HistoryIndexWrite(indexPath, header.id, records)
