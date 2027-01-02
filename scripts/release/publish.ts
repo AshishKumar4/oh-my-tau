@@ -71,10 +71,10 @@ scripts/install.sh:
 
 const UPSTREAM = "https://github.com/can1357/oh-my-pi.git";
 
-/** Patterns for what is personal anywhere: home folders but the usual stand-ins, mail addresses, Tailscale's addresses. */
+/** Patterns for what is personal anywhere: home folders but the usual stand-ins (one letter names nobody), mail addresses, Tailscale's addresses. */
 const GENERIC_PATTERNS = [
 	// Absolute only: `../home/x` and `src/home/x` are folders of the repository.
-	/(?<![\w.])\/home\/(?!me\b|runner\b|user\b|linuxbrew\b)[a-z_][a-z0-9_.-]*/i,
+	/(?<![\w.])\/home\/(?!me\b|runner\b|user\d?\b|linuxbrew\b|[a-z]\b)[a-z_][a-z0-9_.-]*/i,
 	/(?<![\w.])\/Users\/(?!runner\b|me\b|user\b|Shared\b)[A-Za-z][A-Za-z0-9_.-]*/,
 	// Mail addresses, but GitHub's noreply ones and the names RFC 2606 keeps for examples and tests.
 	/[A-Za-z0-9._%+-]+@(?!(?:users\.)?noreply\.github\.com\b|example\.(?:com|org|net)\b)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?!(?:test|example|invalid|localhost)\b)[A-Za-z]{2,}\b/,
