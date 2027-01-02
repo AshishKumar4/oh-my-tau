@@ -96,6 +96,34 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 	);
 
 	keysTest(
+		"says which input a picture is complete up to: it holds all of that and nothing after it, however fast it is typed",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell();
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const view = new ScreenClient(wire, "a", 120);
+			view.open(pane, 100, 30, false);
+			await view.until(() => view.complete.has(0) && (view.text()[view.cursor[0]] ?? "") === "$");
+			const words = ": the quick brown fox jumps over";
+			for (const [at, letter] of [...words].entries()) {
+				view.send([{ t: letter }], 0, at + 1);
+				// As fingers do: some together, some apart.
+				await Bun.sleep([5, 20, 90, 140][at % 4]!);
+			}
+			await view.until(() => view.complete.has(words.length));
+			expect(view.complete.size).toBeGreaterThan(8);
+			view.complete.delete(0);
+			for (const [typed, line] of view.complete)
+				expect([typed, line]).toEqual([typed, `$ ${words.slice(0, typed)}`.trimEnd()]);
+			// A key no program answers counts as well, and so does one tmux does not know.
+			view.send([{ k: "F12" }], 0, words.length + 1);
+			view.send([{ k: "No-Such-Key" }], 0, words.length + 2);
+			await view.until(() => view.complete.has(words.length + 2));
+		},
+		60_000,
+	);
+
+	keysTest(
 		"never lets one client's command redirect another's typing",
 		async () => {
 			await using home = new Home();

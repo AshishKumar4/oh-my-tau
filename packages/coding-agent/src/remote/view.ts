@@ -30,6 +30,8 @@ import { paneNamed } from "./terminals";
 
 /** At most 60 steps a second. */
 export const STEP_MS = 1000 / 60;
+/** How long a program has to show what was typed before a picture counts as complete with it. */
+export const ANSWER_MS = 50;
 /** Steps that may always be on the way to the client at once. */
 const ON_THE_WAY = 2;
 /** The round trips the acks measured in this long stand for the network: a phone moves from one to another. */
@@ -102,8 +104,11 @@ export interface ViewLink {
 	 * how it went; or the transport takes no more. Once one may go, {@link PaneView.released} is called.
 	 */
 	readonly holding: boolean;
-	/** What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. */
-	input(view: PaneView, input: readonly unknown[], seen: unknown): void;
+	/**
+	 * What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. `done`
+	 * hears once the last of it went out or was dropped.
+	 */
+	input(view: PaneView, input: readonly unknown[], seen: unknown, done: () => void): void;
 	/** Settles once all the client's stream took so far went out, was answered or was dropped. */
 	idle(): Promise<void>;
 }
@@ -233,6 +238,11 @@ export class PaneView {
 	#moved = false;
 	/** Something the client sent since the last step went nowhere. */
 	#lost = false;
+	/** The newest input that is done with, by the client's number, and when it was: its pane may still be at it. */
+	#typed = { n: 0, at: -ANSWER_MS };
+	/** The number the client was told last. */
+	#toldTyped: number | undefined;
+	#answer: NodeJS.Timeout | undefined;
 	#n = 0;
 	readonly #window = new StepWindow(performance.now());
 	#stall: NodeJS.Timeout | undefined;
@@ -360,7 +370,11 @@ export class PaneView {
 	/** One frame of the client for this view. */
 	receive(frame: Record<string, unknown>): void {
 		if (typeof frame.ack === "number") this.#ack(frame.ack);
-		if (Array.isArray(frame.input) && this.open) this.#link.input(this, frame.input, frame.seen);
+		const { typed } = frame;
+		if (Array.isArray(frame.input) && this.open)
+			this.#link.input(this, frame.input, frame.seen, () => {
+				if (isCount(typed)) this.#reached(typed);
+			});
 		if (Array.isArray(frame.size)) {
 			const room = roomOf(frame.size[0], frame.size[1]);
 			if (!room) return this.#stop(ROOM);
@@ -380,6 +394,14 @@ export class PaneView {
 	/** Nothing holds the client's steps any more. */
 	released(): void {
 		this.#next();
+	}
+
+	/** Input `n` is at its pane: once the program had time for it, and none came since, a step says so. */
+	#reached(n: number): void {
+		if (n < this.#typed.n) return;
+		this.#typed = { n, at: performance.now() };
+		clearTimeout(this.#answer);
+		if (!this.#ended) this.#answer = setTimeout(() => this.#changes(), ANSWER_MS);
 	}
 
 	/** Something the client sent in this view went nowhere: its next step, or its end, says so. */
@@ -465,9 +487,16 @@ export class PaneView {
 		// A client that asked to size the window hears whether it does, also when it cannot.
 		const sizing = this.#view.sizing();
 		if (sizing !== this.#sizing) step.sizes = this.#sizing = sizing;
-		if (this.#moved) step.pane = { id: this.#pane.id, pid: this.#pane.pid };
+		if (this.#moved) {
+			step.pane = { id: this.#pane.id, pid: this.#pane.pid };
+			// What the client knew was of the other pane.
+			this.#toldTyped = undefined;
+		}
 		if (this.#lost) step.lost = true;
 		[this.#moved, this.#lost] = [false, false];
+		// The timer can come a little early.
+		if (this.#typed.n !== this.#toldTyped && now - this.#typed.at >= ANSWER_MS - 1)
+			step.typed = this.#toldTyped = this.#typed.n;
 		if (Object.keys(step).length === 0) return;
 		this.#sentAt = now;
 		const n = ++this.#n;
@@ -487,6 +516,7 @@ export class PaneView {
 	#end(reason: string): void {
 		this.#ended = true;
 		clearTimeout(this.#timer);
+		clearTimeout(this.#answer);
 		clearTimeout(this.#stall);
 		this.#waiting?.revoke();
 		this.#stopWatching();

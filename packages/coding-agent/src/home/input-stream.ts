@@ -53,6 +53,8 @@ interface Entry<Origin> {
 	readonly origin: Origin;
 	readonly body: Body;
 	readonly bytes: number;
+	/** Hears that it is done with, when somebody waits for it. */
+	readonly done?: () => void;
 	/** Its client left before it ran: a command of it runs no more. */
 	left?: boolean;
 }
@@ -95,8 +97,9 @@ export class InputStream<Origin> {
 		return this.#waiting;
 	}
 
-	input(typed: Typed, to: Recipient, origin: Origin): void {
-		this.#push({ body: { kind: "typed", typed }, to, origin, bytes: bytesOf(typed) });
+	/** `done` hears once it went out or was dropped, after all that came before it. */
+	input(typed: Typed, to: Recipient, origin: Origin, done?: () => void): void {
+		this.#push({ body: { kind: "typed", typed }, to, origin, bytes: bytesOf(typed), done });
 	}
 
 	/** Runs `run`, a command, on the pane `on` resolves to, in its place in the stream. */
@@ -173,11 +176,11 @@ export class InputStream<Origin> {
 					pane !== undefined &&
 					(await Promise.try(() => this.#port(pane).deliver(pane, typed)).catch(() => false));
 				for (const entry of batch) this.#waiting -= entry.bytes;
-				if (delivered) continue;
 				// Each it came from hears of it once.
-				for (const origin of new Set(batch.map(entry => entry.origin))) this.#dropped(origin);
+				if (!delivered) for (const origin of new Set(batch.map(entry => entry.origin))) this.#dropped(origin);
+				for (const entry of batch) entry.done?.();
 				// Without what came before it, what waits for the same pane would mean something else: half a line.
-				if (pane) this.#dropFor(pane);
+				if (!delivered && pane) this.#dropFor(pane);
 			}
 		} finally {
 			this.#pumping = false;
@@ -207,6 +210,7 @@ export class InputStream<Origin> {
 			}
 			this.#waiting -= entry.bytes;
 			this.#dropped(entry.origin);
+			entry.done?.();
 		}
 		this.#queue.splice(0, this.#queue.length, ...kept);
 	}
