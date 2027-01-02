@@ -180,6 +180,7 @@ export const packages: PublishPackage[] = [
 		packLock: STATS_CLIENT_LOCK,
 	},
 	{ dir: "packages/agent", kind: "typescript" },
+	{ dir: "packages/agents", kind: "typescript" },
 	{
 		dir: "packages/coding-agent",
 		kind: "typescript",
