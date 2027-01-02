@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use self::sending::{EditError, InLine, Ours};
-use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled, kept_from};
+use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Stored, Unsettled, Written, kept_from};
 use crate::entry::Entry;
 use crate::rows::Row;
 use crate::tally::Tally;
@@ -492,6 +492,7 @@ pub struct Conversation {
 	/// Saves asked for and not answered yet, by their number, with the conversation each keeps.
 	unsaved: BTreeMap<u64, String>,
 	saves: u64,
+	written: Written,
 	calls: u64,
 	/// Calls out and not answered yet, and what each is for.
 	purposes: BTreeMap<u64, Purpose>,
@@ -570,6 +571,7 @@ impl Conversation {
 			effects: Vec::new(),
 			unsaved: BTreeMap::new(),
 			saves: 0,
+			written: Written::default(),
 			calls: 0,
 			purposes: BTreeMap::new(),
 			opening: None,
@@ -1599,20 +1601,23 @@ impl Conversation {
 			return None;
 		}
 		self.is_kept = true;
+		let mut written = std::mem::take(&mut self.written);
 		let (entries, has_more) = self.known();
 		let start = kept_from(entries);
-		let kept = Kept {
-			entries: entries[start..].to_vec(),
+		let bytes = Stored {
+			entries: written.write(&entries[start..]),
 			has_more: has_more || start > 0,
 			leaf: self.leaf.clone(),
 			outbox: self.outbox.clone(),
 			gap: self.gap.clone(),
 			edits_not_taken: self.edits_not_taken.clone(),
 			edits_unsettled: self.edits_unsettled.clone(),
-		};
+		}
+		.bytes();
+		self.written = written;
 		self.saves += 1;
 		self.unsaved.insert(self.saves, session_id.clone());
-		self.effects.push(Effect::Save { conversation: session_id, save: self.saves, bytes: kept.bytes() });
+		self.effects.push(Effect::Save { conversation: session_id, save: self.saves, bytes });
 		if std::mem::take(&mut self.noted) {
 			self.note_settled_by = Some(self.saves);
 		}

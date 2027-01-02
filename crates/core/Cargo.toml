@@ -10,7 +10,7 @@ publish = false
 omp-rpc = { path = "../../sdk/rust/omp-rpc" }
 base64.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # The length of a text as the apps count it, in characters a reader sees: which texts of a turn stay is decided by it.
 unicode-segmentation = "1.13"
 
