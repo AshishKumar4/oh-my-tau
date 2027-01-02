@@ -195,20 +195,31 @@ impl Words {
 		let (dx, dy) = label.layout_offsets();
 		let em = self.imp().sized.get();
 		let color = label.color();
-		let mut at = layout.iter();
 		let bounds = graphene::Rect::new(0.0, 0.0, self.width() as f32, self.height() as f32);
 		let cr = snapshot.append_cairo(&bounds);
-		for placed in formulas.iter() {
-			while (at.index() as u32) < placed.at && at.next_char() {}
-			if at.index() as u32 != placed.at {
-				break;
-			}
-			let scale = f64::from(pango::SCALE);
-			let left = f64::from(dx) + f64::from(at.char_extents().x()) / scale;
-			let baseline = f64::from(dy) + f64::from(at.baseline()) / scale;
+		let rooms = rooms(&layout);
+		for (placed, (left, baseline)) in formulas.iter().filter_map(|placed| rooms.get(&placed.at).map(|room| (placed, *room))) {
 			// From the label's own place, margins and all, to this one's.
-			let Some(origin) = label.compute_point(self, &graphene::Point::new(left as f32, baseline as f32)) else { continue };
+			let point = graphene::Point::new((f64::from(dx) + left) as f32, (f64::from(dy) + baseline) as f32);
+			let Some(origin) = label.compute_point(self, &point) else { continue };
 			paint(&cr, &placed.drawing, f64::from(origin.x()), f64::from(origin.y()) - f64::from(placed.drawing.height) * em, em, &color);
+		}
+	}
+}
+
+/// Where each letter a layout shows stands, by its byte: its left and its line's baseline, in pixels from the layout's
+/// corner. In the order the layout shows them, which is not that of their bytes where words run right to left; what an
+/// ellipsis hides is not there.
+fn rooms(layout: &pango::Layout) -> std::collections::HashMap<u32, (f64, f64)> {
+	let scale = f64::from(pango::SCALE);
+	let mut rooms = std::collections::HashMap::new();
+	let mut at = layout.iter();
+	loop {
+		let letter = at.char_extents();
+		let left = f64::from(letter.x().min(letter.x() + letter.width())) / scale;
+		rooms.entry(at.index() as u32).or_insert((left, f64::from(at.baseline()) / scale));
+		if !at.next_char() {
+			break rooms;
 		}
 	}
 }
@@ -266,7 +277,9 @@ $$
 \mathcal{L} = \sum_{k=2}^{K} \left( \lVert z_{\text{new}}^{(k)} - z^{\star} \rVert_2^2 + \lambda \, \gamma_k \log \gamma_k + (1 - \gamma_k) \log (1 - \gamma_k) \right) + \beta \sum_{i=1}^{d} \left| w_{\text{in},i} \right| + \frac{\eta}{2} \sum_{k=2}^{K} \lVert b(\tau_k) \rVert^2 + \mu \sum_{k=2}^{K} \left( \gamma_k - \bar{\gamma} \right)^2
 $$
 
-One I could not write: $\unknownmacro{z}$. A run costs $5 and $10, with `$HOME` unset."#;
+One I could not write: $\unknownmacro{z}$. A run costs $5 and $10, with `$HOME` unset.
+
+לכל צעד $k \ge 2$ השער הוא $\gamma_k$ והוא נשמר."#;
 
 	/// Lets GTK lay out and draw what waits.
 	fn settle() {
@@ -342,44 +355,49 @@ One I could not write: $\unknownmacro{z}$. A run costs $5 and $10, with `$HOME` 
 			assert!(wide.width() > scroller.width(), "{} in {}", wide.width(), scroller.width());
 			assert!(scroller.width() <= view.width());
 
-			// The ink of `k \ge 2`: there, in the text's color, and from the line's baseline down by as much as its ≥
-			// hangs below it.
+			// The ink of a formula in the picture: how many dots of it stand in its room, the lowest, and its baseline.
 			let scale = 2.0;
 			let (texture, bytes, stride) = picture(&window, scale);
-			let layout = label.layout();
-			let (dx, dy) = label.layout_offsets();
-			let mut at = layout.iter();
-			while at.index() < 9 && at.next_char() {}
-			let units = f64::from(pango::SCALE);
-			let em = first.imp().sized.get();
-			let drawing = &first.imp().formulas.borrow()[0].drawing;
-			let room = at.char_extents();
-			let left = f64::from(dx) + f64::from(room.x()) / units;
-			let baseline = f64::from(dy) + f64::from(at.baseline()) / units;
-			let origin = label.compute_point(&window, &graphene::Point::new(left as f32, baseline as f32)).expect("in the window");
-			let (x0, y0) = (f64::from(origin.x()), f64::from(origin.y()));
-			let brightness = |x: f64, y: f64| {
-				let at = (y * f64::from(scale)) as usize * stride + (x * f64::from(scale)) as usize * 4;
-				(0.0722 * f64::from(bytes[at]) + 0.7152 * f64::from(bytes[at + 1]) + 0.2126 * f64::from(bytes[at + 2])) / 255.0
-			};
-			let ground = brightness(x0 - 6.0, y0 - 4.0);
-			let (mut inked, mut bottom) = (0, f64::MIN);
-			let (width, above, below) = (f64::from(drawing.width) * em, f64::from(drawing.height) * em, f64::from(drawing.depth) * em + 3.0);
-			let mut y = y0 - above;
-			while y < y0 + below {
-				let mut x = x0;
-				while x < x0 + width {
-					if (brightness(x, y) - ground).abs() > 0.4 {
-						inked += 1;
-						bottom = bottom.max(y);
+			let ink = |words: &Words, formula: usize| {
+				let label = words.imp().label.borrow().clone().expect("its label");
+				let (dx, dy) = label.layout_offsets();
+				let em = words.imp().sized.get();
+				let formulas = words.imp().formulas.borrow();
+				let placed = &formulas[formula];
+				let (left, baseline) = rooms(&label.layout())[&placed.at];
+				let origin = label.compute_point(&window, &graphene::Point::new((f64::from(dx) + left) as f32, (f64::from(dy) + baseline) as f32)).expect("in the window");
+				let (x0, y0) = (f64::from(origin.x()), f64::from(origin.y()));
+				let brightness = |x: f64, y: f64| {
+					let at = (y * f64::from(scale)) as usize * stride + (x * f64::from(scale)) as usize * 4;
+					(0.0722 * f64::from(bytes[at]) + 0.7152 * f64::from(bytes[at + 1]) + 0.2126 * f64::from(bytes[at + 2])) / 255.0
+				};
+				let ground = brightness(x0 - 1.0, y0 - f64::from(placed.drawing.height) * em - 3.0);
+				let (mut inked, mut bottom) = (0, f64::MIN);
+				let (width, above, below) = (f64::from(placed.drawing.width) * em, f64::from(placed.drawing.height) * em, f64::from(placed.drawing.depth) * em + 3.0);
+				let mut y = y0 - above;
+				while y < y0 + below {
+					let mut x = x0;
+					while x < x0 + width {
+						if (brightness(x, y) - ground).abs() > 0.4 {
+							inked += 1;
+							bottom = bottom.max(y);
+						}
+						x += 0.5;
 					}
-					x += 0.5;
+					y += 0.5;
 				}
-				y += 0.5;
-			}
+				(inked, bottom, y0 + f64::from(placed.drawing.depth) * em)
+			};
+			// `k \ge 2`: there, in the text's color, and from the line's baseline down by as much as its ≥ hangs below it.
+			let (inked, bottom, hangs) = ink(first, 0);
 			assert!(inked > 40, "{name}: the formula is not drawn: {inked} dots of ink");
-			let hangs = y0 + f64::from(drawing.depth) * em;
-			assert!((bottom - hangs).abs() < 1.5, "{name}: its ink ends at {bottom}, {hangs} below the baseline at {y0}");
+			assert!((bottom - hangs).abs() < 1.5, "{name}: its ink ends at {bottom}, not {hangs}");
+			// Words that run right to left show their formulas in another order than that of their bytes: each is drawn.
+			let hebrew = words.iter().find(|words| words.imp().label.borrow().as_ref().is_some_and(|label| label.text().starts_with("לכל"))).expect("the words that run right to left");
+			for formula in 0..2 {
+				let (inked, _, _) = ink(hebrew, formula);
+				assert!(inked > 20, "{name}: formula {formula} of the words right to left is not drawn: {inked} dots");
+			}
 			if let Some(folder) = std::env::var_os("OMOI_PICTURES") {
 				texture.save_to_png(std::path::Path::new(&folder).join(format!("linux-formulas-{name}.png"))).expect("a picture written");
 			}
