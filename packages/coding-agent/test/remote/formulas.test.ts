@@ -29,11 +29,12 @@ describe("formulas through omp remote", () => {
 	let home: TempDir;
 	let file: string;
 
+	const line = (id: string, parentId: string | null, message: object) =>
+		JSON.stringify({ type: "message", id, parentId, timestamp: "2027-01-02T00:00:00.000Z", message });
+
 	beforeEach(async () => {
 		home = TempDir.createSync("@pi-formulas-");
 		file = home.join("conversation.jsonl");
-		const line = (id: string, parentId: string | null, message: object) =>
-			JSON.stringify({ type: "message", id, parentId, timestamp: "2027-01-02T00:00:00.000Z", message });
 		await Bun.write(
 			file,
 			[
@@ -95,6 +96,20 @@ describe("formulas through omp remote", () => {
 		const { page, whole } = await follow(true);
 		expect(page).toEqual([ASKED, THOUGHT, REPLY]);
 		expect(whole).toEqual([THOUGHT, REPLY]);
+	});
+
+	it("ends a page before a formula it would cut, for either kind of client", async () => {
+		// The page keeps 20 000 characters of a text: the formula starts before them and ends after.
+		const words = "a ".repeat(9_995);
+		const long = line("c", "b", {
+			role: "assistant",
+			content: [{ type: "text", text: `${words}$\\frac{a}{b}$ and on` }],
+		});
+		await Bun.write(file, `${await Bun.file(file).text()}${long}\n`);
+		for (const math of [true, undefined]) {
+			const { page } = await follow(math);
+			expect(page.at(-1)).toBe(words);
+		}
 	});
 
 	it("gives an older app the model's formulas as the terminal writes them, and code and the user's words as they are", async () => {

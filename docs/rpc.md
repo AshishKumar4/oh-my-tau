@@ -1204,7 +1204,7 @@ Entries are compact. `get_entry` returns the whole one, and `elided` counts the 
 | `notice` of a `custom_message` | `jobs` with the output of each, or the first 5,000 characters of a subagent's report; `from` and `message` of another agent; `notes` of the advisor; `files` with late diagnostics |
 | Images | Their type, without the data |
 
-Signatures and provider payloads are left out. Formulas in texts and thoughts keep their TeX as written.
+Signatures and provider payloads are left out. Formulas in texts and thoughts keep their TeX as written, and a text or a thought is cut before a formula it would cut.
 
 Through `omp remote`, a client that draws formulas follows with `math: true`, and gets them so in the answer to its follow and in every entry, page, snapshot and answer of that session after it. A client that does not gets the formulas of the model's texts and of every thought as the terminal writes them, in Unicode (`$k \ge 2$` as `k ≥ 2`), and code as it is. The reply being written (`live`, and `reply` in a snapshot) comes as it is to both.
 

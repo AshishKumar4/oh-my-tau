@@ -7,7 +7,7 @@
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { latexToUnicode } from "@oh-my-pi/pi-tui/text/latex";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { mathSpanAt, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
+import { type MathSpan, MathSpans, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
 import type { FileEntry, SessionEntry } from "../session/session-entries";
 
 /** How many characters of each part are kept. */
@@ -82,29 +82,53 @@ function cutOutput(text: string, limits: Limits): { text: string; tail?: string;
 
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 
+/** A mark that a backslash before it makes itself: the escapes of Markdown. */
+const ESCAPED = /[!-/:-@[-`{-~]/;
+
+/**
+ * The formulas of `text` outside its code, each with where it starts, as an app reads the text: from its start, an
+ * escaped mark taken as the escape it is. In one pass (`MathSpans`), also over a line of prices.
+ */
+function formulasOf(text: string): { at: number; span: MathSpan }[] {
+	if (mathStartIndex(text) === undefined) return [];
+	const found: { at: number; span: MathSpan }[] = [];
+	const spans = new MathSpans(text);
+	const codes = [...text.matchAll(CODE)];
+	let code = 0;
+	for (let at = 0; at < text.length;) {
+		const next = codes[code];
+		if (next && at >= next.index) {
+			at = Math.max(at, next.index + next[0].length);
+			code++;
+			continue;
+		}
+		const span = spans.spanAt(at, next?.index ?? text.length);
+		if (span) {
+			found.push({ at, span });
+			at = span.end;
+			continue;
+		}
+		at += text[at] === "\\" && ESCAPED.test(text[at + 1] ?? "") ? 2 : 1;
+	}
+	return found;
+}
+
 /** Formulas as the terminal writes them, for an app that draws none. Code stays as it is. */
 function plainMath(text: string): string {
-	if (mathStartIndex(text) === undefined) return text;
-	const prose = (part: string): string => {
-		let out = "";
-		let from = 0;
-		for (let at = mathStartIndex(part); at !== undefined; at = mathStartIndex(part, at)) {
-			const span = mathSpanAt(part, at);
-			if (span) {
-				out += part.slice(from, at) + Bun.stripANSI(latexToUnicode(span.body));
-				from = span.end;
-			}
-			at = span?.end ?? at + 1;
-		}
-		return out + part.slice(from);
-	};
 	let out = "";
 	let from = 0;
-	for (const code of text.matchAll(CODE)) {
-		out += prose(text.slice(from, code.index)) + code[0];
-		from = code.index + code[0].length;
+	for (const { at, span } of formulasOf(text)) {
+		out += text.slice(from, at) + Bun.stripANSI(latexToUnicode(span.body));
+		from = span.end;
 	}
-	return out + prose(text.slice(from));
+	return out + text.slice(from);
+}
+
+/** `cut` that ends before a formula it would cut: no app gets a part of one's TeX, nor a Unicode made of a part. */
+function cutWords(text: string, limit: number): { text: string; elided?: number } {
+	if (text.length <= limit) return { text };
+	const cutThrough = formulasOf(text).find(({ at, span }) => at < limit && span.end > limit);
+	return cut(text, cutThrough?.at ?? limit);
 }
 
 /**
@@ -186,12 +210,12 @@ function compactContent(content: string | readonly unknown[], limits: Limits, is
 		switch (block.type) {
 			case "text": {
 				const text = String((block as Partial<TextContent>).text ?? "");
-				const part = isOutput ? cutOutput(text, limits) : cut(text, left);
+				const part = isOutput ? cutOutput(text, limits) : cutWords(text, left);
 				left = Math.max(0, left - part.text.length);
 				return text ? [{ type: "text", ...part }] : [];
 			}
 			case "thinking": {
-				const { text, elided } = cut(String(block.thinking ?? ""), limits.thought);
+				const { text, elided } = cutWords(String(block.thinking ?? ""), limits.thought);
 				return [{ type: "thinking", thinking: text, elided }];
 			}
 			case "toolCall":
@@ -318,7 +342,7 @@ export function withStepLines(entry: Json): Json {
 	const isResult = message.role === "toolResult";
 	const content = records(message.content).map(block => {
 		if (block.type === "thinking" && typeof block.thinking === "string") {
-			const { text, elided = 0 } = cut(block.thinking, STEP_THOUGHT);
+			const { text, elided = 0 } = cutWords(block.thinking, STEP_THOUGHT);
 			return { ...block, thinking: text, elided: elided + Number(block.elided ?? 0) || undefined };
 		}
 		if (block.type === "toolCall" && isRecord(block.arguments)) {
