@@ -8,6 +8,7 @@ import {
 	isEnoent,
 	isEnotdir,
 	isRecord,
+	logger,
 	parseJsonlLenient,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -591,12 +592,21 @@ interface BlobRefSite {
 	asDataUrl: boolean;
 	/** Store the resolved data in place; a blob that is gone resolves to `ref` itself. */
 	settle(data: string): void;
+	/** A snapcompact frame: one whose blob cannot be read stays its reference (see {@link keepFrameRef}). */
+	frame?: boolean;
 }
 
-function fieldSite(holder: Record<string, unknown>, key: string, ref: string, asDataUrl: boolean): BlobRefSite {
+function fieldSite(
+	holder: Record<string, unknown>,
+	key: string,
+	ref: string,
+	asDataUrl: boolean,
+	frame = false,
+): BlobRefSite {
 	return {
 		ref,
 		asDataUrl,
+		frame,
 		settle: data => {
 			holder[key] = data;
 		},
@@ -631,7 +641,7 @@ function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobR
  */
 function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string, frames = false): void {
 	if ((frames || key !== "frames") && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
-		sites.push(fieldSite(value, "data", value.data, false));
+		sites.push(fieldSite(value, "data", value.data, false, key === "frames"));
 		return;
 	}
 
@@ -661,7 +671,7 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string,
  * {@link collectBlobRefSites} descent entirely. Conservative — a blob ref in a
  * non-resolved position still returns true, which only costs an extra (no-op) walk.
  */
-function containsBlobRef(value: unknown): boolean {
+export function containsBlobRef(value: unknown): boolean {
 	if (typeof value === "string") return isBlobRef(value);
 	if (Array.isArray(value)) {
 		for (const item of value) {
@@ -709,6 +719,18 @@ function blobSiteKey(site: BlobRefSite): string {
 	return `${site.asDataUrl ? "url" : "base64"}:${site.ref}`;
 }
 
+/**
+ * A frame whose blob cannot be read stays its reference, as a load that reads no frames leaves it: the context reads
+ * it again when it selects that frame. Any other site's failure is the caller's.
+ */
+function keepFrameRef(site: BlobRefSite, error: unknown): void {
+	if (!site.frame) throw error;
+	logger.warn("A snapcompact frame could not be read; it stays a blob reference", {
+		ref: site.ref,
+		error: String(error),
+	});
+}
+
 async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore, frames = false): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
@@ -729,7 +751,11 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore,
 				})();
 				resolved.set(key, data);
 			}
-			site.settle(await data);
+			try {
+				site.settle(await data);
+			} catch (error) {
+				keepFrameRef(site, error);
+			}
 		}),
 	);
 }
@@ -766,9 +792,14 @@ export function resolveBlobRefsInEntriesSync(
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
-			data = site.asDataUrl
-				? resolveImageDataUrlSync(blobStore, site.ref)
-				: resolveImageDataSync(blobStore, site.ref);
+			try {
+				data = site.asDataUrl
+					? resolveImageDataUrlSync(blobStore, site.ref)
+					: resolveImageDataSync(blobStore, site.ref);
+			} catch (error) {
+				keepFrameRef(site, error);
+				continue;
+			}
 			resolved.set(key, data);
 		}
 		site.settle(data);

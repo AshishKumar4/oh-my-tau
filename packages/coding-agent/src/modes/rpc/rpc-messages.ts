@@ -167,10 +167,11 @@ export interface RpcHistoryPage {
 
 /**
  * The newest visible entries of the current branch, down to entry `after`, or those just before entry `before`. Entry ids never change, so
- * pages stay valid while a reply runs, and the walk from the leaf costs the page, not the session.
+ * pages stay valid while a reply runs, and the walk from the leaf costs the page, not the session. Each entry is as a
+ * reader outside the process gets it (`SessionManager.entryForReader`), and is measured so.
  */
 export function pageRpcHistory(
-	sessionManager: Pick<SessionManager, "getEntry" | "getLeafId">,
+	sessionManager: Pick<SessionManager, "getEntry" | "getLeafId" | "entryForReader">,
 	options: { before?: string; after?: string; limit?: number } = {},
 ): RpcHistoryPage {
 	const limit = options.limit ?? DEFAULT_RPC_HISTORY_PAGE_LIMIT;
@@ -188,10 +189,11 @@ export function pageRpcHistory(
 		if (!entry) break;
 		id = entry.parentId;
 		if (!isHistoryEntry(entry)) continue;
-		const entryBytes = Buffer.byteLength(JSON.stringify(entry));
+		const whole = sessionManager.entryForReader(entry);
+		const entryBytes = Buffer.byteLength(JSON.stringify(whole));
 		if (entries.length === limit || (entries.length > 0 && pageBytes + entryBytes > MAX_RPC_MESSAGE_PAGE_BYTES))
 			return { entries: entries.reverse(), leafId, hasMore: true };
-		entries.push(entry);
+		entries.push(whole);
 		pageBytes += entryBytes;
 	}
 	return { entries: entries.reverse(), leafId, hasMore: false };

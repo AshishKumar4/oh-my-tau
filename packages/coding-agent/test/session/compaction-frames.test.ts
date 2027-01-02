@@ -1,6 +1,15 @@
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { RpcSessionCommands } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-commands";
+import { RpcSessionEventForwarder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-events";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { isColdEntry, materializeEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -356,4 +365,105 @@ it("takes a compaction whose frames the blob store cannot keep, and reports the 
 		fs.rmSync(getBlobsDir(), { force: true });
 	}
 	await manager.close().catch(() => undefined);
+});
+
+it("gives a client the frames of a superseded compaction as bytes, and leaves the session's copy on disk", async () => {
+	const manager = SessionManager.create(getAgentDir(), path.join(getSessionsDir(), "--frames-rpc--"));
+	const [first] = twoCompactions(manager);
+	await manager.flush();
+	expect(isColdEntry(manager.getEntry(first)!)).toBe(true);
+	const session = new AgentSession({
+		agent: new Agent({
+			initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+		}),
+		sessionManager: manager,
+		settings: Settings.isolated(),
+		modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:"), path.join(getAgentDir(), "models.yml")),
+	});
+	const commands = new RpcSessionCommands(session, {
+		subagents: undefined,
+		events: new RpcSessionEventForwarder(() => {}),
+		maxIntactFrameBytes: () => Number.MAX_SAFE_INTEGER,
+		goal: { settled: async () => {}, turnScheduled: () => false },
+	});
+	try {
+		// Every full reply holds the frame's bytes where the file names its blob, as a session that kept them does.
+		for (const command of [
+			{ type: "get_entry", entryId: first },
+			{ type: "get_entries" },
+			{ type: "get_tree" },
+			{ type: "get_history_page", limit: 256 },
+		] as const) {
+			const reply = JSON.stringify(await commands.handle(command));
+			expect(reply, command.type).toContain(FRAME);
+			expect(reply, command.type).not.toContain("blob:sha256:");
+		}
+		expect(isColdEntry(manager.getEntry(first)!)).toBe(true);
+	} finally {
+		await session.dispose();
+		await manager.close();
+	}
+});
+
+/** Make the blob holding `frame`'s bytes unreadable: a directory stands where its file was. */
+function breakBlobOf(frame: string): () => void {
+	const blob = path.join(getBlobsDir(), ageBlobOf(frame));
+	fs.rmSync(blob);
+	fs.mkdirSync(blob);
+	return () => fs.rmSync(blob, { recursive: true, force: true });
+}
+
+/** The hashes of the blobs read from the store while `body` runs. */
+async function blobsReadBy(body: () => Promise<void>): Promise<string[]> {
+	const get = spyOn(BlobStore.prototype, "get");
+	const getSync = spyOn(BlobStore.prototype, "getSync");
+	try {
+		await body();
+		return [...get.mock.calls, ...getSync.mock.calls].map(([hash]) => hash);
+	} finally {
+		get.mockRestore();
+		getSync.mockRestore();
+	}
+}
+
+it("opens a journal whose older compaction's frame cannot be read, recorded for gc at the open or not", async () => {
+	await using outside = await TempDir.create("@pi-compaction-frames-unreadable-");
+	const sessions = path.join(outside.path(), "sessions");
+	const file = path.join(sessions, "own.jsonl");
+	const frame = frameOf(9);
+	// A subagent's own journal from before such journals were recorded: gc does not read it yet.
+	await withoutGcRecords(async () => {
+		const manager = await SessionManager.open(file, sessions, undefined, { suppressBreadcrumb: true });
+		manager.appendMessage(userMsg("turn"));
+		manager.appendMessage(assistantMsg("answer"));
+		const kept = manager.appendMessage(userMsg("kept"));
+		manager.appendCompaction("first", undefined, kept, 1000, {
+			method: "snapcompact",
+			preserveData: archive("first", frame),
+		});
+		manager.appendMessage(assistantMsg("after the first"));
+		const later = manager.appendMessage(userMsg("later"));
+		// The compaction the context reads now is text only.
+		manager.appendCompaction("second", undefined, later, 1000);
+		manager.appendMessage(assistantMsg("after the second"));
+		await manager.close();
+	});
+	const mend = breakBlobOf(frame);
+	try {
+		// Recorded by this open: gc reads the journal from here on, so the open reads no frame.
+		const read = await blobsReadBy(async () => {
+			const recorded = await SessionManager.open(file, sessions, undefined, { suppressBreadcrumb: true });
+			expect(JSON.stringify(recorded.buildSessionContext())).toContain("second");
+			await recorded.close();
+		});
+		expect(read).toEqual([]);
+		// No record can be written: the open reads the frames in, and one it cannot read stays a reference.
+		await withoutGcRecords(async () => {
+			const unrecorded = await SessionManager.open(file, sessions, undefined, { suppressBreadcrumb: true });
+			expect(JSON.stringify(unrecorded.buildSessionContext())).toContain("second");
+			await unrecorded.close();
+		});
+	} finally {
+		mend();
+	}
 });

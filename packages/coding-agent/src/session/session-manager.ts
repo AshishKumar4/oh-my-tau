@@ -126,6 +126,7 @@ import {
 	type SessionInfo,
 } from "./session-listing";
 import {
+	containsBlobRef,
 	loadEntriesFromFile,
 	loadSessionFile,
 	normalizeAssistantUsage,
@@ -1943,12 +1944,8 @@ export class SessionManager {
 	/** Read into memory the snapcompact frames warm compactions hold as blob references (see {@link #gcReads}). */
 	#holdFrames(): void {
 		const compactions = this.#entries.filter(entry => entry.type === "compaction" && !isColdEntry(entry));
-		try {
-			resolveBlobRefsInEntriesSync(compactions, this.#blobs, { frames: true });
-		} catch (error) {
-			// The file is published; frames the blob store cannot give back now stay references, as a load leaves them.
-			logger.warn("Snapcompact frames could not be read into memory", { error: String(error) });
-		}
+		// A frame the blob store cannot give back stays a reference, as a load leaves it.
+		resolveBlobRefsInEntriesSync(compactions, this.#blobs, { frames: true });
 	}
 
 	/**
@@ -3059,13 +3056,12 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		const resolvedSessionFile = path.resolve(sessionFile);
-		// A long session file loads as its history's skeletons, the payloads left on disk (`history-index.ts`).
-		const gcReads = isReadByGc(resolvedSessionFile);
-		this.#gcReads = gcReads;
+		// A long session file loads as its history's skeletons, the payloads left on disk (`history-index.ts`); one
+		// that names a blob stays whole while gc is not known to read the file.
 		const coldLoad =
 			loadedSession || !(this.#storage instanceof FileSessionStorage)
 				? undefined
-				: await loadColdSession(resolvedSessionFile, gcReads);
+				: await loadColdSession(resolvedSessionFile, isReadByGc(resolvedSessionFile));
 		const loaded =
 			(coldLoad && coldLoadResult(coldLoad)) ??
 			loadedSession ??
@@ -3084,6 +3080,9 @@ export class SessionManager {
 
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
+		// Asked after the record: a journal this open recorded is one gc reads, so its frames need not be read now.
+		const gcReads = isReadByGc(resolvedSessionFile);
+		this.#gcReads = gcReads;
 
 		const { entries: fileEntries, titleSlot } = loaded;
 		if (fileEntries.length === 0) {
@@ -4786,6 +4785,19 @@ export class SessionManager {
 
 	getEntry(id: string): SessionEntry | undefined {
 		return this.#index.get(id);
+	}
+
+	/**
+	 * `entry` whole for a reader outside the process: read from disk when it is cold (it stays cold), and with the
+	 * frames of its snapcompact archive as bytes where the session holds them as blob references, as the entry had
+	 * them when appended. The session's entry is left as it is.
+	 */
+	entryForReader(entry: SessionEntry): SessionEntry {
+		const whole = materializeEntry(entry);
+		if (whole.type !== "compaction" || !containsBlobRef(whole.preserveData)) return whole;
+		const copy = { ...whole, preserveData: structuredClone(whole.preserveData) };
+		resolveBlobRefsInEntriesSync([copy], this.#blobs, { frames: true });
+		return copy;
 	}
 
 	/** The active leaf's place in the session tree ({@link SessionEntryIndex.treePosition}). */
