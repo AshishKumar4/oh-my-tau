@@ -106,6 +106,41 @@ function edit(entry: SessionEntry, field: number, value: number): void {
 	}
 }
 
+/**
+ * A change of `entry` that assigns nothing: a payload field deleted or defined anew with another descriptor, or the
+ * whole message replaced by a copy. What the caller put there is then the caller's.
+ */
+function reshape(entry: SessionEntry, how: number, value: number): void {
+	const text = `reshaped ${value}`;
+	if (entry.type === "message" && how % 3 === 2) {
+		entry.message = { ...structuredClone(entry.message), timestamp: value };
+		return;
+	}
+	const holder = entry.type === "message" ? entry.message : entry;
+	const optional =
+		entry.type === "message"
+			? entry.message.role === "assistant"
+				? "providerPayload"
+				: entry.message.role === "toolResult"
+					? "details"
+					: undefined
+			: entry.type === "custom"
+				? "data"
+				: entry.type === "custom_message"
+					? "details"
+					: undefined;
+	if (how % 3 === 0) {
+		if (optional) Reflect.deleteProperty(holder, optional);
+		return;
+	}
+	const content = entry.type === "message" && entry.message.role === "user" ? text : [{ type: "text", text }];
+	const [key, fieldValue] =
+		optional && value % 2 === 0
+			? [optional, { defined: value }]
+			: ["content" in holder ? "content" : "data", content];
+	Object.defineProperty(holder, key, { value: fieldValue, writable: true, enumerable: true, configurable: true });
+}
+
 async function runSeed(root: string, seed: number): Promise<void> {
 	const next = random(seed);
 	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
@@ -153,7 +188,7 @@ async function runSeed(root: string, seed: number): Promise<void> {
 	for (let step = 0; step < 36; step++) {
 		const entries = pair.disk.getEntriesView();
 		const branch = pair.disk.getBranch().map(entry => entry.id);
-		const op = Math.floor(next() * 9);
+		const op = Math.floor(next() * 10);
 		const label = `${step}:${op}`;
 		switch (op) {
 			case 0: {
@@ -186,6 +221,14 @@ async function runSeed(root: string, seed: number): Promise<void> {
 				const field = Math.floor(next() * 12);
 				const value = Math.floor(next() * 1_000_000);
 				both(pair, 0, manager => edit(manager.getEntry(id)!, field, value));
+				break;
+			}
+			case 9: {
+				// A field of any entry deleted or defined anew, or its message replaced, announced to nobody.
+				const id = pick(entries).id;
+				const how = Math.floor(next() * 3);
+				const value = Math.floor(next() * 1_000_000);
+				both(pair, 0, manager => reshape(manager.getEntry(id)!, how, value));
 				break;
 			}
 			case 5: {

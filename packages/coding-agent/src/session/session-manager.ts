@@ -1549,14 +1549,17 @@ export class SessionManager {
 	 * parents are entries both writers loaded), the active leaf stays this
 	 * session's, and the retried rewrite republishes them with the rest.
 	 */
-	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
+	#adoptForeignEntries(foreign: SessionEntry[], diskSize: number): void {
 		const leaf = this.#index.leafId();
 		let adopted = 0;
+		// As a load reads them: usage repaired, and the marks they carry put on the entries they name.
+		normalizeLoadedUsage(foreign);
 		for (const entry of foreign) {
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
 			this.#entries.push(entry);
 			this.#index.insert(entry);
+			for (const marked of applyMarks(entry, id => this.#index.get(id))) this.noteMemoryOnlyChange(marked);
 			adopted++;
 		}
 		this.#index.setLeaf(leaf);

@@ -198,7 +198,8 @@ function toolCallIdsIn(content: readonly { type: string; id?: string }[]): strin
 export function toolCallIdsOf(
 	message: Extract<SessionMessageEntry["message"], { role: "assistant" }>,
 ): readonly string[] {
-	if (!coldRefs.has(message)) return toolCallIdsIn(message.content);
+	const ref = coldRefs.get(message);
+	if (!ref || !keysOnDisk(message, ref).includes("content")) return toolCallIdsIn(message.content);
 	const kept = keptToolCallIds.get(message);
 	if (kept) return kept;
 	const detached = detachedMessage(message);
@@ -258,7 +259,8 @@ function skeletonFingerprint(entry: SessionEntry, holder: object, keys: readonly
 export function persistedLine(entry: SessionEntry): { text: string; bytes: number } | undefined {
 	const fields = coldFieldsOf(entry);
 	const ref = fields && coldRefs.get(fields.holder);
-	if (!fields || !ref || skeletonFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
+	if (!fields || !ref || keysOnDisk(fields.holder, ref).length !== ref.keys.length) return undefined;
+	if (skeletonFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
 	// A line another writer changed where it stands is not copied: the entry is written from what it is.
 	const bytes = provenBytes(ref);
 	return bytes && { text: `${bytes.toString("utf8")}\n`, bytes: ref.length + 1 };
@@ -279,10 +281,18 @@ function hydrate(holder: object): void {
 		seed: ref.seed,
 		loaded: ref.loaded === true,
 	});
-	for (const key of ref.keys) {
+	for (const key of keysOnDisk(holder, ref)) {
 		const value = Reflect.get(source, key);
 		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
 	}
+}
+
+/**
+ * The keys of `ref` whose value `holder` still leaves on disk: those it reads through the accessor cooling put there.
+ * A key deleted since, or defined anew, is its caller's, and no read of the line brings the old value back.
+ */
+function keysOnDisk(holder: object, ref: ColdRef): string[] {
+	return ref.keys.filter(key => Object.getOwnPropertyDescriptor(holder, key)?.get === accessorFor(key).get);
 }
 
 const accessors = new Map<string, PropertyDescriptor>();
@@ -327,14 +337,14 @@ export function coldEntryBytes(entry: SessionEntry): number {
 	return fields ? coldLineBytes(fields.holder) : 0;
 }
 
-/** Copy `from`'s warm fields onto `to`, the parsed form of the same object, leaving its cold keys as read. */
-function overlayWarmFields(to: object, from: object, cold: readonly string[]): void {
-	for (const key of Object.keys(to)) {
-		if (!cold.includes(key) && !Object.hasOwn(from, key)) Reflect.deleteProperty(to, key);
-	}
-	for (const key of Object.keys(from)) {
-		if (!cold.includes(key)) Reflect.set(to, key, Reflect.get(from, key));
-	}
+/**
+ * Make `to`, the parsed line of `from`, hold `from`'s own fields in `from`'s order: those of `onDisk` as the line
+ * holds them, every other as `from` holds it. The copy is then what `from` would be with its payload read back.
+ */
+function mirrorFields(to: object, from: object, onDisk: readonly string[]): void {
+	const fields = Object.keys(from).map(key => [key, Reflect.get(onDisk.includes(key) ? to : from, key)] as const);
+	for (const key of Object.keys(to)) Reflect.deleteProperty(to, key);
+	for (const [key, value] of fields) Reflect.set(to, key, value);
 }
 
 /**
@@ -346,11 +356,12 @@ export function materializeEntry(entry: SessionEntry): SessionEntry {
 	const ref = fields && coldRefs.get(fields.holder);
 	if (!ref) return entry;
 	const parsed = readEntry(ref);
+	const onDisk = keysOnDisk(fields.holder, ref);
 	if (entry.type === "message" && parsed.type === "message") {
-		overlayWarmFields(parsed, entry, ["message"]);
-		overlayWarmFields(parsed.message, entry.message, ref.keys);
+		mirrorFields(parsed.message, entry.message, onDisk);
+		mirrorFields(parsed, entry, ["message"]);
 	} else {
-		overlayWarmFields(parsed, entry, ref.keys);
+		mirrorFields(parsed, entry, onDisk);
 	}
 	return parsed;
 }
@@ -380,7 +391,7 @@ export function detachedMessage(message: SessionMessageEntry["message"]): Sessio
 	if (!ref) return message;
 	const parsed = readEntry(ref);
 	if (parsed.type !== "message") return message;
-	overlayWarmFields(parsed.message, message, ref.keys);
+	mirrorFields(parsed.message, message, keysOnDisk(message, ref));
 	return parsed.message;
 }
 
@@ -545,13 +556,20 @@ export class ColdHistory {
 	}
 
 	/**
-	 * Leave the payload of every warm entry `isHot` rejects on disk, and re-point cold entries still reading a
-	 * previous file. Entries a read warmed go cold again at the line they were read from. One rule decides, however an
-	 * entry came to its line: it goes cold only while what a rewrite would write for it now (`lineOf`) is that line,
-	 * byte for byte by its digest, and reading the line back gives the entry as it is. Anything else stays warm, and
-	 * the pairing is dropped. Entries without a complete line in the file (still buffered, or never written) stay
-	 * warm, and so does everything while the file holds a record split over lines (see {@link SourceFile.wholeRecords}).
-	 * `isHot` only ever sees warm entries, so it may read any field.
+	 * Leave the payload of every warm entry `isHot` rejects on disk, and bring every cold entry onto the file this
+	 * history reads now. Entries a read warmed go cold again at the line they were read from.
+	 *
+	 * A cold entry still reading a file published before moves to its line here when that line has the digest of the
+	 * one it read; any other comes back into memory from the file it read, and is then a warm entry like the rest: no
+	 * cold entry keeps an earlier file open once this file holds the entries.
+	 *
+	 * A warm entry goes cold at a line only while what a rewrite would write for it now (`lineOf`) is that line, byte
+	 * for byte by its digest: the file is then the same whether it stays warm or not. Of its payload keys, those the
+	 * line reads back as the entry holds them go to disk; one the line holds otherwise (what persistence takes out of
+	 * it, such as a signature another record repeats) stays in memory, so what the model is sent never changes.
+	 * Entries without a complete line in the file (still buffered, or never written) stay warm, and so does everything
+	 * while the file holds a record split over lines (see {@link SourceFile.wholeRecords}). `isHot` only ever sees
+	 * warm entries, so it may read any field.
 	 */
 	cool(
 		entries: readonly SessionEntry[],
@@ -562,38 +580,47 @@ export class ColdHistory {
 		recoolWarmed = false,
 	): void {
 		this.#pairing.advance(entries);
-		if (!this.#pairing.file.wholeRecords) return;
+		const file = this.#pairing.file;
 		for (const entry of entries) {
 			const fields = coldFieldsOf(entry);
 			if (!fields) continue;
 			const { holder } = fields;
 			const current = coldRefs.get(holder);
-			if (current) {
-				// A rewrite copied the cold line as it stood: the same bytes, now in the file published since.
+			if (current && current.file !== file) {
 				const position = this.#pairing.position(entry);
-				if (!position) continue;
-				this.#pairing.forget(entry);
-				if (position.length === current.length && position.digest === current.digest)
-					Object.assign(current, { file: position.file, offset: position.offset });
+				if (position && position.length === current.length && position.digest === current.digest) {
+					this.#pairing.forget(entry);
+					Object.assign(current, { file, offset: position.offset });
+					continue;
+				}
+				hydrate(holder);
+				warmedLines.delete(holder);
+			} else if (current) {
 				continue;
 			}
-			if (isHot(entry)) continue;
+			if (!file.wholeRecords || isHot(entry)) continue;
 			let line = this.#pairing.position(entry);
 			let loaded = false;
 			if (!line) {
 				const warmed = warmedLines.get(holder);
-				if (!warmed || (!recoolWarmed && !warmed.loaded) || warmed.file.deref() !== this.#pairing.file) continue;
+				if (!warmed || (!recoolWarmed && !warmed.loaded) || warmed.file.deref() !== file) continue;
 				const { offset, length, digest, seed } = warmed;
-				line = { file: this.#pairing.file, offset, length, digest, seed };
+				line = { file, offset, length, digest, seed };
 				loaded = warmed.loaded;
 			}
 			this.#pairing.forget(entry);
 			warmedLines.delete(holder);
-			if (!this.#isItsLine(entry, line, lineOf)) continue;
-			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
+			const read = this.#readAsWritten(entry, line, lineOf);
+			if (!read) continue;
+			const source = read.type === "message" ? read.message : read;
+			const keys = fields.keys.filter(key => {
+				if (!Object.hasOwn(holder, key)) return false;
+				const value = Reflect.get(holder, key);
+				return value !== undefined && stringifyJson(Reflect.get(source, key)) === stringifyJson(value);
+			});
 			if (keys.length === 0) continue;
 			const warm = skeletonFingerprint(entry, holder, keys);
-			if (entry.type === "message" && entry.message.role === "assistant")
+			if (entry.type === "message" && entry.message.role === "assistant" && keys.includes("content"))
 				keptToolCallIds.set(holder, toolCallIdsIn(entry.message.content));
 			coldRefs.set(holder, { ...line, id: entry.id, keys, blobs: this.#blobs, warm, loaded });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
@@ -603,26 +630,27 @@ export class ColdHistory {
 	}
 
 	/**
-	 * Whether `entry` is `line`: what a rewrite would write for it now (`lineOf`) has the line's digest, so the file is
-	 * the same whether it stays warm or not, and the line reads back as the entry is, so nothing of it changes in
-	 * memory either.
+	 * The entry `line` holds, read back, when it is what a rewrite would write for `entry` now (`lineOf`): the same
+	 * bytes by their digest. Undefined for any other line.
 	 */
-	#isItsLine(entry: SessionEntry, line: LineRef, lineOf: (entry: SessionEntry) => string): boolean {
+	#readAsWritten(
+		entry: SessionEntry,
+		line: LineRef,
+		lineOf: (entry: SessionEntry) => string,
+	): SessionEntry | undefined {
 		let written: Buffer;
 		try {
 			written = Buffer.from(lineOf(entry), "utf8");
 		} catch {
 			// An entry that cannot be written now is no line's: it stays warm, and the rewrite that meets it says why.
-			return false;
+			return undefined;
 		}
-		if (written.length !== line.length || lineDigest(written, line.seed) !== line.digest) return false;
-		let read: SessionEntry;
+		if (written.length !== line.length || lineDigest(written, line.seed) !== line.digest) return undefined;
 		try {
-			read = readEntry({ ...line, id: entry.id, keys: [], blobs: this.#blobs, warm: "" });
+			return readEntry({ ...line, id: entry.id, keys: [], blobs: this.#blobs, warm: "" });
 		} catch {
 			// The file no longer holds the line as it was written (another writer changed it): the entry stays warm.
-			return false;
+			return undefined;
 		}
-		return stringifyJson(read) === stringifyJson(entry);
 	}
 }
