@@ -7,7 +7,7 @@
 import type { AssistantMessage, ImageContent, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
 import { latexToUnicode } from "@oh-my-pi/pi-tui/text/latex";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { mathSpanAt, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
+import { type MathSpan, MathSpans, mathStartIndex } from "@oh-my-pi/pi-utils/math-delimiters";
 import type { FileEntry, SessionEntry } from "../session/session-entries";
 
 /** How many characters of each part are kept. */
@@ -82,29 +82,74 @@ function cutOutput(text: string, limits: Limits): { text: string; tail?: string;
 
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 
-/** Formulas as the terminal writes them, since a phone draws no LaTeX. Code stays as it is. */
-function withPlainMath(text: string): string {
-	if (mathStartIndex(text) === undefined) return text;
-	const prose = (part: string): string => {
-		let out = "";
-		let from = 0;
-		for (let at = mathStartIndex(part); at !== undefined; at = mathStartIndex(part, at)) {
-			const span = mathSpanAt(part, at);
-			if (span) {
-				out += part.slice(from, at) + Bun.stripANSI(latexToUnicode(span.body));
-				from = span.end;
-			}
-			at = span?.end ?? at + 1;
+/** A mark that a backslash before it makes itself: the escapes of Markdown. */
+const ESCAPED = /[!-/:-@[-`{-~]/;
+
+/**
+ * The formulas of `text` outside its code, each with where it starts, as an app reads the text: from its start, an
+ * escaped mark taken as the escape it is. In one pass (`MathSpans`), also over a line of prices.
+ */
+function formulasOf(text: string): { at: number; span: MathSpan }[] {
+	if (mathStartIndex(text) === undefined) return [];
+	const found: { at: number; span: MathSpan }[] = [];
+	const spans = new MathSpans(text);
+	const codes = [...text.matchAll(CODE)];
+	let code = 0;
+	for (let at = 0; at < text.length;) {
+		const next = codes[code];
+		if (next && at >= next.index) {
+			at = Math.max(at, next.index + next[0].length);
+			code++;
+			continue;
 		}
-		return out + part.slice(from);
-	};
+		const span = spans.spanAt(at, next?.index ?? text.length);
+		if (span) {
+			found.push({ at, span });
+			at = span.end;
+			continue;
+		}
+		at += text[at] === "\\" && ESCAPED.test(text[at + 1] ?? "") ? 2 : 1;
+	}
+	return found;
+}
+
+/** Formulas as the terminal writes them, for an app that draws none. Code stays as it is. */
+function plainMath(text: string): string {
 	let out = "";
 	let from = 0;
-	for (const code of text.matchAll(CODE)) {
-		out += prose(text.slice(from, code.index)) + code[0];
-		from = code.index + code[0].length;
+	for (const { at, span } of formulasOf(text)) {
+		out += text.slice(from, at) + Bun.stripANSI(latexToUnicode(span.body));
+		from = span.end;
 	}
-	return out + prose(text.slice(from));
+	return out + text.slice(from);
+}
+
+/** `cut` that ends before a formula it would cut: no app gets a part of one's TeX, nor a Unicode made of a part. */
+function cutWords(text: string, limit: number): { text: string; elided?: number } {
+	if (text.length <= limit) return { text };
+	const cutThrough = formulasOf(text).find(({ at, span }) => at < limit && span.end > limit);
+	return cut(text, cutThrough?.at ?? limit);
+}
+
+/**
+ * `entry` as an app that draws no formulas gets it: those of the model's texts and of every thought as the terminal
+ * writes them, in Unicode. Entries keep their TeX as written; `OpenSession` alone turns them so, for a client that did
+ * not follow with `math`.
+ */
+export function withPlainMath(entry: unknown): unknown {
+	if (!isRecord(entry)) return entry;
+	const { message } = entry;
+	if (!isRecord(message) || !Array.isArray(message.content)) return entry;
+	const isModel = message.role === "assistant";
+	const content = (message.content as unknown[]).map(block => {
+		if (!isRecord(block)) return block;
+		if (block.type === "thinking" && typeof block.thinking === "string")
+			return { ...block, thinking: plainMath(block.thinking) };
+		if (isModel && block.type === "text" && typeof block.text === "string")
+			return { ...block, text: plainMath(block.text) };
+		return block;
+	});
+	return { ...entry, message: { ...message, content } };
 }
 
 const lineCount = (text: string): number => text.split("\n").length;
@@ -156,9 +201,8 @@ function compactToolCall({ id, name, arguments: args }: ToolCall, limits: Limits
 	return { type: "toolCall", id, name, arguments: Object.fromEntries(compact), lines };
 }
 
-type Source = "user" | "model" | "tool";
-
-function compactContent(content: string | readonly unknown[], limits: Limits, source: Source = "user"): Json[] {
+/** `isOutput`: what a tool or a command put out, of which the start and the end are kept. */
+function compactContent(content: string | readonly unknown[], limits: Limits, isOutput = false): Json[] {
 	const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
 	let left = limits.text;
 	return blocks.flatMap(block => {
@@ -166,13 +210,12 @@ function compactContent(content: string | readonly unknown[], limits: Limits, so
 		switch (block.type) {
 			case "text": {
 				const text = String((block as Partial<TextContent>).text ?? "");
-				const part =
-					source === "tool" ? cutOutput(text, limits) : cut(source === "model" ? withPlainMath(text) : text, left);
+				const part = isOutput ? cutOutput(text, limits) : cutWords(text, left);
 				left = Math.max(0, left - part.text.length);
 				return text ? [{ type: "text", ...part }] : [];
 			}
 			case "thinking": {
-				const { text, elided } = cut(withPlainMath(String(block.thinking ?? "")), limits.thought);
+				const { text, elided } = cutWords(String(block.thinking ?? ""), limits.thought);
 				return [{ type: "thinking", thinking: text, elided }];
 			}
 			case "toolCall":
@@ -299,7 +342,7 @@ export function withStepLines(entry: Json): Json {
 	const isResult = message.role === "toolResult";
 	const content = records(message.content).map(block => {
 		if (block.type === "thinking" && typeof block.thinking === "string") {
-			const { text, elided = 0 } = cut(block.thinking, STEP_THOUGHT);
+			const { text, elided = 0 } = cutWords(block.thinking, STEP_THOUGHT);
 			return { ...block, thinking: text, elided: elided + Number(block.elided ?? 0) || undefined };
 		}
 		if (block.type === "toolCall" && isRecord(block.arguments)) {
@@ -380,7 +423,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				errorMessage,
 				cost,
 				tokens: usage?.output,
-				content: compactContent(body, limits, "model"),
+				content: compactContent(body, limits),
 			};
 		}
 		case "toolResult": {
@@ -390,7 +433,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				toolCallId,
 				toolName,
 				isError,
-				content: compactContent(body, limits, "tool"),
+				content: compactContent(body, limits, true),
 				details: compactDetails(source.details, limits),
 			};
 		}
@@ -403,7 +446,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				code,
 				exitCode,
 				cancelled,
-				content: compactContent(String(source.output ?? ""), limits, "tool"),
+				content: compactContent(String(source.output ?? ""), limits, true),
 			};
 		}
 		case "fileMention": {

@@ -8,7 +8,7 @@ It is the desktop sibling of Home in the terminal and of the iPhone app: the sam
 
 - Several computers in one list: this one, and any you reach with `ssh`. What needs you comes first, whichever computer it is on. A computer that cannot be reached stays in the list with what was last known, says why, and is tried again by itself.
 - The sidebar lists what needs you first, then what works, what is ready, and your terminals. A row is a tile in the session's own color, its name, a sign and its age, and one quiet line: the question, what it does now, or what it is about.
-- A session opens as a conversation drawn by the app: Markdown with colored code, the reply as it is written, and the work folded into lines that open.
+- A session opens as a conversation drawn by the app: Markdown with colored code and formulas, the reply as it is written, and the work folded into lines that open.
 - A question is answered with one click, or by typing its number and Enter. One that asks for more opens as a form.
 - What you write is kept on disk until the computer has it. After a lost connection it goes out once, or the app asks you.
 - Select text in a reply and comment on it; the comments go out together as one message. Or pin it for the agents, where the session's omp has `/keep`: it stays word for word before the agent and all its subagents, and what is pinned shows above the message field, each whole on a click, to unpin.
@@ -92,4 +92,4 @@ and fails when one word reached another pane than the one it was typed for. See 
 
 ## License
 
-MIT. The colors of `crates/core/data/themes.json` come from the themes of [Oh My Pi](https://github.com/can1357/oh-my-pi), MIT as well.
+MIT. The colors of `crates/core/data/themes.json` come from the themes of [Oh My Pi](https://github.com/can1357/oh-my-pi), MIT as well. Formulas are laid out by [RaTeX](https://github.com/erweixin/RaTeX) (MIT) and drawn with the [KaTeX](https://katex.org) fonts it carries, under the SIL Open Font License 1.1.

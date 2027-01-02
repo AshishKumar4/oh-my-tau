@@ -227,6 +227,7 @@ export type Send = (text: string, stream: string, how?: How) => boolean;
  */
 export interface Ahead {
 	later(stream: string, later: boolean): void;
+	typed(): void;
 	pong(mark: number): void;
 }
 
@@ -366,6 +367,7 @@ export class HubClient {
 	 * hears once all of it went out, was answered or was dropped.
 	 */
 	input(view: PaneView, input: readonly unknown[], seen: unknown, done: () => void): void {
+		if (input.length > 0) this.#ahead?.typed();
 		for (const item of input) {
 			if (!isRecord(item)) continue;
 			if (this.#waiting + bytesOf(item) > WAITING_INPUT) return view.tooMuch();

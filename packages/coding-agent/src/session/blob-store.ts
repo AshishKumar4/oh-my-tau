@@ -294,6 +294,57 @@ export class BlobStore {
 }
 
 /**
+ * A blob store that stores nothing: a put gives the reference the store at `dir` would give, and keeps the bytes
+ * here for {@link getSync}. Persistence projects an entry through it as it would through the real store, so what its
+ * line would hold, and whether that line gives memory back, is known without reading or writing any blob.
+ */
+export class ProjectedBlobs extends BlobStore {
+	readonly #minted = new Map<string, Buffer>();
+
+	override putSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
+		const hash = blobHash(data, options?.hash);
+		this.#minted.set(hash, data);
+		const blobPath = path.join(this.dir, hash);
+		const extension = normalizeBlobExtension(options?.extension);
+		return {
+			hash,
+			path: blobPath,
+			displayPath: extension ? `${blobPath}.${extension}` : blobPath,
+			get ref() {
+				return `${BLOB_PREFIX}${hash}`;
+			},
+		};
+	}
+
+	override async put(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
+		return this.putSync(data, options);
+	}
+
+	override getSync(hash: string): Buffer | null {
+		return this.#minted.get(hash) ?? null;
+	}
+
+	override async get(hash: string): Promise<Buffer | null> {
+		return this.getSync(hash);
+	}
+
+	override sizeSync(hash: string): number | null {
+		return this.#minted.get(hash)?.length ?? null;
+	}
+
+	override async has(hash: string): Promise<boolean> {
+		return this.#minted.has(hash);
+	}
+
+	/** Whether `ref` is a reference this projection made of `value`: its bytes as base64, or as text (a data URL). */
+	gaveRefFor(ref: string, value: string): boolean {
+		const hash = parseBlobRef(ref);
+		const bytes = hash === null ? undefined : this.#minted.get(hash);
+		return bytes !== undefined && (bytes.toString("base64") === value || bytes.toString("utf8") === value);
+	}
+}
+
+/**
  * Extract the SHA-256 hash from a blob reference string.
  *
  * Returns null when the string is not a blob ref, or when the suffix is not a

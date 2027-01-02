@@ -10,6 +10,7 @@ mod deck;
 mod desktop;
 mod early;
 mod files;
+mod formula;
 mod kept;
 mod link;
 mod look;

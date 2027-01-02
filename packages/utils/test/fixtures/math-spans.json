@@ -1,0 +1,274 @@
+[
+	{
+		"source": "$x^2$ tail",
+		"spans": [
+			[
+				"$",
+				"x^2"
+			]
+		]
+	},
+	{
+		"source": "$$x^2$$ tail",
+		"spans": [
+			[
+				"$$",
+				"x^2"
+			]
+		]
+	},
+	{
+		"source": "\\(x^2\\) tail",
+		"spans": [
+			[
+				"\\(",
+				"x^2"
+			]
+		]
+	},
+	{
+		"source": "\\[x^2\\] tail",
+		"spans": [
+			[
+				"\\[",
+				"x^2"
+			]
+		]
+	},
+	{
+		"source": "$$\na & b \\\\ c & d\n$$",
+		"spans": [
+			[
+				"$$",
+				"\na & b \\\\ c & d\n"
+			]
+		]
+	},
+	{
+		"source": "$20 and $30 total",
+		"spans": []
+	},
+	{
+		"source": "It costs $5 and $10",
+		"spans": []
+	},
+	{
+		"source": "$5,$10,$15,$20",
+		"spans": []
+	},
+	{
+		"source": "$x $",
+		"spans": []
+	},
+	{
+		"source": "$ x$",
+		"spans": []
+	},
+	{
+		"source": "$x\ny$",
+		"spans": []
+	},
+	{
+		"source": "$cost = \\$20$",
+		"spans": [
+			[
+				"$",
+				"cost = \\$20"
+			]
+		]
+	},
+	{
+		"source": "$unfinished",
+		"spans": []
+	},
+	{
+		"source": "\\(unfinished",
+		"spans": []
+	},
+	{
+		"source": "\\[unfinished",
+		"spans": []
+	},
+	{
+		"source": "$$ $$",
+		"spans": []
+	},
+	{
+		"source": "\\(\\)",
+		"spans": [
+			[
+				"\\(",
+				""
+			]
+		]
+	},
+	{
+		"source": "\\$x$",
+		"spans": []
+	},
+	{
+		"source": "\\\\(x\\)",
+		"spans": []
+	},
+	{
+		"source": "\\\\$x$",
+		"spans": [
+			[
+				"$",
+				"x"
+			]
+		]
+	},
+	{
+		"source": "\\(a \\\\) b\\)",
+		"spans": [
+			[
+				"\\(",
+				"a \\\\) b"
+			]
+		]
+	},
+	{
+		"source": "$$a \\$$ b$$",
+		"spans": [
+			[
+				"$$",
+				"a \\$$ b"
+			]
+		]
+	},
+	{
+		"source": "$$\\$$",
+		"spans": [
+			[
+				"$",
+				"\\$"
+			]
+		]
+	},
+	{
+		"source": "$HOME/$USER/config",
+		"spans": []
+	},
+	{
+		"source": "echo $PATH:$HOME",
+		"spans": []
+	},
+	{
+		"source": "$OUT/result_$N.csv",
+		"spans": []
+	},
+	{
+		"source": "cd $HOME and run $CMD",
+		"spans": []
+	},
+	{
+		"source": "the $n$th term",
+		"spans": [
+			[
+				"$",
+				"n"
+			]
+		]
+	},
+	{
+		"source": "the $x_i$s and the $k$-th",
+		"spans": [
+			[
+				"$",
+				"x_i"
+			],
+			[
+				"$",
+				"k"
+			]
+		]
+	},
+	{
+		"source": "$f(x)$y and $\\{a\\}$b",
+		"spans": [
+			[
+				"$",
+				"f(x)"
+			],
+			[
+				"$",
+				"\\{a\\}"
+			]
+		]
+	},
+	{
+		"source": "$a$$b$",
+		"spans": [
+			[
+				"$",
+				"a"
+			],
+			[
+				"$",
+				"b"
+			]
+		]
+	},
+	{
+		"source": "$P(A|B)$ and $|x|$",
+		"spans": [
+			[
+				"$",
+				"P(A|B)"
+			],
+			[
+				"$",
+				"|x|"
+			]
+		]
+	},
+	{
+		"source": "For each $k \\ge 2$ the step is $\\Delta = z_{\\text{cand}}$.",
+		"spans": [
+			[
+				"$",
+				"k \\ge 2"
+			],
+			[
+				"$",
+				"\\Delta = z_{\\text{cand}}"
+			]
+		]
+	},
+	{
+		"source": "$$\\sigma\\!\\left(x\\right), \\gamma_k\\,\\Delta$$",
+		"spans": [
+			[
+				"$$",
+				"\\sigma\\!\\left(x\\right), \\gamma_k\\,\\Delta"
+			]
+		]
+	},
+	{
+		"source": "Open $HOME/${USER}/config",
+		"spans": []
+	},
+	{
+		"source": "$PWD:${HOME}",
+		"spans": []
+	},
+	{
+		"source": "$x${y}$",
+		"spans": [
+			[
+				"$",
+				"x"
+			]
+		]
+	},
+	{
+		"source": "$a+b${c}$",
+		"spans": [
+			[
+				"$",
+				"a+b"
+			]
+		]
+	}
+]

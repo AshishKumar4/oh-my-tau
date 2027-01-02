@@ -223,6 +223,13 @@ pub enum FetchStep {
 	Nothing,
 }
 
+/// The first bytes of a file, `at` of them, and how the computer marked the file as they came.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FilePart {
+	pub mark: String,
+	pub at: u64,
+}
+
 /// A file as the computer had it when it was read: where, how large, and when it changed last (epoch milliseconds).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FetchedFile {
@@ -242,6 +249,12 @@ impl FileFetch {
 	#[uniffi::constructor]
 	pub fn new() -> Arc<Self> {
 		Arc::new(Self(Mutex::new(files::Fetch::default())))
+	}
+
+	/// What came so far, for a read that goes on from it once the line is back: asked with it, this takes that one's
+	/// frames too. The app keeps the bytes; `have` of the step after the head says how many of them still count.
+	pub fn part(&self) -> Option<FilePart> {
+		self.0.lock().expect("a fetch no call panicked in").part().map(|files::Part { mark, at }| FilePart { mark, at })
 	}
 
 	/// Takes the next frame of the read, as the hub sent it: `{"t":"read","id":…,…}`.

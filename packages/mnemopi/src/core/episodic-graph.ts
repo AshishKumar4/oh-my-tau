@@ -50,6 +50,17 @@ export interface IngestOptions {
 	readonly linkExisting?: boolean;
 	readonly minLinkScore?: number;
 	readonly extractEntities?: boolean;
+	/**
+	 * The content tokens of memories read by earlier ingests of one batch, by id: each memory is tokenized once for
+	 * the batch, not once per memory ingested, as long as its content is the one the ingest reads.
+	 */
+	readonly tokenSets?: Map<string, ContentTokens>;
+}
+
+/** A memory's content tokens, with the digest of the content they were made of. */
+export interface ContentTokens {
+	readonly digest: number | bigint;
+	readonly tokens: ReadonlySet<string>;
 }
 
 export interface IngestResult {
@@ -286,7 +297,7 @@ function contentTokenSet(text: string): Set<string> {
 	return out;
 }
 
-function jaccard(left: Set<string>, right: Set<string>): number {
+function jaccard(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
 	if (left.size === 0 || right.size === 0) return 0;
 	let intersection = 0;
 	for (const item of left) {
@@ -548,9 +559,10 @@ export class EpisodicGraph {
 
 			if (linkExisting) {
 				const sourceTokens = contentTokenSet(content);
+				options.tokenSets?.set(memoryId, { digest: Bun.hash(content), tokens: sourceTokens });
 				for (const otherId of previousMemoryIds) {
-					const otherContent = this.memoryContent(otherId, timestamp);
-					const lexicalScore = Math.round(jaccard(sourceTokens, contentTokenSet(otherContent)) * 1000) / 1000;
+					const otherTokens = this.contentTokens(otherId, timestamp, options.tokenSets);
+					const lexicalScore = Math.round(jaccard(sourceTokens, otherTokens) * 1000) / 1000;
 					let wroteCtxEdge = false;
 					if (lexicalScore >= minLinkScore) {
 						const edge = {
@@ -668,6 +680,31 @@ export class EpisodicGraph {
 		const firstSentence = content.split(/[.!?]+/, 1)[0]?.trim() ?? "";
 		if (firstSentence.length > 10) return firstSentence.slice(0, 100);
 		return content.slice(0, 100).trim();
+	}
+
+	/**
+	 * Tokenize into `tokenSets` every memory an ingest links against, so a batch of ingests sharing `tokenSets`
+	 * tokenizes again only a memory whose content changed in between.
+	 */
+	fillTokenSets(tokenSets: Map<string, ContentTokens>): void {
+		const now = nowIso();
+		for (const id of this.knownMemoryIds("")) this.contentTokens(id, now, tokenSets);
+	}
+
+	/** `memoryId`'s content tokens as read now: those of `tokenSets` while they were made of the same content. */
+	private contentTokens(
+		memoryId: string,
+		now: string,
+		tokenSets: Map<string, ContentTokens> | undefined,
+	): ReadonlySet<string> {
+		const content = this.memoryContent(memoryId, now);
+		if (!tokenSets) return contentTokenSet(content);
+		const digest = Bun.hash(content);
+		const known = tokenSets.get(memoryId);
+		if (known?.digest === digest) return known.tokens;
+		const tokens = contentTokenSet(content);
+		tokenSets.set(memoryId, { digest, tokens });
+		return tokens;
 	}
 
 	private knownMemoryIds(exclude: string): string[] {

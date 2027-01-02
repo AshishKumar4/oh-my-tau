@@ -76,6 +76,7 @@ fn shown(block: &MarkdownBlock) -> String {
 		}
 		MarkdownBlock::Picture { path, text } => format!("I:{path}:{text}"),
 		MarkdownBlock::Rule => "R".to_owned(),
+		MarkdownBlock::Math { tex, .. } => format!("M|{tex}"),
 	}
 }
 

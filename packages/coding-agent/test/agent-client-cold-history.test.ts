@@ -18,6 +18,9 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-ent
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { useOwnAgentDir } from "./helpers/own-agent-dir";
+
+useOwnAgentDir("@pi-agent-client-cold-agent-");
 
 // An agent client (Antigravity CLI) keeps the conversation it has answered. omp leaves what it holds on disk, the
 // way history behind a compaction stays there, and writes nothing new into the session file.

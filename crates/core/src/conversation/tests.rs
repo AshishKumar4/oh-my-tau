@@ -1800,6 +1800,8 @@ fn a_session_opened_again_goes_on_at_once() {
 	app.run(&mut conversation);
 	let Some((_, Command::Follow(follow))) = app.calls.front() else { panic!("a follow at once") };
 	assert!(conversation.pid == 9 && !conversation.has_ended() && follow.after.as_deref() == Some("e1"));
+	// It draws formulas, and asks for them as written.
+	assert_eq!(follow.math, Some(true));
 }
 
 // MARK: The app ends at each step

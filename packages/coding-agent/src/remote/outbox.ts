@@ -31,14 +31,14 @@ const FIRST_WINDOW = 64 * 1024;
 const LEAST_WINDOW = 16 * 1024;
 const MOST_WINDOW = 4 * 1024 * 1024;
 /**
- * What may queue on the line, in its round trips, and at least: little while the user is in a terminal, whose letters wait
- * behind it, and while only streams ahead of need go, which what the user asks next waits behind; more else, which keeps
- * an uneven line full for what is loaded.
+ * What may queue on the line, in its round trips, and at least: little while the user types in a terminal, whose letters
+ * wait behind it, and while only streams ahead of need go, which what the user asks next waits behind; more else, which
+ * keeps an uneven line full for what is loaded.
  */
 const QUEUE_LITTLE = 1 / 4;
 const QUEUE_LOADING = 2;
 const QUEUE_MS = 40;
-/** The user is in a terminal for this long after its last screen. */
+/** The user types for this long after what they last did in a terminal. */
 const TYPING_MS = 3_000;
 /** A frame this large or larger waits for the frames of other streams. */
 export const LARGE_FRAME = 4 * 1024;
@@ -131,7 +131,7 @@ export class Outbox {
 	/** Looks again once the patience for a first pong is over, so a queue never waits on a phone that answers none. */
 	#patience: NodeJS.Timeout | undefined;
 	/** When a screen of a terminal came last. */
-	#urgentAt = Number.NEGATIVE_INFINITY;
+	#typedAt = Number.NEGATIVE_INFINITY;
 	readonly #onFlowing: () => void;
 	readonly #now: () => number;
 
@@ -171,10 +171,14 @@ export class Outbox {
 		if (!later) this.#pump();
 	}
 
+	/** The user typed in a terminal. A terminal that only draws, as a clock or a spinner, takes nothing from a file. */
+	typed(): void {
+		this.#typedAt = this.#now();
+	}
+
 	/** Queues `text` of `stream`. */
 	send(text: string, stream: string, { merge, barrier, urgent, sent }: How = {}): boolean {
 		if (this.#closed) return false;
-		if (urgent) this.#urgentAt = this.#now();
 		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
 			const merged = merge!(last.text, text);
@@ -252,7 +256,7 @@ export class Outbox {
 		// What is on its way now was sent under another window: it tells nothing of this one.
 		if (confirmed.mark <= this.#changedAt) return;
 		const shortest = trips[0]!.ms;
-		const little = now - this.#urgentAt < TYPING_MS || confirmed.waits === "ahead";
+		const little = now - this.#typedAt < TYPING_MS || confirmed.waits === "ahead";
 		const allowed = shortest + Math.max(QUEUE_MS, shortest * (little ? QUEUE_LITTLE : QUEUE_LOADING));
 		const before = this.#window;
 		// As much as would be there just in time. One trip alone may be a dropout's: it halves the window at most.
