@@ -67,18 +67,13 @@ pub fn output_markup(text: &str) -> String {
 /// (`files.find`).
 const FILE_LINK: &str = "omoi-file:";
 
-/// Emphasis, code and links of one line of Markdown; formulas as written, as code.
-pub fn inline_markup(text: &str) -> String {
-	inline_words(text, false).0
-}
-
-/// The markup of one line of Markdown, and where its formulas stand in its text with their drawings, where `draws`:
-/// each is there as written, to keep the room of its drawing (`formula::Words`). One the core cannot lay out, or all
-/// where it does not draw, shows as written, as code.
-fn inline_words(text: &str, draws: bool) -> (String, Vec<Placed>) {
+/// The markup of one line of Markdown (emphasis, code, links), and where its formulas stand in its text with their
+/// drawings: each is there as written, to keep the room of its drawing (`formula::Words`). One the core cannot lay
+/// out shows as written, as code.
+pub fn inline_words(text: &str) -> (String, Vec<Placed>) {
 	let (mut out, mut formulas, mut length) = (String::new(), Vec::new(), 0);
 	for run in inline(text) {
-		let drawing = run.style.math.as_ref().filter(|_| draws).and_then(|formula| drawing(&formula.tex, false));
+		let drawing = run.style.math.as_ref().and_then(|formula| drawing(&formula.tex, false));
 		let at = length;
 		length += run.text.len();
 		if let Some(drawing) = drawing {
@@ -121,7 +116,7 @@ fn inline_words(text: &str, draws: bool) -> (String, Vec<Placed>) {
 
 /// One line of Markdown as a label that wraps, can be selected and opens its links, with its formulas drawn in it.
 pub fn words(text: &str, classes: &[&str]) -> gtk::Widget {
-	let (markup, formulas) = inline_words(text, true);
+	let (markup, formulas) = inline_words(text);
 	Words::around(text_label(&markup, classes), formulas)
 }
 
@@ -292,7 +287,7 @@ fn table(rows: &[Vec<String>], trailing: &[usize]) -> gtk::Widget {
 				.selectable(true)
 				.build();
 			label.set_focus_on_click(false);
-			let (markup, formulas) = inline_words(&cell.replace('\u{2028}', "\n"), true);
+			let (markup, formulas) = inline_words(&cell.replace('\u{2028}', "\n"));
 			label.set_markup(&markup);
 			if y == 0 {
 				label.add_css_class("head");

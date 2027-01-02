@@ -288,7 +288,8 @@ fn said(text: &str, context: &RowContext) -> gtk::Widget {
 /// What the model thinks, set as in the terminal: in italics, and quieter than what it says.
 pub fn thoughts(id: &str, text: &str, is_newest: bool, context: &RowContext) -> gtk::Widget {
 	let lines = if is_newest { 6 } else { 2 };
-	let label = text_label(&markdown::inline_markup(&omoi_core::text::tight(text)), &["thought"]);
+	let (markup, formulas) = markdown::inline_words(&omoi_core::text::tight(text));
+	let label = text_label(&markup, &["thought"]);
 	label.set_selectable(false);
 	label.set_margin_top(4);
 	label.set_margin_bottom(4);
@@ -311,7 +312,7 @@ pub fn thoughts(id: &str, text: &str, is_newest: bool, context: &RowContext) -> 
 		label.add_controller(click);
 		label.set_cursor_from_name(Some("pointer"));
 	}
-	label.upcast()
+	crate::formula::Words::around(label, formulas)
 }
 
 /// An earlier turn: how long it took, over its answer.
