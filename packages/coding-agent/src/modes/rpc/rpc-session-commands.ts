@@ -479,7 +479,13 @@ export class RpcSessionCommands {
 
 			case "get_history_page": {
 				try {
-					const page = pageRpcHistory(session.sessionManager, { before: command.before, limit: command.limit });
+					const { sessionManager } = session;
+					const page = pageRpcHistory(sessionManager, {
+						before: command.before,
+						limit: command.limit,
+						// A compact entry has no frames to read from disk.
+						whole: command.compact ? undefined : entry => sessionManager.entryForReader(entry),
+					});
 					const entries = page.entries.map(entry => session.taken.published(entry));
 					return rpcSuccess(id, command.type, {
 						...page,
