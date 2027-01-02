@@ -9936,8 +9936,6 @@ func (c Commands) GetHistoryPage(ctx context.Context, p GetHistoryPageCommand) (
 // GetEntryCommand holds the parameters of "get_entry".
 type GetEntryCommand struct {
 	EntryID string `json:"entryId"`
-	// Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes.
-	Pictures *int64 `json:"pictures,omitempty"`
 }
 
 // GetEntry sends "get_entry": One whole entry.

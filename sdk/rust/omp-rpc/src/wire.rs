@@ -6251,9 +6251,6 @@ pub struct GetHistoryPageParams {
 pub struct GetEntryParams {
 	#[serde(rename = "entryId")]
 	pub entry_id: String,
-	/// Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub pictures: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -7846,9 +7843,6 @@ impl Command for GetHistoryPageCommand {
 pub struct GetEntryCommand {
 	#[serde(rename = "entryId")]
 	pub entry_id: String,
-	/// Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub pictures: Option<i64>,
 }
 
 impl Command for GetEntryCommand {
