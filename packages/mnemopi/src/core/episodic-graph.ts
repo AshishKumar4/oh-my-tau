@@ -282,40 +282,11 @@ const CONTENT_STOPWORDS = new Set([
 ]);
 
 function contentTokenSet(text: string): Set<string> {
-	return addContentTokens(text, new Set<string>());
-}
-
-function addContentTokens(text: string, out: Set<string>): Set<string> {
+	const out = new Set<string>();
 	for (const match of text.toLocaleLowerCase().matchAll(/[\p{L}\p{N}_-]+/gu)) {
 		const token = match[0] ?? "";
 		if (token.length < 3 || CONTENT_STOPWORDS.has(token)) continue;
 		out.add(token);
-	}
-	return out;
-}
-
-/** Characters one step of {@link contentTokensInSteps} tokenizes. */
-const TOKENIZE_STEP_CHARS = 1 << 20;
-const TOKEN_CHAR = /[\p{L}\p{N}_-]/u;
-
-/**
- * {@link contentTokenSet} of `text` a piece at a time, yielding between pieces. A piece ends where no token goes on
- * (nor a surrogate pair), so the tokens are those of the whole text.
- */
-function* contentTokensInSteps(text: string): Generator<void, Set<string>> {
-	const out = new Set<string>();
-	for (let start = 0; start < text.length;) {
-		let end = Math.min(text.length, start + TOKENIZE_STEP_CHARS);
-		while (end < text.length) {
-			const code = text.charCodeAt(end);
-			const continues =
-				(code >= 0xdc00 && code <= 0xdfff) || TOKEN_CHAR.test(String.fromCodePoint(text.codePointAt(end)!));
-			if (!continues) break;
-			end++;
-		}
-		addContentTokens(text.slice(start, end), out);
-		start = end;
-		if (start < text.length) yield;
 	}
 	return out;
 }
@@ -711,18 +682,13 @@ export class EpisodicGraph {
 	}
 
 	/**
-	 * Read and tokenize into `tokenSets` every memory an ingest links against that it lacks, yielding after each
-	 * memory and within a long one, so a batch of ingests sharing `tokenSets` reads none of them again.
+	 * Read and tokenize into `tokenSets` every memory an ingest links against that it lacks, so a batch of ingests
+	 * sharing `tokenSets` reads none of them again.
 	 */
-	*fillTokenSets(tokenSets: Map<string, ReadonlySet<string>>): Generator<void, void> {
+	fillTokenSets(tokenSets: Map<string, ReadonlySet<string>>): void {
 		const now = nowIso();
-		const ids = this.knownMemoryIds("");
-		yield;
-		for (const id of ids) {
-			if (tokenSets.has(id)) continue;
-			const content = this.memoryContent(id, now);
-			yield;
-			tokenSets.set(id, yield* contentTokensInSteps(content));
+		for (const id of this.knownMemoryIds("")) {
+			if (!tokenSets.has(id)) tokenSets.set(id, contentTokenSet(this.memoryContent(id, now)));
 		}
 	}
 
