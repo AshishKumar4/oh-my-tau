@@ -10,6 +10,7 @@ use futures_channel::oneshot;
 use futures_util::StreamExt;
 use gtk::glib;
 use gtk::glib::ControlFlow;
+use gtk::prelude::{Cast, GtkWindowExt};
 use omoi_core::accounts::SignInStep;
 use omoi_core::calls::{Calls, Outcome};
 use omoi_core::reach;
@@ -626,7 +627,9 @@ impl Computer {
 		} else {
 			self.set_state(State::Reconnecting);
 		}
-		let delay = (0.25 * 2f64.powi(failures as i32 - 1)).min(if failures >= TRIES { 60.0 } else { 15.0 });
+		// Someone who looks at it, as on a line that comes and goes, waits a few seconds at most once it is back.
+		let is_looked_at = gtk::Window::list_toplevels().iter().any(|window| window.downcast_ref::<gtk::Window>().is_some_and(|window| window.is_active()));
+		let delay = (0.25 * 2f64.powi(failures as i32 - 1)).min(if is_looked_at { 5.0 } else { 60.0 });
 		let me = self.me.clone();
 		glib::timeout_add_local_once(Duration::from_secs_f64(delay), move || {
 			if let Some(computer) = me.upgrade()
