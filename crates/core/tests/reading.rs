@@ -74,6 +74,7 @@ fn shown(block: &MarkdownBlock) -> String {
 			trailing.sort_unstable();
 			format!("T|{}|{trailing:?}", rows.iter().map(|row| row.join("¦")).collect::<Vec<_>>().join("⏎"))
 		}
+		MarkdownBlock::Picture { path, text } => format!("I:{path}:{text}"),
 		MarkdownBlock::Rule => "R".to_owned(),
 	}
 }

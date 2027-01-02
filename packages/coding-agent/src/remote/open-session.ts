@@ -381,19 +381,12 @@ export class OpenSession {
 				return true;
 			}
 			case "get_entry": {
-				// What was read already first; then the agents' files the room names; the conversation's own last, the
-				// longest of them. A session writes each entry before it tells of it: one in no file is in none.
 				const id = String(frame.entryId);
-				const agents = this.#agentTranscripts();
-				for (const transcript of [this.#current(), ...agents])
-					if (transcript && (await transcript.knows(id)))
-						return this.#respondWhole(frame, id, await transcript.whole(id));
-				for (const transcript of agents) {
-					const entry = await transcript.whole(id);
-					if (entry) return this.#respondWhole(frame, id, entry);
-				}
-				const read = await this.#read(this.#conversation, transcript => transcript.whole(id));
-				return read ? this.#respondWhole(frame, id, read.found) : false;
+				const entry = await this.whole(id);
+				if (entry === false) return false;
+				if (entry) this.#respond(frame, { entry });
+				else this.#respond(frame, undefined, `No entry ${id} in this conversation`);
+				return true;
 			}
 			case "get_subagent_messages":
 				return this.#readAgent(frame);
@@ -402,10 +395,19 @@ export class OpenSession {
 		}
 	}
 
-	#respondWhole(frame: Json, id: string, entry: Json | undefined): true {
-		if (entry) this.#respond(frame, { entry });
-		else this.#respond(frame, undefined, `No entry ${id} in this conversation`);
-		return true;
+	/** One whole entry of the conversation or of its agents; false where only the session itself can tell. */
+	async whole(id: string): Promise<Json | undefined | false> {
+		// What was read already first; then the agents' files the room names; the conversation's own last, the
+		// longest of them. A session writes each entry before it tells of it: one in no file is in none.
+		const agents = this.#agentTranscripts();
+		for (const transcript of [this.#current(), ...agents])
+			if (transcript && (await transcript.knows(id))) return transcript.whole(id);
+		for (const transcript of agents) {
+			const entry = await transcript.whole(id);
+			if (entry) return entry;
+		}
+		const read = await this.#read(this.#conversation, transcript => transcript.whole(id));
+		return read ? read.found : false;
 	}
 
 	/**

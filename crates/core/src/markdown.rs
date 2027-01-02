@@ -1,7 +1,7 @@
 //! The Markdown a model writes: its blocks, and the styles within a line. A reply that is still being written must
 //! read as well as a whole one.
 
-use crate::files::{Target, code_target, link_target};
+use crate::files::{Kind, Target, code_target, kind_of, link_target};
 use crate::text::without_tags;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +14,8 @@ pub enum MarkdownBlock {
 	Quote(String),
 	/// The first row is the head; `trailing` are the columns set to the right.
 	Table { rows: Vec<Vec<String>>, trailing: Vec<usize> },
+	/// A picture in a file of the computer, on a line of its own, and what it is said to show.
+	Picture { path: String, text: String },
 	Rule,
 }
 
@@ -54,6 +56,9 @@ pub fn blocks(text: &str) -> Vec<MarkdownBlock> {
 		} else if ["---", "***", "___"].contains(&trimmed.trim()) {
 			flush(&mut paragraph, &mut blocks);
 			blocks.push(MarkdownBlock::Rule);
+		} else if let Some(picture) = picture(trimmed) {
+			flush(&mut paragraph, &mut blocks);
+			blocks.push(picture);
 		} else if let Some(quoted) = trimmed.strip_prefix('>') {
 			flush(&mut paragraph, &mut blocks);
 			let line = quoted.trim_start_matches(' ');
@@ -101,6 +106,15 @@ pub fn blocks(text: &str) -> Vec<MarkdownBlock> {
 	}
 	flush(&mut paragraph, &mut blocks);
 	blocks
+}
+
+/// `![what it shows](/a/chart.png)`, and nothing beside it. One of the web is a link like every other: the app asks no
+/// server the reader did not.
+fn picture(line: &str) -> Option<MarkdownBlock> {
+	let rest = line.trim_end().strip_prefix('!').filter(|rest| rest.starts_with('['))?;
+	let (text, address, length) = link_at(rest)?;
+	let path = link_target(address).filter(|_| length == rest.len())?.path;
+	(kind_of(&path, None) == Kind::Image).then(|| MarkdownBlock::Picture { path, text: text.to_owned() })
 }
 
 fn heading_level(line: &str) -> Option<usize> {
@@ -414,6 +428,23 @@ mod tests {
 				if marks.is_empty() { run.text.clone() } else { format!("{}={marks}", run.text) }
 			})
 			.collect()
+	}
+
+	#[test]
+	fn a_picture_of_the_computer_has_a_line_of_its_own() {
+		let shown = blocks("Look:\n![The loss, by step](file:///w/loss%20a.png)\nIt falls. ![inline](a.png) stays.\n\n![](https://x.org/a.png)\n![notes](notes.md)\n![](plots/b.webp) \n!\u{6ce8}\u{610f} [\u{56f3}](plot.png)");
+		let picture = |path: &str, text: &str| MarkdownBlock::Picture { path: path.into(), text: text.into() };
+		assert_eq!(
+			shown,
+			vec![
+				MarkdownBlock::Paragraph("Look:".into()),
+				picture("/w/loss a.png", "The loss, by step"),
+				MarkdownBlock::Paragraph("It falls. ![inline](a.png) stays.".into()),
+				MarkdownBlock::Paragraph("![](https://x.org/a.png)\n![notes](notes.md)".into()),
+				picture("plots/b.webp", ""),
+				MarkdownBlock::Paragraph("!\u{6ce8}\u{610f} [\u{56f3}](plot.png)".into()),
+			]
+		);
 	}
 
 	#[test]

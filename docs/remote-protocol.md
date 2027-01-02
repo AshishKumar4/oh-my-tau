@@ -30,7 +30,7 @@ What the service sends a paired phone waits in the service, not in the network, 
 {"t":"ready","name":"workstation","v":1,"features":["terminals","input-stream","folders","supervise","accounts","agents","files","pins"],"home":"/home/me","machine":"5b2c…"}
 ```
 
-`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)), `accounts` for adding accounts, `agents` for starting other agents than Omoi Agent, `files` for the computer's [files](#files), `pins` for dropping what is [pinned](#open-sessions). `machine` is the same for this user of this computer under every name and address, and another for any other: what a client keeps of the computer's files it keeps under it. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
+`name` is the computer's name. A client uses only the features named in `features`; `terminals` stands for the terminals and their screens, `input-stream` for the one stream of what a client does in them ([below](#one-stream)), `accounts` for adding accounts, `agents` for starting other agents than Omoi Agent, `files` for the computer's [files](#files), `pins` for dropping what is [pinned](#open-sessions), `pictures` for [pictures](#pictures) as small as they show. `machine` is the same for this user of this computer under every name and address, and another for any other: what a client keeps of the computer's files it keeps under it. `home` is the user's home folder there: a client may show paths as `~/…`, and sends them back absolute. On the paired transport, `ready` follows the handshake.
 
 ## Sessions
 
@@ -110,6 +110,17 @@ With the feature `files`, a client shows the files of the computer: those a conv
 | `{op:"unwatch", path}` | `{}`, with the `path` the watch answered or the one it was asked with, also before it answered |
 
 A list or read that fails says why in `{t:"list" | "read", id, error}`, a sentence for the user: nothing is there, it may not be read, it is not a file. A read whose file changed or shrank under it ends so as well, with `changed: true`: its bytes are of two files, and the client reads it again. What is only added to a file, as to a log, leaves the read whole. Each list and read is a stream of its own, one piece at a time at the pace of the line, each piece at most half the least window: a word, a keystroke's screen or an answer never waits behind a file, and a file that is given up stops crossing the line at once.
+
+## Pictures
+
+A picture an agent read, or one the user sent, has megabytes. With the feature `pictures` the computer makes it as small as the client shows it: WebP, the longer side at most `most` pixels, never more than it has. A page tells only that there is one (`{type:"image"}` without `data`), so a client shows its room first and asks once it comes into sight.
+
+| Request | Answer |
+| --- | --- |
+| `{op:"read", pid, entry, index, most}` | The `index`th picture of an entry, of a session the client has open or of one of its agents |
+| `{op:"read", path, base?, most}` | The picture in a file, as a reply shows one in its text |
+
+Both are answered as the bytes of a [file](#files) are, in pieces at the pace of the line, and given up in the same way. One that is gone, that is no picture, or that has more than 64 megapixels ends with a sentence that says so.
 
 ## Terminals
 

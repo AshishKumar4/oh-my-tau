@@ -13,6 +13,8 @@ pub enum TextBlock {
 	Quote { text: String },
 	/// The first row is the head; `trailing` are the columns set to the right.
 	Table { rows: Vec<Vec<String>>, trailing: Vec<u32> },
+	/// A picture in a file of the computer, and what it is said to show.
+	Picture { path: String, text: String },
 	Rule,
 }
 
@@ -29,6 +31,7 @@ impl From<MarkdownBlock> for TextBlock {
 			MarkdownBlock::Item { depth, marker, text } => Self::Item { depth: small(depth), marker, text },
 			MarkdownBlock::Quote(text) => Self::Quote { text },
 			MarkdownBlock::Table { rows, trailing } => Self::Table { rows, trailing: trailing.into_iter().map(small).collect() },
+			MarkdownBlock::Picture { path, text } => Self::Picture { path, text },
 			MarkdownBlock::Rule => Self::Rule,
 		}
 	}
