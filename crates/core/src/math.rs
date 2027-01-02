@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use ratex_font::FontId;
-use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
+use ratex_layout::{LayoutOptions, MAX_LAYOUT_OUTPUT_ITEMS, layout, to_display_list, validate_layout};
 use ratex_types::color::Color;
 use ratex_types::display_item::DisplayItem;
 use ratex_types::math_style::MathStyle;
@@ -182,16 +182,29 @@ fn laid_out(tex: &str, display: bool) -> Option<Drawing> {
 	if !(sane(width, WIDEST) && sane(height, HIGHEST) && sane(depth, HIGHEST) && sane(height + depth, HIGHEST)) {
 		return None;
 	}
-	let mut marks = Vec::with_capacity(list.items.len());
+	// As many marks as RaTeX lets a layout draw: a dashed line, which it counts as one, counts here as its dashes.
+	let mut left = MAX_LAYOUT_OUTPUT_ITEMS;
+	let mut marks = Vec::with_capacity(list.items.len().min(left));
 	for item in list.items {
-		marks.extend(mark(item)?);
+		marks.extend(mark(item, &mut left)?);
 	}
 	Some(Drawing { width, height, depth, marks })
 }
 
-/// What a display item paints; none when it is a glyph the fonts lack, so that the formula shows its source. A
-/// dashed line paints as its dashes.
-fn mark(item: DisplayItem) -> Option<Vec<Mark>> {
+/// What a display item paints, of the marks `left` to paint; none when it is a glyph the fonts lack, or more than is
+/// left, so that the formula shows its source. A dashed line paints as its dashes, counted before they are made.
+fn mark(item: DisplayItem, left: &mut usize) -> Option<Vec<Mark>> {
+	let count = match &item {
+		DisplayItem::Line { width, thickness, dashed: true, .. } => {
+			let period = thickness * 6.0;
+			if !(period.is_finite() && period > 0.0 && width.is_finite()) {
+				return Some(Vec::new());
+			}
+			(width.max(0.0) / period).ceil() as usize
+		}
+		_ => 1,
+	};
+	*left = left.checked_sub(count)?;
 	Some(match item {
 		DisplayItem::GlyphPath { x, y, scale, font, char_code, color } => {
 			let id = FontId::parse(&font)?;
@@ -413,6 +426,10 @@ mod tests {
 			assert!(drawing(tex, false).is_none(), "{}", &tex[..tex.len().min(40)]);
 		}
 		assert!(drawing(&long(LONGEST), false).is_some_and(|drawing| drawing.width < 5.0));
+		// A dashed rule is as many marks as it has dashes: more than a layout may draw is none, and no mark is made.
+		let dashes = |rows: usize| format!(r"\begin{{array}}{{c}}{}\end{{array}}", r"\rule{1900em}{0em} \\ \hdashline ".repeat(rows));
+		assert!(drawing(&dashes(2), true).is_some_and(|drawing| drawing.marks.len() > 10_000 && drawing.height + drawing.depth < 10.0));
+		assert!(drawing(&dashes(60), true).is_none());
 		// A color TeX names is the theme's tint of its hue; what it does not name is the text's own.
 		let colored = drawing(r"\color{red}{x} + \textcolor{blue}{y} + \color{gray}{z}", false).expect("a drawing");
 		let inks: Vec<Option<Tint>> = colored.marks.iter().filter_map(|mark| if let Mark::Glyph { ink, .. } = mark { Some(*ink) } else { None }).collect();
