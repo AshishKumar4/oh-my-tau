@@ -8,49 +8,57 @@ import { BlobStore, resolveImageData } from "../session/blob-store";
 
 type Json = Record<string, unknown>;
 
+/** What a client gets: WebP, base64. */
+export interface Picture {
+	mimeType: "image/webp";
+	data: string;
+}
+
 /** A picture's longer side, in pixels: a stamp at least, and no more than a large screen has. */
 const LEAST = 64;
 const MOST = 4096;
 const QUALITY = 78;
-/** A file larger than this is not read to show it. */
-const MOST_BYTES = 128 * 1024 * 1024;
+/** What is read at the most: a photo of 64 megapixels, which takes a quarter of a gigabyte while it is made small. */
+const MOST_BYTES = 64 * 1024 * 1024;
+const MOST_PIXELS = 64 * 1024 * 1024;
+const TOO_LARGE = "It is too large to show";
 
-/** `bytes`, a picture, with its longer side at most `most` pixels; fails for what is no picture. */
-async function smaller(bytes: Uint8Array, most: number): Promise<{ mimeType: string; data: string }> {
-	const { width, height } = await new Bun.Image(bytes).metadata();
-	const scale = Math.min(1, Math.min(MOST, Math.max(LEAST, most)) / Math.max(width, height));
-	const size = [width, height].map(side => Math.max(1, Math.round(side * scale))) as [number, number];
-	const small = await new Bun.Image(bytes)
-		.resize(...size)
-		.webp({ quality: QUALITY })
-		.bytes();
-	return { mimeType: "image/webp", data: small.toBase64() };
+/** One after the other, whoever asks: the computer has other work, and each can take that much memory. */
+let turn: Promise<unknown> = Promise.resolve();
+
+/** `bytes`, a picture, with its longer side at most `most` pixels, and never larger than it is. */
+function smaller(bytes: Uint8Array, most: number): Promise<Picture> {
+	const made = turn.then(async (): Promise<Picture> => {
+		const no = (error: { code?: string }) => {
+			throw new Error(error.code === "ERR_IMAGE_TOO_MANY_PIXELS" ? TOO_LARGE : "It is not a picture");
+		};
+		// Its head alone tells its size, before anything of it takes memory.
+		const { width, height } = await new Bun.Image(bytes).metadata().catch(no);
+		if (width * height > MOST_PIXELS) throw new Error(TOO_LARGE);
+		const scale = Math.min(1, Math.min(MOST, Math.max(LEAST, most)) / Math.max(width, height));
+		const size = [width, height].map(side => Math.max(1, Math.round(side * scale))) as [number, number];
+		const picture = new Bun.Image(bytes, { maxPixels: MOST_PIXELS }).resize(...size).webp({ quality: QUALITY });
+		return { mimeType: "image/webp", data: (await picture.bytes().catch(no)).toBase64() };
+	});
+	turn = made.catch(() => undefined);
+	return made;
 }
 
-/** `entry` with its pictures made as small as `most` says; one that cannot be read has no `data`. */
-export async function withPictures(entry: Json, most: number): Promise<Json> {
+/** The `index`th picture of a whole entry, as its transcript has it. */
+export async function pictureIn(entry: Json, index: number, most: number): Promise<Picture> {
 	const { message } = entry;
-	if (!isRecord(message) || !Array.isArray(message.content)) return entry;
-	const store = new BlobStore(getBlobsDir());
-	const content: unknown[] = [];
-	// One after the other: an entry can have many, and the computer has other work.
-	for (const block of message.content) {
-		if (!isRecord(block) || block.type !== "image" || typeof block.data !== "string") content.push(block);
-		else {
-			const bytes = Buffer.from(await resolveImageData(store, block.data), "base64");
-			content.push({ ...block, data: undefined, ...(await smaller(bytes, most).catch(() => undefined)) });
-		}
-	}
-	return { ...entry, message: { ...message, content } };
+	const blocks = isRecord(message) && Array.isArray(message.content) ? message.content.filter(isRecord) : [];
+	const data = blocks.filter(({ type }) => type === "image")[index]?.data;
+	if (typeof data !== "string") throw new Error("There is no such picture");
+	const bytes = Buffer.from(await resolveImageData(new BlobStore(getBlobsDir()), data), "base64");
+	if (bytes.length === 0) throw new Error("It is not on this computer any more");
+	return smaller(bytes, most);
 }
 
 /** The picture in the file at `where`. */
-export async function pictureAt(where: string, most: number): Promise<{ mimeType: string; data: string }> {
+export async function pictureAt(where: string, most: number): Promise<Picture> {
 	const facts = await fs.promises.stat(where);
 	if (!facts.isFile()) throw new Error("It is not a file");
-	if (facts.size > MOST_BYTES) throw new Error("It is too large to show");
-	const bytes = await fs.promises.readFile(where);
-	return smaller(bytes, most).catch(() => {
-		throw new Error("It is not a picture");
-	});
+	if (facts.size > MOST_BYTES) throw new Error(TOO_LARGE);
+	return smaller(await fs.promises.readFile(where), most);
 }

@@ -111,7 +111,7 @@ pub fn blocks(text: &str) -> Vec<MarkdownBlock> {
 /// `![what it shows](/a/chart.png)`, and nothing beside it. One of the web is a link like every other: the app asks no
 /// server the reader did not.
 fn picture(line: &str) -> Option<MarkdownBlock> {
-	let rest = line.trim_end().strip_prefix('!')?;
+	let rest = line.trim_end().strip_prefix('!').filter(|rest| rest.starts_with('['))?;
 	let (text, address, length) = link_at(rest)?;
 	let path = link_target(address).filter(|_| length == rest.len())?.path;
 	(kind_of(&path, None) == Kind::Image).then(|| MarkdownBlock::Picture { path, text: text.to_owned() })
@@ -432,7 +432,7 @@ mod tests {
 
 	#[test]
 	fn a_picture_of_the_computer_has_a_line_of_its_own() {
-		let shown = blocks("Look:\n![The loss, by step](file:///w/loss%20a.png)\nIt falls. ![inline](a.png) stays.\n\n![](https://x.org/a.png)\n![notes](notes.md)\n![](plots/b.webp) ");
+		let shown = blocks("Look:\n![The loss, by step](file:///w/loss%20a.png)\nIt falls. ![inline](a.png) stays.\n\n![](https://x.org/a.png)\n![notes](notes.md)\n![](plots/b.webp) \n!\u{6ce8}\u{610f} [\u{56f3}](plot.png)");
 		let picture = |path: &str, text: &str| MarkdownBlock::Picture { path: path.into(), text: text.into() };
 		assert_eq!(
 			shown,
@@ -442,6 +442,7 @@ mod tests {
 				MarkdownBlock::Paragraph("It falls. ![inline](a.png) stays.".into()),
 				MarkdownBlock::Paragraph("![](https://x.org/a.png)\n![notes](notes.md)".into()),
 				picture("plots/b.webp", ""),
+				MarkdownBlock::Paragraph("!\u{6ce8}\u{610f} [\u{56f3}](plot.png)".into()),
 			]
 		);
 	}

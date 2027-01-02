@@ -79,13 +79,14 @@ import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
-import { Files } from "./files";
+import { Files, plain, resolvePath } from "./files";
 import { OpenSession, runningReply } from "./open-session";
 import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
 import { agentSessionEndpoint, agentSessions, type AgentSessionState, isAgentSessionRunning } from "./agent-sessions";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
+import { pictureAt, pictureIn } from "./picture";
 import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
@@ -235,12 +236,7 @@ const mergeTerminals = mergeChanges("id");
 
 /** The stream a frame of the hub keeps its order within, and how it goes besides. */
 function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
-	if (typeof frame.s === "number") {
-		// A whole entry, with its output or its pictures, is asked for by itself: no word of the session waits behind it.
-		if (isRecord(frame.f) && frame.f.type === "response" && frame.f.command === "get_entry")
-			return { stream: `e:${String(frame.f.id)}` };
-		return { stream: `s:${frame.s}` };
-	}
+	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
 	// A list or a file goes in pieces of its own: nothing else waits behind them.
 	if (frame.t === "list" || frame.t === "read") return { stream: `f:${String(frame.id)}` };
 	// A session's end goes before anything after it: the list that follows may tell where it went on.
@@ -420,6 +416,7 @@ export class HubClient {
 		else if (request.op === "ping") this.send({ t: "result", id: request.id, data: {} });
 		else if (request.op === "pong") this.#ahead?.pong(Number(request.n));
 		else if (request.op === "lines") this.#readLines(request);
+		else if (request.op === "picture") void this.#showPicture(request);
 		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid, request.later === true);
@@ -512,6 +509,25 @@ export class HubClient {
 		if (this.#flowing && this.#lines.length === 0) answer();
 		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
 		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });
+	}
+
+	/**
+	 * A picture of an entry of a session the client has open, or in a file, as small as it shows. Each answer is a stream
+	 * of its own, and none is made in a session's turn: nothing else waits for one.
+	 */
+	async #showPicture({ id, pid, entry, index, path, base, most }: Record<string, unknown>): Promise<void> {
+		const pixels = Number(most) || 0;
+		const made = async () => {
+			if (path !== undefined) return pictureAt(await resolvePath(path, base), pixels);
+			const whole = await this.#open.get(Number(pid))?.whole(String(entry));
+			if (!whole) throw new Error("This entry cannot be read now");
+			return pictureIn(whole, Number(index) || 0, pixels);
+		};
+		const answer = await made().then(
+			data => ({ data }),
+			error => ({ error: plain(error) }),
+		);
+		this.#sendText(JSON.stringify({ t: "result", id, ...answer }), `p:${String(id)}`);
 	}
 
 	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */

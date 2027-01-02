@@ -548,7 +548,7 @@ impl Conversation {
 			self.edits_unsettled.iter().filter(|open| !self.resolving.contains(&open.edit.id)).map(|open| (open.edit.id.clone(), open.entry.clone())).collect();
 		for (change, entry) in asked {
 			self.resolving.insert(change.clone());
-			self.call(Purpose::Whole { change }, Command::Entry(omp_rpc::GetEntryCommand { entry_id: entry, pictures: None }));
+			self.call(Purpose::Whole { change }, Command::Entry(omp_rpc::GetEntryCommand { entry_id: entry }));
 		}
 	}
 

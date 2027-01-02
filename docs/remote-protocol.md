@@ -113,12 +113,14 @@ A list or read that fails says why in `{t:"list" | "read", id, error}`, a senten
 
 ## Pictures
 
-A picture an agent read, or one the user sent, has megabytes. With the feature `pictures` the computer makes it as small as the client shows it: WebP, base64, the longer side at most as many pixels as asked for, never more than it has. A page tells only that there is one (`{type:"image"}` without `data`), so a client shows its room first and asks once it comes into sight.
+A picture an agent read, or one the user sent, has megabytes. With the feature `pictures` the computer makes it as small as the client shows it: WebP, base64, the longer side at most `most` pixels, never more than it has. A page tells only that there is one (`{type:"image"}` without `data`), so a client shows its room first and asks once it comes into sight. Each answer is a stream of its own on the way out: no word, keystroke's screen or other answer waits behind it.
 
 | Request | Answer |
 | --- | --- |
-| `{s, f:{type:"get_entry", entryId, pictures: 480}}` | The whole entry, each picture of it that small. One whose bytes are gone has no `data`. The answer keeps no order with the session's other frames, which never wait behind it |
-| `{op:"picture", path, base?, most}` | `{mimeType, data}`: the picture in a file, as a reply shows one in its text; a path is read as in [files](#files) |
+| `{op:"picture", pid, entry, index, most}` | `{mimeType, data}`: the `index`th picture of an entry, of a session the client has open or of one of its agents |
+| `{op:"picture", path, base?, most}` | The same of the picture in a file, as a reply shows one in its text; a path is read as in [files](#files) |
+
+One that is gone, that is no picture, or that has more than 64 megapixels fails with a sentence that says so.
 
 ## Terminals
 
