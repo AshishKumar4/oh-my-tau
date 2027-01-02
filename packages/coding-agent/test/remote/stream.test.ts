@@ -162,6 +162,9 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 			// Much at a time, as a program that draws its whole screen: a second of it is more than the pipes between hold.
 			const draws = `p=$(printf '%02500d' 0); i=0; while :; do i=$((i+1)); printf '\\033[H\\033[2J%s\\n%s' $i $p; sleep 0.01; done`;
 			const pane = await home.shell(["sh", "-c", draws]);
+			// A hook of the user's runs for what they do, not for what the computer asks by itself once all is still.
+			await home.tmux(["set-hook", "-g", "after-start-server", "set-option -g @asked yes"]).catch(() => undefined);
+			await home.tmux(["set-hook", "-g", "after-display-message", "set-option -ag @messages x"]);
 			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
 			await wire.next(frame => frame.t === "ready");
 			// tmux pauses a pane for a client a second behind: also while that takes the first picture of it, wherever in its
@@ -183,6 +186,19 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 				await Bun.sleep(300);
 			}
 			expect(still).toEqual([]);
+			const messages = async () => (await home.tmux(["show-options", "-gqv", "@messages"])).trim().length;
+			const idle = new ScreenClient(wire, "idle");
+			await home.tmux(["respawn-pane", "-k", "-t", /%\d+$/.exec(pane.id)![0], "printf quiet; sleep 60"]);
+			idle.open(
+				{ id: pane.id, pid: Number((await home.tmux(["display-message", "-p", "#{pane_pid}"])).trim()) },
+				100,
+				30,
+				false,
+			);
+			await idle.until(() => idle.text()[0] === "quiet");
+			const before = await messages();
+			await Bun.sleep(1_500);
+			expect(await messages()).toBe(before);
 		},
 		60_000,
 	);

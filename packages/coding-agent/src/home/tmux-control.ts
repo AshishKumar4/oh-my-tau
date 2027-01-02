@@ -157,7 +157,8 @@ export class TmuxControl {
 		const left = this.#stirredAt + STILL_MS - performance.now();
 		if (left > 1) this.#still = setTimeout(() => this.#isStill(), left);
 		else
-			void this.#ask("display-message -p ''", { expecting: commands(1), patient: false, isNudge: true }).catch(
+			// Nothing to do for a server that runs, and no hook of the user's runs after it, as after most commands.
+			void this.#ask("start-server", { expecting: commands(1), patient: false, isNudge: true }).catch(
 				() => undefined,
 			);
 	}
