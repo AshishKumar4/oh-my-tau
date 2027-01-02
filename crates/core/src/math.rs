@@ -156,7 +156,18 @@ pub fn drawing(tex: &str, display: bool) -> Option<Arc<Drawing>> {
 /// The color that stands for "the text's own": no TeX color is transparent black.
 const OWN: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
 
+/// The longest TeX laid out, in bytes: a formula of a reply is a few hundred, and one of 400 KB takes a fifth of a
+/// second on the thread that draws. A longer one shows as written.
+const LONGEST: usize = 16 * 1024;
+/// The widest and the highest drawing there is, in em: a formula of a page is some tens of em either way. TeX that
+/// asks for more (`\rule{99999999em}{1em}`, `\kern-99999999em`) shows as written.
+const WIDEST: f32 = 2_000.0;
+const HIGHEST: f32 = 500.0;
+
 fn laid_out(tex: &str, display: bool) -> Option<Drawing> {
+	if tex.len() > LONGEST {
+		return None;
+	}
 	// What the layout of another's TeX may do, a formula that does not draw does: it shows its source.
 	let list = catch_unwind(AssertUnwindSafe(|| {
 		let nodes = ratex_parser::parse(tex).ok()?;
@@ -166,11 +177,16 @@ fn laid_out(tex: &str, display: bool) -> Option<Drawing> {
 		Some(to_display_list(&laid))
 	}))
 	.ok()??;
+	let (width, height, depth) = (list.width as f32, list.height as f32, list.depth as f32);
+	let sane = |value: f32, most: f32| value.is_finite() && value.abs() <= most;
+	if !(sane(width, WIDEST) && sane(height, HIGHEST) && sane(depth, HIGHEST) && sane(height + depth, HIGHEST)) {
+		return None;
+	}
 	let mut marks = Vec::with_capacity(list.items.len());
 	for item in list.items {
 		marks.extend(mark(item)?);
 	}
-	Some(Drawing { width: list.width as f32, height: list.height as f32, depth: list.depth as f32, marks })
+	Some(Drawing { width, height, depth, marks })
 }
 
 /// What a display item paints; none when it is a glyph the fonts lack, so that the formula shows its source. A
@@ -390,9 +406,13 @@ mod tests {
 
 	#[test]
 	fn what_cannot_be_laid_out_has_no_drawing() {
-		for tex in [r"\frac{1}{2", r"\undefinedmacro{x}", r"\text{日本}", "x^{"] {
-			assert!(drawing(tex, false).is_none(), "{tex}");
+		// Wrong, unknown, letters no KaTeX font has, as large as no page is, and longer than a reply's: here the length
+		// is a comment's, the formula itself small.
+		let long = |length: usize| format!("x + 1 % {}", "a".repeat(length - 8));
+		for tex in [r"\frac{1}{2", r"\undefinedmacro{x}", r"\text{日本語}", "x^{", r"\rule{99999999em}{1em}", r"a\kern-99999999em b", r"\rule{1em}{99999em}", &long(LONGEST + 1)] {
+			assert!(drawing(tex, false).is_none(), "{}", &tex[..tex.len().min(40)]);
 		}
+		assert!(drawing(&long(LONGEST), false).is_some_and(|drawing| drawing.width < 5.0));
 		// A color TeX names is the theme's tint of its hue; what it does not name is the text's own.
 		let colored = drawing(r"\color{red}{x} + \textcolor{blue}{y} + \color{gray}{z}", false).expect("a drawing");
 		let inks: Vec<Option<Tint>> = colored.marks.iter().filter_map(|mark| if let Mark::Glyph { ink, .. } = mark { Some(*ink) } else { None }).collect();
