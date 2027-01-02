@@ -260,7 +260,16 @@ impl Echo {
 		};
 		// What is proposed changes with a letter; by itself it can be something else.
 		let is_changed = typed.count == 0 && !place.is_same_behind(&next);
-		self.gives_way = (self.gives_way && !is_changed) || (!typed.letters.is_empty() && place.is_proposing(&own));
+		if is_changed {
+			self.gives_way = false;
+		}
+		if !typed.letters.is_empty() && place.is_proposing(&own) {
+			// It gave way, or goes on with the letters; where one letter alone was written over, as Vim's `R` does, the rest is
+			// the user's text.
+			let goes_on = typed.behind.is_empty();
+			let is_left = (next.column..next.columns).all(|column| next.at(column) == place.at(column)) && next.at(next.column) != " ";
+			self.gives_way = goes_on || !is_left;
+		}
 		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
 			self.round_trip = Some(self.round_trip.map_or(took, |known| if took < known { took } else { known + (took - known) / 8 }));
@@ -790,6 +799,18 @@ mod tests {
 		assert!(step(3, "> gocontact", 6, "n").is_some());
 		step(4, "> gocontact", 7, "");
 		assert_eq!(step(4, "> goconPassword:", 7, "s"), None);
+	}
+
+	#[test]
+	fn text_written_over_letter_by_letter_stays() {
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		// Vim's `R`: each letter takes the place of one.
+		for (number, text, types) in [(0, "abcdefgh", "x"), (1, "abxdefgh", "y"), (2, "abxyefgh", "z"), (3, "abxyzfgh", "w")] {
+			echo.stepped(Seen { line: 0, column: 2 + number, is_visible: true, columns: 40, cells: &cells(text) }, Some(number as u64), number as u64 * 400);
+			echo.typed(number as u64 + 1, types, number as u64 * 400);
+			assert_eq!(echo.ahead(), None, "{text}");
+		}
 	}
 
 	#[test]
