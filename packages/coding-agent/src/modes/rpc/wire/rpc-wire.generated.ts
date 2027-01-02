@@ -2199,6 +2199,8 @@ export interface GetHistoryPageParams {
 
 export interface GetEntryParams {
 	entryId: string;
+	/** Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes. */
+	pictures?: number;
 }
 
 export interface FollowParams {

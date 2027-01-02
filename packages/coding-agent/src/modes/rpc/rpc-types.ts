@@ -143,7 +143,7 @@ export type RpcCommand =
 			from?: string;
 			to?: string;
 	  }
-	| { id?: string; type: "get_entry"; entryId: string }
+	| { id?: string; type: "get_entry"; entryId: string; pictures?: number }
 	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean; tallies?: boolean }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }

@@ -100,6 +100,7 @@ const FEATURES: readonly string[] = [
 	"agents",
 	"files",
 	"pins",
+	"pictures",
 ];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
@@ -234,7 +235,11 @@ const mergeTerminals = mergeChanges("id");
 
 /** The stream a frame of the hub keeps its order within, and how it goes besides. */
 function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
-	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
+	if (typeof frame.s === "number") {
+		// A whole entry, with its output or its pictures, is asked for by itself: no word of the session waits behind it.
+		const isEntry = isRecord(frame.f) && frame.f.type === "response" && frame.f.command === "get_entry";
+		return { stream: isEntry ? `e:${String(frame.f.id)}` : `s:${frame.s}` };
+	}
 	// A list or a file goes in pieces of its own: nothing else waits behind them.
 	if (frame.t === "list" || frame.t === "read") return { stream: `f:${String(frame.id)}` };
 	// A session's end goes before anything after it: the list that follows may tell where it went on.

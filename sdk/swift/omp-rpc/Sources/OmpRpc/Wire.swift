@@ -9414,15 +9414,19 @@ extension Wire {
 			public typealias Response = Wire.EntryResult
 			public static let name = "get_entry"
 			public var entryId: String
+			/// Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes.
+			public var pictures: Int?
 
-			public init(entryId: String) {
+			public init(entryId: String, pictures: Int? = nil) {
 				self.entryId = entryId
+				self.pictures = pictures
 			}
 
 			public func encode(to encoder: any Encoder) throws {
 				var object = encoder.container(keyedBy: WireKey.self)
 				try object.encode(Self.name, forKey: "type")
 				try object.encode(entryId, forKey: "entryId")
+				try object.encodeIfPresent(pictures, forKey: "pictures")
 			}
 		}
 

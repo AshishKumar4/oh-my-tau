@@ -11,6 +11,8 @@
  *                                              {size, mtime} a client keeps, and `same` says they still hold: no bytes
  *                                              follow. A folder is answered {t:"read", id, path, kind:"folder", end}.
  *   client {id, op:"stop", read}               gives up the list or read of that id
+ *   client {id, op:"picture", path, base?, most} {mimeType, data}: the picture in a file, its longer side at most `most`
+ *                                              pixels, base64
  *   client {id, op:"stat", paths, base?}       {files: [{path, kind, size, mtime} | null]}, null where nothing is
  *   client {id, op:"watch", path, base?}       {path, kind, size, mtime}; then {t:"changed", path, kind?, size?,
  *                                              mtime?} as it changes, without `kind` once it is gone, until
@@ -27,6 +29,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { expandTilde, isEacces, isEnoent, isEnotdir, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { PIECE } from "./outbox";
+import { pictureAt } from "./picture";
 
 type Json = Record<string, unknown>;
 
@@ -195,6 +198,11 @@ export class Files {
 			case "stop":
 				this.#jobs.get(String(request.read))?.abort();
 				this.#answer(request, async () => ({}));
+				return true;
+			case "picture":
+				this.#answer(request, async () =>
+					pictureAt(await resolvePath(request.path, request.base), Number(request.most) || 0),
+				);
 				return true;
 			case "stat":
 				this.#answer(request, () => this.#stat(request));

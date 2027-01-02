@@ -8246,6 +8246,10 @@
 			"properties": {
 				"entryId": {
 					"type": "string"
+				},
+				"pictures": {
+					"type": "integer",
+					"description": "Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes."
 				}
 			},
 			"required": [

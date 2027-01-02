@@ -8,7 +8,9 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { MESH_ENDED_AGENTS, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
 import type { LinkListener, SessionLink, Told } from "./link";
+import { withPictures } from "./picture";
 import { Transcript, type TranscriptPage } from "./transcript";
+import { isCount } from "./view";
 
 type Json = Record<string, unknown>;
 
@@ -402,8 +404,9 @@ export class OpenSession {
 		}
 	}
 
-	#respondWhole(frame: Json, id: string, entry: Json | undefined): true {
-		if (entry) this.#respond(frame, { entry });
+	async #respondWhole(frame: Json, id: string, entry: Json | undefined): Promise<true> {
+		if (entry)
+			this.#respond(frame, { entry: isCount(frame.pictures) ? await withPictures(entry, frame.pictures) : entry });
 		else this.#respond(frame, undefined, `No entry ${id} in this conversation`);
 		return true;
 	}

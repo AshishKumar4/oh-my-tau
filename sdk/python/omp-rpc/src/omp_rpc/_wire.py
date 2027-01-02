@@ -4631,10 +4631,12 @@ class WireClient:
             params["to"] = to
         return parse_history_page(self._command("get_history_page", params), "get_history_page")
 
-    def get_entry(self, entry_id: str) -> JsonObject:
+    def get_entry(self, entry_id: str, *, pictures: int | None = None) -> JsonObject:
         """One whole entry."""
         params: dict[str, object] = {}
         params["entryId"] = entry_id
+        if pictures is not None:
+            params["pictures"] = pictures
         return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
 
     def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None, tallies: bool | None = None) -> FollowSnapshot:

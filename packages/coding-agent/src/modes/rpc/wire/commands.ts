@@ -240,7 +240,13 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_entry",
 		doc: "One whole entry.",
-		params: { entryId: "string" },
+		params: {
+			entryId: "string",
+			"pictures?": doc(
+				"number.integer",
+				"Through `omp remote` with the feature `pictures`: its pictures as WebP, the longer side at most this many pixels, in place of their own bytes.",
+			),
+		},
 		result: "EntryResult",
 		unwrap: "entry",
 	},
