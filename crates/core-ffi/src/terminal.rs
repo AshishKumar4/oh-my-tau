@@ -1,5 +1,6 @@
 //! Terminals as the apps show them: where tmux lays out the panes of a window.
 
+use omoi_core::echo::{Echo, Seen};
 use omoi_core::layout::{self, Side};
 
 /// Where tmux puts each pane of a window, in cells.
@@ -276,4 +277,93 @@ impl PrefixLatch {
 	fn latch(&self) -> std::sync::MutexGuard<'_, Latch> {
 		self.0.lock().expect("a latch no call panicked in")
 	}
+}
+
+/// The cursor as the computer told it last, on line `line`, and what each column shows of the line of the guesses
+/// ([`TypedAhead::line`]), else of the cursor's.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SeenLine {
+	pub line: i64,
+	pub column: u32,
+	pub is_visible: bool,
+	pub columns: u32,
+	/// A cell the program conceals has U+FFFC here, never its text.
+	pub cells: Vec<String>,
+}
+
+/// What shows before the computer said so: `text` from `column` of `line` on, and the cursor in that line.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AheadText {
+	pub line: i64,
+	pub column: u32,
+	pub text: String,
+	pub cursor: u32,
+}
+
+/// What the user types in one screen, shown before the computer's answer has it. It keeps no clock: each call comes with
+/// the time in ms, of a clock that never goes back.
+#[derive(uniffi::Object)]
+pub struct TypedAhead(Mutex<Echo>);
+
+#[uniffi::export]
+impl TypedAhead {
+	#[uniffi::constructor]
+	pub fn new() -> Arc<Self> {
+		Arc::new(Self(Mutex::new(Echo::default())))
+	}
+
+	/// The line of what shows ahead; none while nothing is guessed.
+	pub fn line(&self) -> Option<i64> {
+		self.echo().line()
+	}
+
+	pub fn typed(&self, text: String, seen: SeenLine, now_ms: u64) {
+		self.echo().typed(&text, seen.seen(), now_ms);
+	}
+
+	/// The key that takes back the letter before the cursor.
+	pub fn erased(&self, seen: SeenLine, now_ms: u64) {
+		self.echo().erased(seen.seen(), now_ms);
+	}
+
+	/// Anything else that went to the program.
+	pub fn other(&self, now_ms: u64) {
+		self.echo().other(now_ms);
+	}
+
+	/// The computer told of the screen.
+	pub fn stepped(&self, seen: SeenLine, now_ms: u64) {
+		self.echo().stepped(seen.seen(), now_ms);
+	}
+
+	/// To be asked every now and then while [`TypedAhead::line`] is one: what the screen never told of ends.
+	pub fn expire(&self, now_ms: u64) {
+		self.echo().expire(now_ms);
+	}
+
+	pub fn ahead(&self, now_ms: u64) -> Option<AheadText> {
+		let ahead = self.echo().ahead(now_ms)?;
+		Some(AheadText { line: ahead.line, column: column(ahead.column), text: ahead.text, cursor: column(ahead.cursor) })
+	}
+
+	/// The screen is another one now, of another size or pane.
+	pub fn clear(&self) {
+		self.echo().clear();
+	}
+}
+
+impl TypedAhead {
+	fn echo(&self) -> std::sync::MutexGuard<'_, Echo> {
+		self.0.lock().expect("an echo no call panicked in")
+	}
+}
+
+impl SeenLine {
+	fn seen(&self) -> Seen<'_> {
+		Seen { line: self.line, column: self.column as usize, is_visible: self.is_visible, columns: self.columns as usize, cells: &self.cells }
+	}
+}
+
+fn column(column: usize) -> u32 {
+	u32::try_from(column).expect("a screen of fewer columns than u32 holds")
 }

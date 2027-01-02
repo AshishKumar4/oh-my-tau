@@ -8,12 +8,14 @@
  */
 import * as os from "node:os";
 import * as path from "node:path";
+import { useUserEnvironment } from "@oh-my-pi/agents/environment";
 import { type IpcConnection, IpcConnection as Ipc, ipcEndpoint, IpcServer } from "@oh-my-pi/pi-natives";
 import { getBaseConfigRoot, isRecord, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { leaveDaemonAsIs } from "../daemon/client";
 import { Gateway, type PairingOffer } from "./gateway";
 import { Hub } from "./hub";
 import { DeviceStore, loadIdentity, type RemoteDevice } from "./identity";
+import { recentWork } from "./pc";
 import { serviceUpdates } from "../update/auto";
 
 /** The systemd unit `omp remote install` writes, so that the service starts with the computer. */
@@ -51,6 +53,8 @@ export function pairLink(host: string, offer: PairOffer): string {
  */
 export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 	leaveDaemonAsIs();
+	// systemd and launchd start this with a bare PATH: the agents' programs are where the user's terminal finds them.
+	useUserEnvironment();
 	const identity = await loadIdentity();
 	const devices = new DeviceStore();
 	const hub = new Hub();
@@ -107,6 +111,8 @@ export async function serveRemote(port = REMOTE_PORT): Promise<void> {
 		throw error;
 	}
 	hub.start();
+	// Looks through the agents' folders once now: what it finds is remembered, and the first list waits for none of it.
+	recentWork().catch(error => logger.warn("omp remote: recent work", { error: String(error) }));
 	postmortem.exitCleanlyOnStopSignals();
 	// An installed release changes over to a newer one while no phone is connected, and looks for one once a day.
 	const stopUpdates = serviceUpdates(() => gateway.connected().size === 0, remoteUnitFile());

@@ -26,6 +26,7 @@ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
+import type { Pin } from "../../session/pin-board";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { AgentProgress } from "../../task/task-details";
@@ -330,6 +331,27 @@ export interface RpcFollowStatus {
 	waiting?: RpcWaitingMessage[];
 	/** `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. */
 	asking?: boolean;
+	/**
+	 * Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`,
+	 * `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
+	 */
+	can?: string[];
+	mode?: RpcAgentMode;
+	/**
+	 * From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order
+	 * pinned, as the file beside its transcript holds it; absent when nothing is.
+	 */
+	pins?: Pin[];
+	/** Of another agent's session: why its program does not run now, nor take a message; absent while it does. */
+	problem?: string;
+}
+
+/** How a session of another agent than Omoi Agent lets it work. */
+export interface RpcAgentMode {
+	/** `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user. */
+	approval: "yolo" | "ask";
+	/** The agent plans and changes nothing. */
+	plan: boolean;
 }
 
 /** The answer to a message: `agentInvoked: false` for a command done at once; `cancelled` for a numbered one not taken. */

@@ -30,7 +30,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
-import { sessionHeaderFromPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -137,6 +137,7 @@ import {
 	visitEntriesFromFile,
 } from "./session-loader";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
+import { type ColdLoad, type HistoryIndexWrite, isHistoryIndexPath, loadColdSession } from "./history-index";
 import { applyMarks, marksToCarry } from "./entry-marks";
 import {
 	computeDefaultSessionDir,
@@ -209,6 +210,31 @@ function nowIso(): string {
 	return new Date().toISOString();
 }
 
+/** A write of the history index waits until the session's first screen is up, then writes in slices. */
+const HISTORY_INDEX_WRITE_DELAY_MS = 5_000;
+
+/** The header of the session file `filePath`; undefined when it has none, or is missing and `throwIfMissing` is false. */
+async function probeSessionHeader(filePath: string, throwIfMissing: boolean): Promise<SessionHeader | undefined> {
+	try {
+		return (await readSessionHeaderPrefix(filePath))?.header;
+	} catch (error) {
+		if (!throwIfMissing && (isEnoent(error) || isEnotdir(error))) return undefined;
+		throw error;
+	}
+}
+
+/** A cold load as the load result the rest of a switch to its file reads. */
+function coldLoadResult(load: ColdLoad): SessionLoadResult {
+	return {
+		entries: [load.header, ...load.lines.map(line => line.entry)],
+		titleSlot: load.titleSlot,
+		malformedRecords: 0,
+		sourceSize: load.stat.size,
+		invalidHeader: false,
+		unterminated: false,
+	};
+}
+
 function fileSafeTimestamp(iso: string): string {
 	return iso.replace(/[:.]/g, "-");
 }
@@ -241,10 +267,12 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
 			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+			// A history index describes its own session file: no copy takes it along.
 			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				filter: source => !isHistoryIndexPath(source),
 			});
 		}
 	} catch (error) {
@@ -1303,6 +1331,8 @@ export class SessionManager {
 	 */
 	#cold: ColdHistory | undefined;
 	#coldRevision = 0;
+	/** The history index a cold load would write with the lines it walked, until it is written. */
+	#historyIndexWrite: HistoryIndexWrite | undefined;
 	/** The last entry of the active branch its reader keeps itself ({@link setReaderHeldThrough}). */
 	#readerHeldThrough: string | undefined;
 	/**
@@ -1519,14 +1549,17 @@ export class SessionManager {
 	 * parents are entries both writers loaded), the active leaf stays this
 	 * session's, and the retried rewrite republishes them with the rest.
 	 */
-	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
+	#adoptForeignEntries(foreign: SessionEntry[], diskSize: number): void {
 		const leaf = this.#index.leafId();
 		let adopted = 0;
+		// As a load reads them: usage repaired, and the marks they carry put on the entries they name.
+		normalizeLoadedUsage(foreign);
 		for (const entry of foreign) {
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
 			this.#entries.push(entry);
 			this.#index.insert(entry);
+			for (const marked of applyMarks(entry, id => this.#index.get(id))) this.noteMemoryOnlyChange(marked);
 			adopted++;
 		}
 		this.#index.setLeaf(leaf);
@@ -1894,6 +1927,16 @@ export class SessionManager {
 		this.#coolHistory();
 	}
 
+	/**
+	 * Write now the history index the load of this session's file left to write (`history-index.ts`), which it
+	 * otherwise writes once the session is up.
+	 */
+	async writeHistoryIndex(): Promise<void> {
+		const write = this.#historyIndexWrite;
+		this.#historyIndexWrite = undefined;
+		await write?.write();
+	}
+
 	/** The last entry of the active branch its reader keeps itself ({@link setReaderHeldThrough}). */
 	get readerHeldThrough(): string | undefined {
 		return this.#readerHeldThrough;
@@ -1961,6 +2004,18 @@ export class SessionManager {
 	}
 
 	/**
+	 * What of the active branch the model reads: from where its context starts (the latest compaction keeps it, after
+	 * the latest `/clear`), past what its reader holds.
+	 */
+	#hotHistory(): Set<SessionEntry> {
+		const branch = this.#index.branchView();
+		let start = this.#contextStart(branch);
+		const held = this.#readerHeldThrough;
+		if (held !== undefined) start = Math.max(start, branch.findLastIndex(entry => entry.id === held) + 1);
+		return new Set(branch.slice(start));
+	}
+
+	/**
 	 * Leave the payloads of history the model no longer reads on disk: everything before the active branch's
 	 * latest compaction (from its first kept entry on, the branch stays in memory), what its reader holds itself
 	 * ({@link setReaderHeldThrough}), and every other branch. Checkpoint and rewind entries stay warm: session setup
@@ -1969,16 +2024,14 @@ export class SessionManager {
 	#coolHistory(): void {
 		const cold = this.#cold;
 		if (!cold || this.#released || this.#rewriteRequired || this.#coldRevision !== this.#bodyRevision) return;
-		const branch = this.#index.branchView();
-		let start = this.#compactionStart(branch);
+		const hot = this.#hotHistory();
 		const held = this.#readerHeldThrough;
-		if (held !== undefined) start = Math.max(start, branch.findLastIndex(entry => entry.id === held) + 1);
-		const hot = new Set(branch.slice(start));
 		// A converted copy kept for the next request would hold the payload that just went to disk. What a read
 		// warmed goes back to disk only under a reader that holds it: any other lane keeps it as it always did.
 		cold.cool(
 			this.#entries,
 			entry => hot.has(entry) || holdsCheckpointState(entry),
+			entry => this.#serializedLine(entry).slice(0, -1),
 			entry => {
 				if (entry.type === "message") forgetConversion(entry.message);
 			},
@@ -2980,7 +3033,15 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		const resolvedSessionFile = path.resolve(sessionFile);
-		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
+		// A long session file loads as its history's skeletons, the payloads left on disk (`history-index.ts`).
+		const coldLoad =
+			loadedSession || !(this.#storage instanceof FileSessionStorage)
+				? undefined
+				: await loadColdSession(resolvedSessionFile);
+		const loaded =
+			(coldLoad && coldLoadResult(coldLoad)) ??
+			loadedSession ??
+			(await loadSessionFile(resolvedSessionFile, this.#storage, { throwIfMissing: options?.throwIfMissing }));
 		const sourceSize =
 			loaded.sourceSize !== undefined
 				? loaded.sourceSize
@@ -3014,7 +3075,16 @@ export class SessionManager {
 		}
 
 		const migrated = migrateToCurrentVersion(fileEntries);
+		// A skeleton holds each payload left on disk as null: nothing there to resolve, and nothing read back.
 		await resolveBlobRefsInEntries(fileEntries, this.#blobs);
+		if (coldLoad)
+			this.#cold = ColdHistory.fromSkeletons(
+				resolvedSessionFile,
+				coldLoad.fd,
+				coldLoad.stat.size,
+				coldLoad.lines,
+				this.#blobs,
+			);
 		// loadEntriesFromFile guarantees entries[0] is a valid session header.
 		const header = fileEntries[0] as SessionHeader;
 
@@ -3055,6 +3125,16 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+		if (coldLoad) {
+			// Payloads are read when asked for: what the model reads, once its reader's range is known.
+			this.#coldRevision = this.#bodyRevision;
+			this.#cold?.holdLoaded(this.#hotHistory(), this.#entries);
+			this.#coolHistory();
+			const { indexWrite } = coldLoad;
+			this.#historyIndexWrite = indexWrite;
+			if (indexWrite) setTimeout(() => void this.writeHistoryIndex(), HISTORY_INDEX_WRITE_DELAY_MS).unref();
+			return;
+		}
 		// A load that changed what it read leaves cold history for the rewrite that saves the change.
 		if (!this.#rewriteRequired) this.#adoptPublishedFile(resolvedSessionFile, this.#bodyRevision);
 	}
@@ -5324,8 +5404,14 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
-		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		// A file on disk is probed by its header alone: the load proper reads it once, after the probe.
+		const probed =
+			storage instanceof FileSessionStorage
+				? undefined
+				: await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
+		const header = probed
+			? (probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined)
+			: await probeSessionHeader(filePath, options?.throwIfMissing === true);
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
 		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
@@ -5343,13 +5429,12 @@ export class SessionManager {
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
-		// yields, so re-read after it and adopt only the fresh snapshot. A
+		// yields, so the file is read after it and only that snapshot adopted. A
 		// transcript deleted, truncated, or replaced mid-probe then fails
 		// closed here (ENOENT / holds-no-entries, without minting) instead of
-		// reviving stale history. Other callers keep the single probe read.
-		const loaded = options?.throwIfMissing
-			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
-			: probed;
+		// reviving stale history. Other callers of a store that is no file keep
+		// the single probe read.
+		const loaded = options?.throwIfMissing ? undefined : probed;
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },

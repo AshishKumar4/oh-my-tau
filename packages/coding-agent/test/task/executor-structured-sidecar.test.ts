@@ -11,6 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { PinBoard } from "@oh-my-pi/pi-coding-agent/session/pin-board";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
 	childSessionDefaults,
@@ -19,6 +20,7 @@ import {
 	sessionEvents,
 	yieldEnd,
 } from "../helpers/Ucodingagen10";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 
 const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] };
 
@@ -105,6 +107,26 @@ describe("structured output sidecar lifecycle", () => {
 
 		expect(result.structuredOutput?.data).toEqual({ ok: true });
 		await expect(fs.stat(sidecarPath)).rejects.toThrow();
+	});
+
+	it("leaves what the user pinned alone, whatever a finished subagent is named", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-sidecar-test-"));
+		artifactsDir = dir;
+		// A session's folder is its transcript's name without the extension.
+		const board = new PinBoard(path.join(dir, "session.jsonl"));
+		const folder = path.join(dir, "session");
+		const pins = [{ text: "TARGET: the whole report", at: 1 }];
+		board.change(() => pins);
+		const names = new AgentOutputManager(() => folder);
+		for (const requested of ["pins", "Pins", ".pins", ".pins.json", "pins.json"]) {
+			const id = await names.allocate(requested);
+			// Its structured result is written beside its output, and removed again by a later turn without one.
+			expect((await runSubprocess(yieldPayload(id, folder, { ok: true }))).exitCode).toBe(0);
+			expect((await fs.readdir(folder)).includes(`${id}.json`)).toBe(true);
+			expect(new PinBoard(path.join(dir, "session.jsonl")).pins).toEqual(pins);
+			await runSubprocess({ ...yieldPayload(id, folder, undefined), outputSchema: undefined });
+			expect(new PinBoard(path.join(dir, "session.jsonl")).pins).toEqual(pins);
+		}
 	});
 
 	it("persists the sidecar for a schema-invalid yield that still carries parsed data", async () => {

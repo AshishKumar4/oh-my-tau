@@ -52,6 +52,10 @@ export const remoteHelp = {
 	description: "Let a paired phone, or a client on this computer or over SSH, follow and control this PC's sessions",
 } satisfies CommandMetadata;
 
+export const agentSessionHelp = {
+	description: "Run a session of another coding agent (Codex, Claude Code, agy, pi) for the apps and Home",
+} satisfies CommandMetadata;
+
 export const clipHelp = {
 	description: "Upload a /record recording to live.omp.sh as a public clip and print its URL",
 } satisfies CommandMetadata;

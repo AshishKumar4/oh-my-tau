@@ -841,6 +841,14 @@ export interface FollowGoal {
 	status: GoalStatus;
 }
 
+/** A text the user pinned for the session (`/keep`). */
+export interface FollowPin {
+	/** Word for word, as pinned. */
+	text: string;
+	/** When it was pinned, epoch ms. */
+	at: number;
+}
+
 /** A message the session took and that is not in the conversation yet. */
 export interface FollowTaken {
 	submission: string;
@@ -855,6 +863,14 @@ export interface FollowWaiting {
 	kind: "steering" | "followUp";
 	/** The client's number of it; absent for one typed in the terminal or sent without one. */
 	submission?: string;
+}
+
+/** How a session of another agent than Omoi Agent lets it work. */
+export interface AgentMode {
+	/** `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user. */
+	approval: "yolo" | "ask";
+	/** The agent plans and changes nothing. */
+	plan: boolean;
 }
 
 /** What a phone shows of a session around its transcript; a field without a value is absent. */
@@ -894,6 +910,13 @@ export interface FollowStatus {
 	taken?: FollowTaken[];
 	/** From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers. */
 	asking?: boolean;
+	/** Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none. */
+	can?: string[];
+	mode?: AgentMode;
+	/** From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of. */
+	pins?: FollowPin[];
+	/** Of another agent's session: why its program does not run now, nor take a message; absent while it does. */
+	problem?: string;
 }
 
 /** Where a followed session stands: all a client needs to draw it. */

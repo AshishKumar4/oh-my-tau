@@ -19,8 +19,13 @@ export const CHANGE_JOURNAL_FILE = `${CHANGE_JOURNAL_STEM}.jsonl`;
 export const MCP_MEDIA_DIR = "mcp";
 /** The folder of URL bodies saved for tools that need a file; owned by `tools/fetch.ts`. */
 export const URL_SEARCH_DIR = "url-search";
+/**
+ * The file of what the user pinned; owned by `session/pin-board.ts`. A finished subagent writes or removes `<id>.json`
+ * here, and no id begins with a dot: not one handed out before this entry existed either, so none is reserved.
+ */
+export const PINS_FILE = ".pins.json";
 
-/** The id stem of each entry above: an id equal to one, in any letter case, would write into or take that entry. */
+/** The id stem of each entry above that an id could be: an id equal to one, in any letter case, would write into or take that entry. */
 export const RESERVED_AGENT_IDS: readonly string[] = [
 	LOCAL_ROOT_DIR,
 	BTW_HISTORY_DIR,

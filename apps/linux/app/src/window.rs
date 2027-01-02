@@ -56,6 +56,7 @@ pub const KEYS: &[(&str, &[&str])] = &[
 	("win.focus-down", &["<Control><Alt>Down"]),
 	("win.only", &["<Control><Shift>Return"]),
 	("win.close-part", &["<Control><Shift>w"]),
+	("win.files", &["<Control><Shift>o"]),
 	("app.preferences", &["<Control>comma"]),
 	("app.shortcuts", &["<Control>question"]),
 	("app.quit", &["<Control>q"]),
@@ -270,6 +271,10 @@ impl Window {
 			.collect();
 		for gone in old.iter().filter(|known| !next.iter().any(|kept| Rc::ptr_eq(kept, known))) {
 			self.deck.forget(gone);
+			// Taken away, not only changed: what was kept of its files goes too.
+			if !configs.iter().any(|config| config.id == gone.config.id) {
+				crate::kept::Kept::remove(&gone.config.id);
+			}
 		}
 		*self.computers.borrow_mut() = next.clone();
 		self.sidebar.set_computers(&next);
@@ -435,6 +440,21 @@ impl Window {
 					self.deck.switch();
 				}
 			}
+			Act::Fork => {
+				let Some(session) = entry.row.session.clone() else { return };
+				let (weak, computer) = (Rc::downgrade(self), entry.computer.clone());
+				let (part, showed) = (Rc::downgrade(&self.deck.focused()), self.deck.focused().key());
+				glib::spawn_future_local(async move {
+					let forked = computer.fork(&session).await;
+					let (Some(window), Some(part)) = (weak.upgrade(), part.upgrade()) else { return };
+					match forked {
+						Ok(Some(started)) => window.open_started(computer, started.pid, &part, showed),
+						// It goes on with the copy where it is.
+						Ok(None) => {}
+						Err(failure) => window.toast(&failure.to_string()),
+					}
+				});
+			}
 			Act::Stop => {
 				let Some(session) = &entry.row.session else { return };
 				let (weak, computer, pid) = (Rc::downgrade(self), entry.computer.clone(), session.pid);
@@ -504,8 +524,8 @@ impl Window {
 	}
 
 	fn start_session(self: &Rc<Self>, part: &Rc<Part>, showed: Option<String>, start: new::Start) {
-		let new::Start { computer, cwd, session_id, .. } = start;
-		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id });
+		let new::Start { computer, cwd, session_id, agent, .. } = start;
+		let call = computer.ask::<omoi_core::hub::Started>(&omoi_core::hub::Request::Start { cwd, session_id, agent, fork: None });
 		let (weak, part) = (Rc::downgrade(self), Rc::downgrade(part));
 		glib::spawn_future_local(async move {
 			let started = call.await;
@@ -596,7 +616,9 @@ impl Window {
 			if window.starts.get() != this || part.key() != showed || std::time::Instant::now() > until {
 				return ControlFlow::Break;
 			}
-			match window.sidebar.entries().into_iter().find(|entry| entry.key() == key) {
+			// Listed a moment before it takes messages: opened then, the keys would go elsewhere.
+			let started = window.sidebar.entries().into_iter().find(|entry| entry.key() == key);
+			match started.filter(|entry| entry.row.session.as_ref().is_some_and(|session| session.controllable)) {
 				Some(entry) => {
 					window.deck.open_in(&part, &entry);
 					ControlFlow::Break
@@ -687,6 +709,7 @@ impl Window {
 			("only", Box::new(|window: &Rc<Window>| window.deck.toggle_zoom())),
 			("close-part", Box::new(|window: &Rc<Window>| window.deck.close_focused())),
 			("sidebar", Box::new(|window: &Rc<Window>| window.toggle_sidebar())),
+			("files", Box::new(|window: &Rc<Window>| window.deck.open_folder_of(&window.deck.focused()))),
 		];
 		for (name, run) in actions {
 			let action = gio::SimpleAction::new(name, None);
@@ -788,6 +811,7 @@ pub fn shortcuts_dialog() -> adw::ShortcutsDialog {
 				("Close the part", "<Control><Shift>w"),
 				("Sidebar or tiles", "<Control>b"),
 				("Conversation or terminal", "<Control><Shift>j"),
+				("Files of the session's folder", "<Control><Shift>o"),
 			],
 		),
 		(

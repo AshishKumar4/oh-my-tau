@@ -171,6 +171,13 @@ async function write(clock, chats, text, { isItem = false, pace = 46 } = {}) {
 const HUES = { amber: "#e59a3c", green: "#2fc48d", violet: "#a878f0", blue: "#4a9df0", red: "#ef6a74", teal: "#22b8b5", gold: "#c8a83a" };
 const GROUPS = [["needs", "Needs you"], ["replied", "Replied"], ["working", "Working"], ["ready", "Ready"], ["terminals", "Terminals"]];
 
+/** The sign of each agent beside Omoi Agent, as the apps show it. */
+const AGENTS = { codex: ["Codex", "❯", "green"], claude: ["Claude Code", "✳\ufe0e", "amber"], agy: ["agy", "↑", "blue"], pi: ["pi", "π", "violet"], omp: ["Oh My Pi", "Ω", "teal"] };
+const signOf = agent => {
+	const [, sign, hue] = AGENTS[agent];
+	return `<i class="by" style="color:${HUES[hue]}">${sign}</i>`;
+};
+
 const sessions = () => [
 	{ id: "checkout", tile: "💳", hue: "amber", group: "needs", line: "Which orders should the migration cover?", age: "2m" },
 	{ id: "storefront", tile: "🧾", hue: "gold", group: "replied", line: "Done. 14 files changed, every test passes", age: "18m" },
@@ -232,7 +239,7 @@ class List {
 		const tile = this.isTerminal || isTerminal ? `<span class="tile letter">${letter}</span>` : `<span class="tile">${item.tile}</span>`;
 		const sign = group === "needs" ? " ?" : group === "working" ? (this.isTerminal ? ' <span class="sp"></span>' : '<i class="at"></i>') : group === "replied" ? (this.isTerminal ? ' <span class="t-b">●</span>' : '<i class="at still"></i>') : "";
 		const beside = this.isTerminal && isTerminal ? ` <small>${item.line}</small>` : "";
-		row.innerHTML = `${tile}<b>${id}${sign}${beside}</b><time>${item.age}</time><p>${item.line}</p>`;
+		row.innerHTML = `${tile}<b>${id}${item.agent ? signOf(item.agent) : ""}${sign}${beside}</b><time>${item.age}</time><p>${item.line}</p>`;
 		return row;
 	}
 }
@@ -281,7 +288,7 @@ class Mac {
 		element.append(
 			make(`<div class="chat"></div>`),
 			make(`<div class="pills"></div>`),
-			make(`<div class="field"><span class="go">›</span><span class="put">Message ${id}</span>${icon("mic")}${icon("clip")}<span class="with">Opus 5.6</span></div>`),
+			make(`<div class="field"><span class="go">›</span><span class="put">Message ${id}</span>${icon("mic")}${icon("clip")}<span class="with">${item.model ?? "Opus 5.6"}</span></div>`),
 		);
 		return { element, chat: new Chat($(".chat", element)), pills: $(".pills", element), field: $(".field", element), put: $(".put", element) };
 	}
@@ -460,6 +467,33 @@ const TOUR = [
 		}
 		await clock.wait(900);
 	}],
+	["Files", "A file the agent names opens beside the conversation: a PDF, code, a table or a picture. The folder it is in is one click further.", async (clock, mac) => {
+		mac.reset();
+		earlier(mac.chat);
+		mac.pills({ edits: false });
+		await clock.wait(500);
+		await mac.send(clock, "Write the numbers up as a PDF.");
+		const step = mac.chat.step("file", "Writing timings.pdf");
+		await clock.wait(1100);
+		step.done("", "Wrote timings.pdf");
+		const { element: said } = mac.chat.said("Done: `timings.pdf` has every suite, before and after.");
+		const name = $("code", said);
+		name.classList.add("link");
+		await clock.wait(900);
+		await mac.click(clock, name);
+		mac.parts.classList.add("many");
+		const head = (file, icons) => `<div class="cap"><span class="tile" style="--hue:${HUES.red}">${file[0].toUpperCase()}</span><b>${file}</b>${icon("x")}</div><div class="path"><span>~/media/</span><b>${icons}</b></div>`;
+		const part = make(`<div class="part"></div>`);
+		mac.parts.append(part);
+		const suites = [["Suite", "Before", "After"], ["media", "9:02", "1:51"], ["upload", "4:00", "0:50"], ["leak", "0:40", "0:40"]];
+		const show = html => ((part.innerHTML = html), part.lastElementChild.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: still ? 0 : 260 }));
+		show(`${head("timings.pdf", "timings.pdf")}<div class="desk-of"><div class="paper"><b>Faster media tests</b><p>Every test file started its own worker pool.<br>One shared pool does the same work.</p><table>${suites.map(row => `<tr>${row.map(cell => `<td>${cell}</td>`).join("")}</tr>`).join("")}</table></div><div class="paper"><b>What is left</b><p>The upload suite still starts a browser for each file.</p></div></div>`);
+		await clock.wait(3000);
+		await mac.click(clock, $(".path span", part));
+		const files = [["docs", ""], ["packages", ""], ["pool.ts", "702 bytes"], ["README.md", "3.9 KB"], ["timings.csv", "96 bytes"], ["timings.pdf", "18 KB"]];
+		show(`${head("media", "")}<div class="folder">${files.map(([file, size]) => `<div class="${size ? "" : "dir"} ${file === "timings.pdf" ? "on" : ""}">${icon(size ? "file" : "folder")}<span>${file}</span><em>${size}</em></div>`).join("")}</div>`);
+		await clock.wait(3200);
+	}],
 	["Agents", "What the subagents do, the to-dos and what the session has cost so far, beside the conversation.", async (clock, mac) => {
 		mac.reset();
 		earlier(mac.chat);
@@ -602,6 +636,90 @@ const TOUR = [
 		await clock.wait(2800);
 	}],
 ];
+
+/** One window, three agents: Codex is started, Claude Code is answered, and what agy changed is opened. */
+const withAgents = root => {
+	const mac = new Mac(root);
+	const says = $("#agents-says");
+	const show = (id, about) => {
+		const item = mac.list.items.find(item => item.id === id);
+		mac.list.open(id);
+		mac.title(id, about);
+		mac.parts.replaceChildren();
+		mac.part = mac.addPart(id, item, mac.parts);
+		return mac.part.chat;
+	};
+	return async clock => {
+		mac.reset([
+			{ id: "media", tile: "🏎️", hue: "green", group: "ready", line: "The suite takes 1 minute 54 now", age: "9m" },
+			{ id: "checkout", tile: "💳", hue: "amber", group: "ready", line: "Plan the order migration", age: "26m", agent: "claude", model: "Opus 5.6" },
+			{ id: "trains", tile: "🚄", hue: "blue", group: "working", line: "Editing fares.ts", age: "3m", agent: "agy", model: "Gemini 3.5 Pro" },
+			{ id: "budget", tile: "💶", hue: "teal", group: "ready", line: "Move the trip sheet to euros", age: "2h", agent: "pi" },
+		]);
+		earlier(mac.chat);
+		says.textContent = "New: choose an agent and a folder.";
+		await clock.wait(900);
+		await mac.click(clock, $(".new", root), 0.3);
+		const panel = mac.pop(`<div class="pop start"><div class="whom"><span class="on">Omoi Agent</span>${Object.keys(AGENTS).map(id => `<span data-agent="${id}">${signOf(id)}${AGENTS[id][0]}</span>`).join("")}</div>
+			<div class="tiles">${[["🏎️", "media", "green"], ["🧾", "storefront", "gold"], ["🧊", "mist", "violet"]].map(([tile, name, hue], at) => `<div data-name="${name}"><span class="tile" style="--hue:${HUES[hue]}">${tile}</span>${name}<kbd>⌘${at + 1}</kbd></div>`).join("")}</div></div>`);
+		await clock.wait(700);
+		const codex = $("[data-agent=codex]", panel);
+		await mac.click(clock, codex);
+		$(".on", panel).classList.remove("on");
+		codex.classList.add("on");
+		await clock.wait(450);
+		const shop = $("[data-name=storefront]", panel);
+		await mac.point(clock, shop);
+		shop.classList.add("hot");
+		await mac.click(clock, shop);
+		await mac.shut(clock, panel);
+		mac.list.set("storefront", { tile: "🧾", hue: "gold", group: "ready", line: "~/storefront", age: "now", agent: "codex", model: "GPT-6.1 Sol" });
+		const chat = show("storefront", "2%");
+		says.textContent = "Codex works in the folder. Its commands, edits and words come as they always do in Omoi.";
+		await clock.wait(500);
+		await mac.send(clock, "The cart total is wrong when two coupons apply. Fix it.");
+		mac.list.set("storefront", { group: "working", line: "Reading cart.ts" });
+		const read = chat.step("file", "Reading cart.ts");
+		await clock.wait(1000);
+		read.done("", "Read cart.ts");
+		const edit = chat.step("pen", "Editing cart.ts");
+		await clock.wait(900);
+		edit.done(`<span class="plus">+4</span><span class="minus">−2</span>`, "Edited cart.ts");
+		await write(clock, [chat], "The second coupon was taken off the full price, not off what the first one left. Both orders give **the same total** now.");
+		mac.list.set("storefront", { group: "ready", line: "Both orders give the same total now" });
+		await clock.wait(500);
+		mac.list.set("checkout", { group: "needs", line: "Which orders should the migration cover?", age: "now" });
+		says.textContent = "Claude Code asks. You answer with a click, or on the iPhone.";
+		await clock.wait(900);
+		await mac.click(clock, mac.list.row("checkout"), 0.35);
+		const plan = show("checkout", "23% · $0.84");
+		plan.mine("Plan the order migration. Ask me what you cannot know.");
+		plan.step("file", "Read 9 files", false).done();
+		const asks = plan.ask("Which orders should the migration cover?", [["Only open orders", "312 rows, done in a minute"], ["Every order", "1.4 million rows, runs over night"]]);
+		await clock.wait(1000);
+		await mac.click(clock, asks.options[0], 0.3);
+		asks.answer(0);
+		mac.list.set("checkout", { group: "working", line: "Writing the migration" });
+		await write(clock, [plan], "Open orders only. I am writing the migration, and a check that compares the counts.");
+		await clock.wait(900);
+		mac.list.set("trains", { group: "replied", line: "Fares are cached for an hour", age: "now" });
+		says.textContent = "agy is done. What it changed opens with a click.";
+		await clock.wait(700);
+		await mac.click(clock, mac.list.row("trains"), 0.35);
+		mac.list.set("trains", { group: "ready" });
+		const fares = show("trains", "11%");
+		fares.mine("Do not ask the fare service twice for the same trip.");
+		const changed = fares.step("pen", "Edited fares.ts", false);
+		changed.done(`<span class="plus">+1</span><span class="minus">−1</span>`);
+		const inside = fares.add(`<div class="folded"><div><div class="diff"><div class="file">src/fares.ts</div><div class="del">-  return fetchFare(trip);</div><div class="add">+  return fareCache.get(trip, () => fetchFare(trip));</div><div>   }</div></div></div></div>`);
+		fares.said("Fares are cached for an hour. The same trip is asked for **once**.");
+		await clock.wait(800);
+		await mac.click(clock, changed.element, 0.12);
+		changed.element.classList.add("unfolded");
+		inside.classList.add("open");
+		await clock.wait(3200);
+	};
+};
 
 /** The window goes through its chapters by itself; a click on one begins there. */
 function tour(root, buttons) {
@@ -1176,6 +1294,7 @@ const stage = $("#stage");
 play(stage, together(stage));
 play($("#home"), atHome($("[data-term=home]")));
 tour($("[data-mac=tour]"), $("#chapters"));
+play($("[data-mac=agents]"), withAgents($("[data-mac=agents]")));
 for (const [name, scene] of Object.entries({ ask: answering, say: dictating, type: typing, usage: looking })) {
 	const root = $(`[data-phone=${name}]`);
 	play(root, scene(root));

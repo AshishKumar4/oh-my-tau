@@ -1146,7 +1146,7 @@ Pi-family adapter must dialect around.
 
 `status.cacheHitPercent` is the share of the session's prompt tokens read from the cache, in percent to two places, as the status line's `cache_hit` shows it; absent until one was read.
 
-`reply` is there while a reply is being written: the `live` frames that told of it so far. A long one has only its last 40 blocks.
+`reply` is there while a reply is being written: the `live` frames that told of it so far. Of a long one, the last 40 blocks are whole; before them, all its text is there, and a thought or a call only as one, without its words or its code.
 
 After a lost connection, pass the `id` of the last entry the client has as `after`. `limit` is the most entries in one answer (default 16). If the client missed no more than that, `entries` holds only what is newer and `reset` is false. Otherwise the client replaces its entries.
 

@@ -3844,6 +3844,24 @@
 				"status"
 			]
 		},
+		"FollowPin": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string",
+					"description": "Word for word, as pinned."
+				},
+				"at": {
+					"type": "number",
+					"description": "When it was pinned, epoch ms."
+				}
+			},
+			"required": [
+				"text",
+				"at"
+			],
+			"description": "A text the user pinned for the session (`/keep`)."
+		},
 		"FollowTaken": {
 			"type": "object",
 			"properties": {
@@ -3885,6 +3903,28 @@
 				"kind"
 			],
 			"description": "A message waiting for the agent."
+		},
+		"AgentMode": {
+			"type": "object",
+			"properties": {
+				"approval": {
+					"enum": [
+						"yolo",
+						"ask"
+					],
+					"type": "string",
+					"description": "`yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user."
+				},
+				"plan": {
+					"type": "boolean",
+					"description": "The agent plans and changes nothing."
+				}
+			},
+			"required": [
+				"approval",
+				"plan"
+			],
+			"description": "How a session of another agent than Omoi Agent lets it work."
 		},
 		"FollowStatus": {
 			"type": "object",
@@ -3997,6 +4037,27 @@
 				"asking": {
 					"type": "boolean",
 					"description": "From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers."
+				},
+				"can": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"description": "Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none."
+				},
+				"mode": {
+					"$ref": "#/$defs/AgentMode"
+				},
+				"pins": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FollowPin"
+					},
+					"description": "From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of."
+				},
+				"problem": {
+					"type": "string",
+					"description": "Of another agent's session: why its program does not run now, nor take a message; absent while it does."
 				}
 			},
 			"description": "What a phone shows of a session around its transcript; a field without a value is absent."

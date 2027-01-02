@@ -7,8 +7,9 @@
  *                                                    features named there
  *   hub    {t:"sessions", sessions}                  on connect, then {t:"sessions", changed?, gone?} with what differs,
  *                                                    and {t:"sessions", theme: {dark?, light?}} with the terminal's themes
- *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
- *          {id, op:"answer", pid, response}          {id, op:"start", cwd, sessionId?}     {id, op:"end", pid}
+ *   phone  {id, op:"usage" | "recent" | "settings"}  {id, op:"agents"}               {id, op:"stats", range?: "24h" | "7d" | "30d" | "all"}
+ *          {id, op:"unpin", pid, at}                 drops what was pinned at that time for the session's agents
+ *          {id, op:"answer", pid, response}          {id, op:"start", cwd, agent? | sessionId? | fork?} {id, op:"end", pid}
  *          {id, op:"folders", path}                  the folders that continue a path typed so far, to start in
  *          {id, op:"set", setting, value | null}     {id, op:"hold", provider, credentialId, held, until?, family?}
  *                                                    {id, op:"unblock" | "use" | "signOut", provider, credentialId}
@@ -21,9 +22,12 @@
  *                                                    opens it, and sends what Google shows there with
  *          {id, op:"signInCode", signIn, code}
  *   hub    {t:"result", id, data} | {t:"result", id, error}
+ *   hub    {t:"ping", n}                             over stdio, once the client sent {op:"pong", n:0}: it answers
+ *   phone  {op:"pong", n}                            each as it reads it, and the line is shared as `outbox.ts` says
  *
  *   phone  {op:"open", pid} | {op:"close", pid}      open and close a session; its conversation is read from its
  *                                                    transcript, the rest goes over its socket
+ *   phone  {id, op:"list" | "read" | "stop" | "stat" | "watch" | "unwatch", ...}   the computer's files (`files.ts`)
  *   both   {s: pid, f: frame}                        its frames
  *   hub    {t:"closed", pid}                         it ended, or could not be opened
  */
@@ -31,9 +35,10 @@ import { createConnection, type Socket } from "node:net";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { scheduler } from "node:timers/promises";
+import { agentOffers } from "@oh-my-pi/agents/known";
 import { AGY_PROVIDER } from "@oh-my-pi/pi-ai/providers/antigravity-cli/credentials";
 import * as path from "node:path";
-import { getLogsDir, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { getInstallId, getLogsDir, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { daemonClient, openTunnel } from "../daemon/client";
 import { GLOBAL_SCOPE } from "../daemon/protocol";
@@ -44,6 +49,7 @@ import { CHANGED, ChangedError } from "../home/tmux-server";
 import { type Answer, isSamePane, type PaneRef } from "../home/workspace";
 import type { ToldEntry } from "../session/branch-file";
 import { answerToUser } from "../session/conversation";
+import { NO_PINS, type Pin, PinBoard } from "../session/pin-board";
 import { USER_TURN_CUSTOM_TYPES } from "../session/transcript/messages";
 import { askToSupervise } from "../supervisor/session-link";
 import {
@@ -73,16 +79,28 @@ import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
+import { Files } from "./files";
 import { OpenSession, runningReply } from "./open-session";
 import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
+import { agentSessionEndpoint, agentSessions, type AgentSessionState, isAgentSessionRunning } from "./agent-sessions";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
 import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
 /** What the hub can do beyond the sessions, by name; a client uses only what is named here. */
-const FEATURES: readonly string[] = ["terminals", "input-stream", "folders", "supervise", "accounts", "replies"];
+const FEATURES: readonly string[] = [
+	"terminals",
+	"input-stream",
+	"folders",
+	"supervise",
+	"accounts",
+	"replies",
+	"agents",
+	"files",
+	"pins",
+];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
 const FOLDERS_LIMIT = 200;
@@ -98,8 +116,17 @@ function isViewName(value: unknown): value is ViewName {
 }
 
 /** The first frame on every transport; `home` lets a client show paths as `~/…`, which stay absolute on the wire. */
-export function readyFrame(): { t: "ready"; name: string; v: 1; features: readonly string[]; home: string } {
-	return { t: "ready", name: pcName(), v: 1, features: FEATURES, home: os.homedir() };
+export function readyFrame(): {
+	t: "ready";
+	name: string;
+	v: 1;
+	features: readonly string[];
+	home: string;
+	machine: string;
+} {
+	// The same under every name and address the computer is reached by; the id itself is for the accounts' services.
+	const machine = new Bun.CryptoHasher("sha256").update(`omp remote ${getInstallId()}`).digest("hex").slice(0, 32);
+	return { t: "ready", name: pcName(), v: 1, features: FEATURES, home: os.homedir(), machine };
 }
 
 const CHANGE_DELAY_MS = 150;
@@ -107,6 +134,8 @@ const CHANGE_DELAY_MS = 150;
 const PEER_CHECK_MS = 1_000;
 /** A line changes with every word; a list is read more slowly than that. */
 const LINE_DELAY_MS = 1500;
+/** The frames after which a session's pins are read again: what it tells of itself, and what a command put out. */
+const PIN_NEWS = new Set(["status", "snapshot", "response", "command_output"]);
 const LINE_CHARS = 140;
 /** How much of an answer an alert can show. */
 const REPLY_CHARS = 400;
@@ -123,6 +152,8 @@ type Dialog = Extract<RpcExtensionUIRequest, { method: "select" | "editor" | "fo
 
 export interface HubSession {
 	pid: number;
+	/** The agent it runs, such as `codex`; absent for Omoi Agent. */
+	agent?: string;
 	sessionId?: string;
 	/** What the owner calls it: the name of its tmux window. */
 	name?: string;
@@ -188,9 +219,14 @@ function placeOf({ terminal, pane }: Answer): { terminal: string; pane: { id: st
  */
 export type Send = (text: string, stream: string, how?: How) => boolean;
 
-/** What a transport that orders frames is told besides them: the streams the phone follows ahead of need. */
+/**
+ * What a transport that orders frames is told besides them: the streams the phone follows ahead of need; when a
+ * stream that sends much has nothing waiting there, so that it sends the next of its pieces at the line's pace; and the
+ * pongs a client sends as frames, where the transport has no pings of its own (`outbox.ts`).
+ */
 export interface Ahead {
 	later(stream: string, later: boolean): void;
+	pong(mark: number): void;
 }
 
 const mergeSessions = mergeChanges("pid");
@@ -199,9 +235,11 @@ const mergeTerminals = mergeChanges("id");
 /** The stream a frame of the hub keeps its order within, and how it goes besides. */
 function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
 	if (typeof frame.s === "number") return { stream: `s:${frame.s}` };
+	// A list or a file goes in pieces of its own: nothing else waits behind them.
+	if (frame.t === "list" || frame.t === "read") return { stream: `f:${String(frame.id)}` };
 	// A session's end goes before anything after it: the list that follows may tell where it went on.
 	if (frame.t === "closed") return { stream: `s:${frame.pid}`, how: { barrier: true } };
-	if (frame.v !== undefined) return { stream: `v:${frame.v}` };
+	if (frame.v !== undefined) return { stream: `v:${frame.v}`, how: { urgent: true } };
 	// The whole list is the base the changes after it build on: it is never merged.
 	if (frame.t === "sessions") return { stream: "list", how: frame.sessions ? undefined : { merge: mergeSessions } };
 	// With the answers: the answer to `terminals` is the base its changes build on.
@@ -249,11 +287,16 @@ export class HubClient {
 	#closed: Promise<void> | undefined;
 	#flowing = true;
 	readonly #ahead: Ahead | undefined;
+	readonly #files: Files;
 
 	constructor(hub: Hub, send: Send, ahead?: Ahead) {
 		this.#hub = hub;
 		this.#send = send;
 		this.#ahead = ahead;
+		this.#files = new Files({
+			send: (frame, sent) => (sent ? this.step(frame, sent) : this.send(frame)),
+			flowing: () => this.#flowing,
+		});
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),
 			view => view.dropped(),
@@ -261,7 +304,7 @@ export class HubClient {
 	}
 
 	get holding(): boolean {
-		return this.#holds > 0;
+		return this.#holds > 0 || (!this.#ahead && !this.#flowing);
 	}
 
 	/** Bytes that wait to reach the panes, or to run on them. */
@@ -284,7 +327,7 @@ export class HubClient {
 				release = undefined;
 				clearTimeout(timer);
 				this.#holds--;
-				for (const each of this.#views.values()) each.drained();
+				for (const each of this.#views.values()) each.released();
 			};
 			return this.#hub.workspace.port(pane).run(command, pane, signal);
 		};
@@ -307,9 +350,12 @@ export class HubClient {
 		this.#sendText(JSON.stringify(frame), stream, how);
 	}
 
-	/** Whether the transport takes more now: it said so with its last frame, or drained since. */
-	get flowing(): boolean {
-		return this.#flowing;
+	/** A frame of a stream that sends one after the other, as a view's steps; `sent` is called once it is on its way. */
+	step(frame: Record<string, unknown>, sent: () => void): void {
+		const { stream, how } = streamOf(frame);
+		this.#sendText(JSON.stringify(frame), stream, { ...how, sent });
+		// A transport without an outbox has each frame at once, and says with it whether it takes more.
+		if (!this.#ahead) queueMicrotask(sent);
 	}
 
 	/**
@@ -364,25 +410,29 @@ export class HubClient {
 		else if (request.op === "view") this.#openView(request);
 		// At once, behind all that came before it: the client learns that its connection is read.
 		else if (request.op === "ping") this.send({ t: "result", id: request.id, data: {} });
+		else if (request.op === "pong") this.#ahead?.pong(Number(request.n));
 		else if (request.op === "lines") this.#readLines(request);
 		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid, request.later === true);
 		else if (request.op === "close") this.#closeSession(pid);
-		else void this.#hub.answer(request, this);
+		else if (!this.#files.receive(request)) void this.#hub.answer(request, this);
 	}
 
 	/** The network caught up: answer what waits, and step on. */
 	drained(): void {
 		this.#flowing = true;
 		while (this.#flowing && this.#lines.length > 0) this.#lines.shift()!();
-		for (const view of this.#views.values()) view.drained();
+		for (const view of this.#views.values()) view.released();
+		// Last: the pieces of files take what the screens and lines left.
+		this.#files.drained();
 	}
 
 	/** The client is gone; settles once the panes it looked at gave back what they changed. */
 	close(): Promise<void> {
 		this.#closed ??= (async () => {
 			this.#hub.disconnect(this);
+			this.#files.close();
 			// A Map goes on past the entries deleted as it is walked: each session closes once.
 			for (const session of this.#open.values()) session.close();
 			const views = [...this.#views.values()];
@@ -445,7 +495,12 @@ export class HubClient {
 		if (!Number.isInteger(from) || !Number.isInteger(to))
 			return this.send({ t: "result", id, error: "Name the lines" });
 		// Read when the answer goes: what the client numbers so is what the view's steps told it.
-		const answer = () => this.send({ t: "result", id, data: view.lines(Number(from), Number(to)) });
+		// In the view's stream: its steps use the styles the lines bring.
+		const answer = () => {
+			const frame = { t: "result", id, data: view.lines(Number(from), Number(to)) };
+			const { stream, how } = streamOf({ v: view.v });
+			this.#sendText(JSON.stringify(frame), stream, how);
+		};
 		if (this.#flowing && this.#lines.length === 0) answer();
 		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
 		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });
@@ -498,6 +553,7 @@ type Json = Record<string, unknown>;
  */
 export class SessionWatch implements SessionLink {
 	readonly #pid: number;
+	readonly #endpoint: string;
 	readonly #changed: (delay?: number) => void;
 	readonly #closed: (wasReady: boolean) => void;
 	#socket: Socket;
@@ -534,6 +590,9 @@ export class SessionWatch implements SessionLink {
 	#told: string | undefined;
 	/** Its last `get_status` answer: where the conversation it names keeps its transcript, and where it works. */
 	#where: Partial<Pick<RpcSessionStatus, "sessionId" | "sessionFile" | "cwd">> = {};
+	/** What the user pinned for the conversation of `#where`, beside its transcript, and the pins the phones have. */
+	#board: { file: string; board: PinBoard } | undefined;
+	#pinned: readonly Pin[] = NO_PINS;
 	/** What it told on its socket that a follow would answer: its newest entries, and the last of its branch. */
 	#branch: Pick<Told, "entries" | "hasMore" | "leaf" | "isAppended"> = {
 		entries: [],
@@ -554,11 +613,13 @@ export class SessionWatch implements SessionLink {
 	/** `readUpTo`: up to when the answers of a conversation are read. */
 	constructor(
 		pid: number,
+		endpoint: string,
 		changed: (delay?: number) => void,
 		closed: (wasReady: boolean) => void,
 		readUpTo: (sessionId: string) => Promise<number>,
 	) {
 		this.#pid = pid;
+		this.#endpoint = endpoint;
 		this.#readUpTo = readUpTo;
 		this.#changed = changed;
 		this.#closed = closed;
@@ -573,7 +634,7 @@ export class SessionWatch implements SessionLink {
 	}
 
 	#connect(): Socket {
-		const socket = createConnection(sessionEndpoint(this.#pid));
+		const socket = createConnection(this.#endpoint);
 		const attempt = { connected: Promise.withResolvers<void>(), settled: Promise.withResolvers<void>() };
 		this.#attempt = attempt;
 		const decoder = new RpcFrameDecoder();
@@ -678,6 +739,10 @@ export class SessionWatch implements SessionLink {
 	#heard(frame: Json): void {
 		const wasReady = this.#ready;
 		this.#onFrame(frame);
+		// What is pinned, whenever the session tells of itself: its status, a snapshot, where its transcript is, and
+		// what a command put out, as `/keep` and `/kept` do. One stat, and the same array while nothing changed.
+		const repinned =
+			PIN_NEWS.has(String(frame.type)) && (frame.type !== "response" || frame.id === undefined) && this.#repin();
 		// The session answered its follow: what it told is whole from here on, before anything it tells after.
 		if (!wasReady && this.#ready) {
 			const told = this.told();
@@ -688,11 +753,41 @@ export class SessionWatch implements SessionLink {
 		// watch's own questions, which have no id, are its alone.
 		if (frame.type === "response") {
 			if (frame.id !== undefined) this.#tellPhones(frame);
-			return;
+		} else if (wasReady && this.#ready && frame.type !== "ready") {
+			// Before its follow answered, a new client hears what the session does, not what changed of it.
+			this.#tellPhones(frame);
 		}
-		// Before its follow answered, a new client hears what the session does, not what changed of it.
-		if (!wasReady || !this.#ready || frame.type === "ready") return;
-		this.#tellPhones(frame);
+		// Told after the frame: a snapshot the session sent has no pins of its own.
+		if (repinned && wasReady && this.#ready) this.#tellPins();
+	}
+
+	/** Looks whether somebody else pinned or unpinned: the session tells nothing of what another service did. */
+	lookAtPins(): void {
+		if (this.#repin() && this.#ready) this.#tellPins();
+	}
+
+	#tellPins(): void {
+		this.#tellPhones({ type: "status", status: { pins: this.#status.pins ?? null } });
+	}
+
+	/** What is pinned now, in the status; true when it is another array than the phones were told. */
+	#repin(): boolean {
+		const pins = this.#board?.board.pins ?? NO_PINS;
+		if (pins === this.#pinned) return false;
+		this.#pinned = pins;
+		this.#status = { ...this.#status, pins: pins.length > 0 ? [...pins] : undefined };
+		return true;
+	}
+
+	/**
+	 * Unpins what was pinned at `at`, whoever else pins meanwhile: every agent of the session reads the board before its
+	 * next step. False while its conversation is not known.
+	 */
+	unpin(at: number): boolean {
+		if (!this.#board) return false;
+		this.#board.board.change(pins => (pins.some(pin => pin.at === at) ? pins.filter(pin => pin.at !== at) : pins));
+		this.lookAtPins();
+		return true;
 	}
 
 	#tellPhones(frame: Json): void {
@@ -842,6 +937,7 @@ export class SessionWatch implements SessionLink {
 		this.#toldLast = undefined;
 		this.#reply.reset(undefined);
 		this.#status = {};
+		this.#pinned = NO_PINS;
 		this.#said = "";
 		this.#thought = "";
 		this.#phase = undefined;
@@ -858,6 +954,8 @@ export class SessionWatch implements SessionLink {
 
 	#show(snapshot: RpcFollowSnapshot): void {
 		this.#forget();
+		// Another conversation has other pins: what its transcript is comes with the next status.
+		if (snapshot.status.sessionId !== this.#where.sessionId) this.#board = undefined;
 		this.#status = snapshot.status;
 		for (const entry of snapshot.entries) this.#entry(entry);
 		this.#branch.hasMore ||= snapshot.hasMore;
@@ -1019,6 +1117,8 @@ export class SessionWatch implements SessionLink {
 				if (frame.command === "get_status") {
 					const { sessionId, sessionFile, cwd } = frame.data as unknown as RpcSessionStatus;
 					this.#where = { sessionId, sessionFile, cwd };
+					if (sessionFile !== this.#board?.file)
+						this.#board = sessionFile ? { file: sessionFile, board: new PinBoard(sessionFile) } : undefined;
 					this.#findAnswer(sessionId, sessionFile);
 					break;
 				}
@@ -1110,6 +1210,8 @@ export class Hub {
 	#peers = new Map<number, MeshPeer>();
 	/** Running processes whose session socket lies in its folder: listed once they answer there, room or not. */
 	#sockets = new Set<number>();
+	/** The running sessions of other agents, which are in no room. */
+	#agents = new Map<number, AgentSessionState>();
 	readonly #rejoinBackoff = new RejoinBackoff();
 	readonly #read = new ReadMarks();
 	#timer: NodeJS.Timeout | undefined;
@@ -1148,7 +1250,7 @@ export class Hub {
 
 	/** Every session the room or a socket tells of, once. */
 	#pids(): Set<number> {
-		return new Set([...this.#peers.keys(), ...this.#sockets]);
+		return new Set([...this.#peers.keys(), ...this.#sockets, ...this.#agents.keys()]);
 	}
 
 	sessions(): HubSession[] {
@@ -1164,8 +1266,10 @@ export class Hub {
 			const facts = watch?.facts(working);
 			const reply = watch?.replyIn(peer.sessionId);
 			const status = dialog || (!live && facts?.asks) ? "asking" : working ? "working" : "idle";
+			const other = this.#agents.get(pid);
 			const session: HubSession = {
 				pid: peer.pid,
+				agent: other?.agent,
 				sessionId: peer.sessionId,
 				name: terminal?.name,
 				tty: terminal?.tty,
@@ -1176,13 +1280,14 @@ export class Hub {
 				dialog,
 				...facts,
 				asks: live ? undefined : facts?.asks,
+				problem: other?.problem ?? facts?.problem,
 				reply: reply && peer.sessionId && !this.#read.isRead(peer.sessionId, reply.at) ? reply : undefined,
 				since: (working && !dialog ? watch?.askedAt : watch?.lastAt) ?? peer.lastActivity ?? Date.now(),
-				runningAgents: this.#peers.has(pid)
+				runningAgents: this.#member(pid)
 					? peer.agents.filter(agent => agent.status === "running").length
 					: (facts?.agents?.length ?? 0),
 				controllable: live !== undefined,
-				supervisedBy: this.#peers.get(pid)?.supervisedBy?.supervisor,
+				supervisedBy: this.#member(pid)?.supervisedBy?.supervisor,
 			};
 			return [session];
 		});
@@ -1209,12 +1314,17 @@ export class Hub {
 			});
 	}
 
+	/** What a session tells of itself beside its socket: in the room, or as another agent's in its file. */
+	#member(pid: number): MeshPeer | undefined {
+		return this.#peers.get(pid) ?? this.#agents.get(pid);
+	}
+
 	/**
 	 * The session, as the room and its own socket tell it. What the socket says of its conversation wins: in a jam the
 	 * room may still name the one it left.
 	 */
 	peer(pid: number): MeshPeer | undefined {
-		const room = this.#peers.get(pid);
+		const room = this.#member(pid);
 		const watch = this.#watches.get(pid);
 		if (!room) return this.#sockets.has(pid) ? watch?.peer : undefined;
 		const own = watch?.liveSessionId === undefined ? undefined : watch.peer;
@@ -1241,7 +1351,7 @@ export class Hub {
 	 */
 	#conversationOf(pid: number): string | undefined {
 		const told = this.#watches.get(pid)?.toldSessionId;
-		const room = this.#peers.get(pid)?.sessionId;
+		const room = this.#member(pid)?.sessionId;
 		if (told !== undefined && room !== undefined && told !== room) return undefined;
 		return told ?? room;
 	}
@@ -1318,11 +1428,22 @@ export class Hub {
 	 * their process. A socket a process that ended left behind is not listed.
 	 */
 	#checkProcesses(): void {
+		for (const watch of this.#watches.values()) watch.lookAtPins();
 		this.#read.refresh().then(
 			isNew => {
 				if (isNew) this.#changed();
 			},
 			error => logger.warn("Could not read which answers were read", { error: String(error) }),
+		);
+		agentSessions().then(
+			states => {
+				if (this.#lifetime.signal.aborted) return;
+				const running = new Map(states.map(state => [state.pid, state]));
+				if (JSON.stringify([...running]) === JSON.stringify([...this.#agents])) return;
+				this.#agents = running;
+				this.#peersChanged();
+			},
+			error => logger.warn("Could not read the sessions of other agents", { error: String(error) }),
 		);
 		sessionEndpointPids().then(
 			pids => {
@@ -1350,7 +1471,7 @@ export class Hub {
 		for (const pid of joined) this.#watch(pid);
 		if (joined.length > 0) this.#readTerminals();
 		for (const client of this.#clients) client.peersChanged();
-		for (const peer of this.#peers.values()) this.#readIfSilent(peer);
+		for (const peer of [...this.#peers.values(), ...this.#agents.values()]) this.#readIfSilent(peer);
 		this.#changed();
 	}
 
@@ -1358,10 +1479,11 @@ export class Hub {
 		let waitsSince = Date.now();
 		const watch = new SessionWatch(
 			pid,
+			this.#agents.has(pid) ? agentSessionEndpoint(pid) : sessionEndpoint(pid),
 			delay => this.#changed(delay),
 			wasReady => {
 				if (this.#watches.get(pid) !== watch) return;
-				this.#readIfSilent(this.#peers.get(pid));
+				this.#readIfSilent(this.#member(pid));
 				// A session that restarts keeps its pid and opens its socket anew.
 				if (wasReady) waitsSince = Date.now();
 				if (Date.now() - waitsSince > SOCKET_WAIT_MS) return;
@@ -1492,6 +1614,8 @@ export class Hub {
 				if (conversation === undefined) throw new Error("Which conversation its terminal shows is not known now");
 				if (typeof request.sessionId === "string" && request.sessionId !== conversation)
 					throw new Error("Its terminal shows another conversation now");
+				const agent = this.#agents.get(pid);
+				if (agent && !isAgentSessionRunning(agent)) throw new Error("This session is not running any more");
 				// As closing its terminal does: the session saves and can be resumed.
 				process.kill(pid, "SIGTERM");
 				return {};
@@ -1519,6 +1643,12 @@ export class Hub {
 					owned: typeof supervisor === "string",
 					prior,
 				});
+				return {};
+			}
+			case "unpin": {
+				if (typeof request.at !== "number") throw new Error("Name a pin");
+				if (!this.#watches.get(Number(request.pid))?.unpin(request.at))
+					throw new Error("This session cannot be reached now");
 				return {};
 			}
 			case "answer": {
@@ -1551,12 +1681,18 @@ export class Hub {
 				return pc.statsSummary(typeof request.range === "string" ? request.range : undefined);
 			case "recent":
 				return pc.recentWork();
+			case "agents":
+				return agentOffers();
 			case "folders":
 				if (typeof request.path !== "string") throw new Error("Name a folder");
 				return { folders: (await foldersAt(request.path)).slice(0, FOLDERS_LIMIT) };
 			case "start":
 				if (typeof request.cwd !== "string") throw new Error("Choose a folder");
-				return pc.startSession(request.cwd, typeof request.sessionId === "string" ? request.sessionId : undefined);
+				return pc.startSession(request.cwd, {
+					sessionId: typeof request.sessionId === "string" ? request.sessionId : undefined,
+					agent: typeof request.agent === "string" ? request.agent : undefined,
+					fork: typeof request.fork === "string" ? request.fork : undefined,
+				});
 			case "settings":
 				return pc.listSettings();
 			case "set":

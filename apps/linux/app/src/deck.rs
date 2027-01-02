@@ -18,6 +18,7 @@ use crate::conversation::ConversationView;
 use crate::look::hue_class;
 use crate::markdown::line_label;
 use crate::early::{Early, Pasted};
+use crate::files::{FilesView, Place};
 use crate::pane::{Press, press};
 use crate::settings::Detail;
 use crate::sidebar::Entry;
@@ -64,6 +65,8 @@ pub enum Content {
 	Empty,
 	Conversation(Rc<ConversationView>),
 	Terminal(Rc<TerminalView>),
+	/// A file or folder of a computer.
+	Files(Rc<FilesView>),
 	/// A terminal on its way.
 	Starting(Rc<Starting>),
 }
@@ -269,7 +272,86 @@ impl Part {
 				deck.close_focused();
 			}
 		});
+		part.install_file_actions(deck);
 		part
+	}
+
+	/// What a click on a file in the part does, as its labels and lines ask: `files.open` opens a file a link or a step
+	/// names, `files.find` one that code names once the computer says it is there, `files.folder` the folder of the
+	/// session. Each opens beside this part, in the part that shows files already if there is one.
+	fn install_file_actions(self: &Rc<Self>, deck: &Rc<Deck>) {
+		let actions = gio::SimpleActionGroup::new();
+		for (name, sure) in [("open", true), ("find", false)] {
+			let action = gio::SimpleAction::new(name, Some(glib::VariantTy::new("(sii)").expect("a variant type")));
+			let (weak_deck, weak_part) = (Rc::downgrade(deck), Rc::downgrade(self));
+			action.connect_activate(move |_, parameter| {
+				let (Some(deck), Some(part), Some((path, first, last))) = (weak_deck.upgrade(), weak_part.upgrade(), parameter.and_then(|parameter| parameter.get::<(String, i32, i32)>())) else { return };
+				let lines = u32::try_from(first).ok().and_then(|first| omoi_core::files::Lines::new(first, u32::try_from(last).ok()));
+				deck.open_named(&part, &path, lines, sure);
+			});
+			actions.add_action(&action);
+		}
+		let folder = gio::SimpleAction::new("folder", None);
+		let (weak_deck, weak_part) = (Rc::downgrade(deck), Rc::downgrade(self));
+		folder.connect_activate(move |_, _| {
+			if let (Some(deck), Some(part)) = (weak_deck.upgrade(), weak_part.upgrade()) {
+				deck.open_folder_of(&part);
+			}
+		});
+		actions.add_action(&folder);
+		self.root.insert_action_group("files", Some(&actions));
+	}
+
+	/// The folder a file it shows names others from: a session's own, or where a file or folder shown is.
+	pub fn base_folder(&self) -> Option<String> {
+		match &*self.content.borrow() {
+			Content::Conversation(view) => {
+				let computer = self.entry.borrow().as_ref()?.computer.clone();
+				let session = computer.session_info(view.chat.pid())?;
+				Some(session.cwd.clone().unwrap_or_else(|| session.project.clone()))
+			}
+			Content::Terminal(view) => Some(view.folder()),
+			Content::Files(view) => Some(view.place().folder()),
+			_ => None,
+		}
+	}
+
+	pub fn files(&self) -> Option<Rc<FilesView>> {
+		match &*self.content.borrow() {
+			Content::Files(view) => Some(view.clone()),
+			_ => None,
+		}
+	}
+
+	/// Shows a file or folder of `computer`, with its own way back.
+	fn show_files(self: &Rc<Self>, computer: &Rc<Computer>, place: Place, deck: &Rc<Deck>) {
+		self.release();
+		let view = FilesView::new(computer, place, deck.toast.clone());
+		let weak = Rc::downgrade(self);
+		*view.named.borrow_mut() = Some(Box::new(move || {
+			if let Some(part) = weak.upgrade() {
+				part.name_files();
+			}
+		}));
+		self.slot.set_child(Some(&view.root));
+		*self.content.borrow_mut() = Content::Files(view);
+		self.set_hue(None);
+		self.name_files();
+	}
+
+	fn name_files(&self) {
+		let Some(view) = self.files() else { return };
+		let (name, folder) = view.names();
+		for class in self.tile.css_classes() {
+			if class.starts_with("hue-") {
+				self.tile.remove_css_class(&class);
+			}
+		}
+		self.tile.add_css_class("hue-quiet");
+		self.tile.set_label(&name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "/".into()));
+		self.name.set_label(&name);
+		self.topic.set_label(&folder);
+		self.facts.set_label("");
 	}
 
 	fn set_hue(&self, name: Option<&str>) {
@@ -303,6 +385,7 @@ impl Part {
 		match self.content.replace(Content::Empty) {
 			Content::Conversation(view) => view.close(),
 			Content::Terminal(view) => view.close(),
+			Content::Files(view) => view.close(),
 			Content::Starting(starting) => starting.give_up(),
 			Content::Empty => {}
 		}
@@ -346,6 +429,7 @@ impl Part {
 	pub fn computer(&self) -> Option<Rc<Computer>> {
 		match &*self.content.borrow() {
 			Content::Starting(starting) => Some(starting.computer.clone()),
+			Content::Files(view) => Some(view.computer.clone()),
 			_ => self.entry.borrow().as_ref().map(|entry| entry.computer.clone()),
 		}
 	}
@@ -393,6 +477,7 @@ impl Part {
 		match &*self.content.borrow() {
 			Content::Conversation(view) => view.focus(),
 			Content::Terminal(view) => view.focus(),
+			Content::Files(view) => view.focus(),
 			Content::Starting(starting) => {
 				starting.root.grab_focus();
 			}
@@ -775,6 +860,76 @@ impl Deck {
 			part.focus_content();
 		}
 		true
+	}
+
+	/// A file a part names opens beside it: at once where it is named for sure, else once the computer says it is
+	/// there, a folder as one. Relative to the folder of what the part shows.
+	pub fn open_named(self: &Rc<Self>, from: &Rc<Part>, written: &str, lines: Option<omoi_core::files::Lines>, sure: bool) {
+		let Some(computer) = from.computer() else { return };
+		if !computer.has("files") {
+			(self.toast)(format!("Update omp on {} to open its files here.", computer.name()));
+			return;
+		}
+		let home = computer.home();
+		let Some(path) = omoi_core::files::whole_path(written, from.base_folder().as_deref(), home.as_deref()) else {
+			(self.toast)(format!("Where {written} is, is not known."));
+			return;
+		};
+		if sure {
+			return self.open_files(from, &computer, Place::File { path, lines });
+		}
+		let (weak, from, asked) = (self.me.clone(), Rc::downgrade(from), computer.stat(vec![path]));
+		let toast = self.toast.clone();
+		let written = written.to_owned();
+		glib::spawn_future_local(async move {
+			let found = asked.await.ok().and_then(|mut found| found.pop().flatten());
+			let (Some(deck), Some(from)) = (weak.upgrade(), from.upgrade()) else { return };
+			match found {
+				Some(found) if found.kind == omoi_core::files::EntryKind::Folder => deck.open_files(&from, &computer, Place::Folder(found.path)),
+				Some(found) if found.kind == omoi_core::files::EntryKind::File => deck.open_files(&from, &computer, Place::File { path: found.path, lines }),
+				_ => toast(format!("No file {written} is there on {}.", computer.name())),
+			}
+		});
+	}
+
+	/// Shows a file or folder beside `from`: in the part that shows this computer's files already, or in a new one.
+	pub fn open_files(self: &Rc<Self>, from: &Rc<Part>, computer: &Rc<Computer>, place: Place) {
+		let shows_files = |part: &Rc<Part>| part.files().is_some_and(|view| Rc::ptr_eq(&view.computer, computer));
+		let target = if shows_files(from) {
+			from.clone()
+		} else if let Some(part) = self.parts().into_iter().find(shows_files) {
+			part
+		} else {
+			self.split_at(from, gtk::Orientation::Horizontal, false)
+		};
+		match target.files() {
+			Some(view) => view.go(place, true),
+			None => target.show_files(computer, place, self),
+		}
+		self.heads();
+		self.focus(&target, false);
+		self.tell_focus();
+		// After the click that opened it is done with: a link keeps the keys until then.
+		let part = Rc::downgrade(&target);
+		glib::idle_add_local_once(move || {
+			if let Some(part) = part.upgrade() {
+				part.focus_content();
+			}
+		});
+	}
+
+	/// The folder of what a part shows: a session's, a terminal's, or the one a file is in.
+	pub fn open_folder_of(self: &Rc<Self>, from: &Rc<Part>) {
+		let Some(computer) = from.computer() else {
+			(self.toast)("Open a session first: its folder opens beside it.".into());
+			return;
+		};
+		if !computer.has("files") {
+			(self.toast)(format!("Update omp on {} to open its files here.", computer.name()));
+			return;
+		}
+		let folder = from.base_folder().or_else(|| computer.home()).unwrap_or_else(|| "/".into());
+		self.open_files(from, &computer, Place::Folder(folder));
 	}
 
 	/// A session shows its conversation or its terminal, the other way round.

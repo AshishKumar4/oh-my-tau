@@ -70,6 +70,8 @@ public final class Conversation {
 	public var sessionId: String? { state.sessionId }
 	public var isCurrent: Bool { state.isCurrent }
 	public var isAsking: Bool { state.isAsking }
+	/// What shows is what is now, as far as the computer told: also from the file of a session that is busy.
+	public var showsNow: Bool { state.showsNow }
 	public var hasMore: Bool { state.hasMore }
 
 	@ObservationIgnored private let core: Core
@@ -162,6 +164,9 @@ public final class Conversation {
 	}
 
 	public func discard(_ id: String) { act { $0.discard(id: id) } }
+
+	/// Pins `text` word for word for the agent and every subagent (`/keep`), as a command typed in the message field goes.
+	public func pin(_ text: String) { act { $0.pin(id: UUID().uuidString, text: text) } }
 	public func retry(_ id: String) { act { $0.retry(id: id) } }
 
 	/// Changes a message of ours that waits in the computer's line, where it stands (CONTRACT 3e): `done(true)` once it
@@ -198,8 +203,8 @@ public final class Conversation {
 
 	// MARK: What was written before a restart
 
-	/// A note the platform kept for this process and folder before a restart; false for bytes that hold none.
-	public func restore(_ note: Data) -> Bool { core.restore(note: note) }
+	/// A note the platform kept for this process and folder before a restart; bytes that hold none change nothing.
+	public func restore(_ note: Data) { act { $0.restore(note: note) } }
 	/// The draft of before a restart, for the composer, once.
 	public func takeDraft() -> Draft? { core.takeDraft() }
 	/// The draft of before a restart was let go: the user emptied it.

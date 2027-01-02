@@ -11,7 +11,7 @@ use gtk::glib::{self, ControlFlow};
 use gtk::{gdk, gio};
 use omoi_core::accounts::{Usage, provider_name};
 use omoi_core::hub::{HubSession, Status};
-use omoi_core::list::{ListRow, Section, Sign, merged, rows};
+use omoi_core::list::{ListRow, Section, Sign, agent_mark, merged, rows};
 use omoi_core::text::age;
 
 use crate::accounts::{bar, resets};
@@ -30,6 +30,8 @@ pub enum Act {
 	Below,
 	/// The terminal a session runs in.
 	Terminal,
+	/// Goes on in a copy of its conversation.
+	Fork,
 	/// Stops what a session works on.
 	Stop,
 	/// Ends a session, or closes a terminal, with Undo.
@@ -485,7 +487,7 @@ impl Sidebar {
 		for entry in self.entries.borrow().iter() {
 			let tile = tile_label(entry);
 			let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-			row.append(&tile);
+			row.append(&signed(&tile, entry));
 			let sign = match entry.row.sign(&entry.computer.seen()) {
 				Sign::Asks => Some(("?", "sign-asks")),
 				Sign::Failed => Some(("!", "sign-failed")),
@@ -541,6 +543,24 @@ fn computer_row(computer: &Rc<Computer>) -> gtk::Widget {
 	});
 	row.append(&dot);
 	row.upcast()
+}
+
+/// The sign of an agent that is not Omoi Agent, in its color.
+pub fn agent_sign(agent: &str) -> gtk::Label {
+	let (sign, tint) = agent_mark(agent);
+	gtk::Label::builder().label(sign).css_classes(["agent-sign", &format!("hue-{}", tint.name())]).valign(gtk::Align::Center).build()
+}
+
+/// The tile of a session, with the sign of its agent in the corner where that is not Omoi Agent.
+fn signed(tile: &gtk::Label, entry: &Entry) -> gtk::Widget {
+	let Some(agent) = entry.row.session.as_ref().and_then(|session| session.agent.as_deref()) else { return tile.clone().upcast() };
+	let sign = agent_sign(agent);
+	sign.set_halign(gtk::Align::End);
+	sign.set_valign(gtk::Align::End);
+	sign.add_css_class("corner");
+	let over = gtk::Overlay::builder().child(tile).valign(gtk::Align::Center).build();
+	over.add_overlay(&sign);
+	over.upcast()
 }
 
 fn tile_label(entry: &Entry) -> gtk::Label {
@@ -612,7 +632,7 @@ fn row_widgets(entry: &Entry, on_act: &OnAct, on_name: &OnName) -> Rc<RowWidgets
 		bottom.append(&line);
 		bottom.append(&place);
 		line.set_hexpand(true);
-		grid.attach(&tile, 0, 0, 1, 1);
+		grid.attach(&signed(&tile, entry), 0, 0, 1, 1);
 		grid.attach(&top, 1, 0, 1, 1);
 		grid.attach(&bottom, 1, 1, 1, 1);
 	} else {
@@ -677,7 +697,7 @@ fn row_widgets(entry: &Entry, on_act: &OnAct, on_name: &OnName) -> Rc<RowWidgets
 	widgets.row.add_controller(pointer);
 	// What else can be done with it, under the right button.
 	let actions = gio::SimpleActionGroup::new();
-	for (name, what) in [("open", Act::Open), ("beside", Act::Beside), ("below", Act::Below), ("terminal", Act::Terminal), ("stop", Act::Stop), ("close", Act::Close)] {
+	for (name, what) in [("open", Act::Open), ("beside", Act::Beside), ("below", Act::Below), ("terminal", Act::Terminal), ("fork", Act::Fork), ("stop", Act::Stop), ("close", Act::Close)] {
 		let action = gio::SimpleAction::new(name, None);
 		let run = act(what);
 		action.connect_activate(move |_, _| run());
@@ -734,6 +754,9 @@ fn menu(entry: &Entry) -> gio::Menu {
 	menu.append_section(None, &opens);
 	let names = gio::Menu::new();
 	names.append(Some("Rename…"), Some("entry.rename"));
+	if session.is_some_and(|session| entry.computer.can_fork(session)) {
+		names.append(Some("Fork"), Some("entry.fork"));
+	}
 	menu.append_section(None, &names);
 	let ends = gio::Menu::new();
 	if session.is_some_and(|session| session.status == Status::Working && session.controllable) {

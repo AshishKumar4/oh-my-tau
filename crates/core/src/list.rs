@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use crate::hub::{HubSession, Pane, Status, Terminal, Title};
 use crate::question::Question;
 use crate::text::first_line;
+use crate::theme::Tint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
@@ -31,6 +32,21 @@ impl Section {
 			Section::Terminals => "Terminals",
 		}
 	}
+}
+
+/// The sign of an agent that is not Omoi Agent, and its color: small, on the tile of its sessions and where one chooses
+/// an agent.
+pub fn agent_mark(agent: &str) -> (String, Tint) {
+	let (sign, tint) = match agent {
+		"codex" => ("❯", Tint::Green),
+		// As text, not as the emoji some fonts have for it.
+		"claude" => ("✳\u{fe0e}", Tint::Yellow2),
+		"agy" => ("↑", Tint::Blue),
+		"pi" => ("π", Tint::Magenta2),
+		"omp" => ("Ω", Tint::Cyan),
+		other => return (other.chars().next().unwrap_or('?').to_uppercase().collect(), Tint::Quiet),
+	};
+	(sign.to_owned(), tint)
 }
 
 /// A line of the list: a session, the window it runs in, or both.

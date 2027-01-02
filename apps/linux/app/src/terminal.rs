@@ -262,6 +262,11 @@ impl TerminalView {
 		self.id.borrow().clone()
 	}
 
+	/// The folder the window works in, as the list had it last.
+	pub fn folder(&self) -> String {
+		self.last.borrow().cwd.clone()
+	}
+
 	/// The pane with the keys, as the list knows it.
 	pub fn focused_pane(&self) -> String {
 		self.focused.borrow().clone()

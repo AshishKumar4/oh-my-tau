@@ -254,6 +254,8 @@ pub struct ReadStep {
 	pub file: String,
 	/// The files it changed, by name.
 	pub files: Vec<String>,
+	/// The files it read, wrote or edited, where a click opens them.
+	pub targets: Vec<crate::files::FileTarget>,
 	/// Seconds it took, by its own clock or by when its entries were saved.
 	pub seconds: Option<f64>,
 }
@@ -288,6 +290,7 @@ impl From<&Step> for ReadStep {
 			language: step.language().into(),
 			file: step.file(),
 			files: step.files(),
+			targets: step.targets().into_iter().map(crate::files::FileTarget::from).collect(),
 			seconds: step.seconds(),
 		}
 	}

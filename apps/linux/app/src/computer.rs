@@ -10,13 +10,15 @@ use futures_channel::oneshot;
 use futures_util::StreamExt;
 use gtk::glib;
 use gtk::glib::ControlFlow;
+use gtk::prelude::{Cast, GtkWindowExt};
 use omoi_core::accounts::SignInStep;
 use omoi_core::calls::{Calls, Outcome};
 use omoi_core::reach;
 use omoi_core::stream::Stream;
 use omoi_core::conversation::Failure;
 use omoi_core::drafts::Drafts;
-use omoi_core::hub::{HubSession, PaneRef, Request, SessionsChange, Status, Terminal, TerminalAct, TerminalsChange, ThemeNames};
+use omoi_core::files::{Changed, Facts, Fetch, Fetched, Found, Listed, Listing, Stats};
+use omoi_core::hub::{HubSession, PaneRef, Request, SessionsChange, Started, Status, Terminal, TerminalAct, TerminalsChange, ThemeNames};
 use omoi_core::keys::Bindings;
 use omoi_core::wire::{self, Incoming, Input};
 use omp_rpc::Command;
@@ -24,6 +26,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::copy::LocalCopy;
+use crate::kept::Kept;
 use crate::chat::Chat;
 use crate::link::{Link, LinkEvent};
 use crate::observers::{Listening, Observers};
@@ -70,6 +73,12 @@ const ANSWER: Duration = Duration::from_secs(2);
 /// How long a computer may take to say it is ready: ssh gives up on a host after 10 s, and omp starts in a few.
 const READY: Duration = Duration::from_secs(20);
 
+/// How many conversations stay followed, those on screen among them. Those shown last stay as they are now while others
+/// are looked at: opened again, each is there at once with what came meanwhile. The computer lets a client have eight
+/// open: one more is brought up to date ahead of need, and one is left for a command to a session nobody follows;
+/// more such commands at a time make room for themselves.
+const MOST_FOLLOWED: usize = 6;
+
 /// What would be lost if the app ended now.
 pub enum Loss {
 	/// A message to this conversation, not sent and not saved.
@@ -115,6 +124,9 @@ pub struct Computer {
 	told: RefCell<HashMap<String, f64>>,
 	started: f64,
 	chats: RefCell<HashMap<i64, Rc<Chat>>>,
+	/// The sessions a command the user waits for runs in, each once for each command: closed before its answer, one would
+	/// be told to have failed.
+	commanded: RefCell<Vec<i64>>,
 	/// Where a session went on that was resumed in another process, and its conversation: only while no other conversation
 	/// runs under the old number.
 	successors: RefCell<HashMap<i64, (i64, String)>>,
@@ -144,7 +156,43 @@ pub struct Computer {
 	sign_ins: RefCell<HashMap<String, Vec<SignInStep>>>,
 	/// What the user does in its terminals, as one stream; new for each connection.
 	stream: RefCell<Stream>,
+	/// Files on their way, and folders' lists, by the id of their request, with who hears of each piece.
+	reads: RefCell<HashMap<String, Reading>>,
+	lists: RefCell<HashMap<String, Reading<Listing, Listed>>>,
+	/// Who watches the files and folders shown, each by its token: watched again on every new connection.
+	watches: RefCell<HashMap<u64, Watcher>>,
+	watchers: Cell<u64>,
+	/// Where the files read of it are kept: by the machine it says it is, else for this connection alone.
+	kept: RefCell<Kept>,
 	changed: Observers<Change>,
+}
+
+/// Who hears of a file or folder: what the computer answered when it was watched (true), and each change it told.
+type Hears = Rc<dyn Fn(&Changed, bool)>;
+
+/// One that watches a file or folder: by the path asked, and the one the computer answered, which its changes name.
+struct Watcher {
+	asked: String,
+	answered: Option<String>,
+	heard: Hears,
+}
+
+/// A file or a folder's list on its way, as it is put together, and who hears of each piece.
+type Reading<Put = Fetch, Stand = Fetched> = (Put, Box<dyn FnMut(Stand)>);
+
+/// What watches a file or folder of a computer: dropped, it watches no more.
+pub struct Watching {
+	computer: Weak<Computer>,
+	path: String,
+	token: u64,
+}
+
+impl Drop for Watching {
+	fn drop(&mut self) {
+		if let Some(computer) = self.computer.upgrade() {
+			computer.unwatch(&self.path, self.token);
+		}
+	}
 }
 
 fn now_ms() -> f64 {
@@ -154,6 +202,8 @@ fn now_ms() -> f64 {
 impl Computer {
 	pub fn new(config: ComputerConfig) -> Rc<Computer> {
 		let copy = LocalCopy::new(glib::user_data_dir().join(crate::settings::NAME).join(&config.id));
+		Kept::remove_once(&config.id);
+		let kept = RefCell::new(Kept::of(&config.id, None));
 		let sessions = copy.sessions().into_iter().map(|session| (session.pid, session)).collect();
 		let seen = copy.seen();
 		let pending = copy.pending();
@@ -182,6 +232,7 @@ impl Computer {
 			told: RefCell::default(),
 			started: now_ms(),
 			chats: RefCell::new(HashMap::new()),
+			commanded: RefCell::default(),
 			successors: RefCell::new(HashMap::new()),
 			warmed: RefCell::new(None),
 			drafts: RefCell::new(Drafts::default()),
@@ -197,6 +248,11 @@ impl Computer {
 			sign_ins: RefCell::default(),
 			reading: RefCell::new(HashSet::new()),
 			stream: RefCell::new(Stream::default()),
+			reads: RefCell::default(),
+			lists: RefCell::default(),
+			watches: RefCell::default(),
+			watchers: Cell::new(0),
+			kept,
 			changed: Observers::default(),
 		});
 		// The messages written and not confirmed are found on the writer; they go out once their session is listed.
@@ -246,15 +302,40 @@ impl Computer {
 		self.run(pid, &omp_rpc::AbortCommand {}).await
 	}
 
-	/// Runs a command in a session, on screen or not: one that nothing shows is opened for it, and closed after unless it
-	/// was opened meanwhile, whose new follow that would end.
-	async fn run<C: Command<Output = ()>>(&self, pid: i64, command: &C) -> Result<(), Failure> {
-		let is_open = |computer: &Computer| computer.chats.borrow().contains_key(&pid);
-		let opens = !is_open(self);
-		let done = self.call(pid, command, opens).await;
-		if opens && !is_open(self) {
+	/// Whether a session can go on in a copy. Another agent tells what it can once its conversation was opened here.
+	pub fn can_fork(&self, session: &HubSession) -> bool {
+		let tells = || {
+			let chat = self.chats.borrow().get(&self.current(session.pid)).cloned()?;
+			let conversation = chat.conversation.borrow();
+			Some(conversation.status().can.as_ref()?.iter().any(|command| command == "fork"))
+		};
+		session.controllable && (session.agent.is_none() || tells() == Some(true))
+	}
+
+	/// Goes on in a copy of a session's conversation: Omoi Agent where it runs, another agent in a session of its own,
+	/// which is answered.
+	pub async fn fork(&self, session: &HubSession) -> Result<Option<Started>, Failure> {
+		if session.agent.is_none() {
+			return self.run(session.pid, &omp_rpc::ForkCommand { entry_id: None }).await.map(|_| None);
+		}
+		let cwd = session.cwd.clone().unwrap_or_else(|| session.project.clone());
+		self.ask(&Request::Start { cwd, session_id: None, agent: None, fork: session.session_id.clone() }).await.map(Some)
+	}
+
+	/// Runs a command in a session, on screen or not: one that nothing follows is opened for it, and closed after unless it
+	/// was opened or warmed meanwhile, whose new follow that would end. An open one takes the `open` as nothing.
+	async fn run<C: Command<Output: 'static>>(&self, pid: i64, command: &C) -> Result<C::Output, Failure> {
+		let is_followed = || self.chats.borrow().contains_key(&pid) || self.warmed.borrow().as_ref().is_some_and(|chat| chat.pid() == pid);
+		let was_followed = is_followed();
+		self.commanded.borrow_mut().push(pid);
+		self.let_go();
+		let done = self.call(pid, command, true).await;
+		let at = self.commanded.borrow().iter().position(|commanded| *commanded == pid).expect("noted before it went");
+		self.commanded.borrow_mut().swap_remove(at);
+		if !was_followed && !is_followed() && !self.commanded.borrow().contains(&pid) {
 			self.send(wire::close(pid));
 		}
+		self.let_go();
 		done
 	}
 
@@ -517,6 +598,14 @@ impl Computer {
 		for done in unanswered {
 			done(Err(Failure::Disconnected));
 		}
+		let reads: Vec<_> = self.reads.borrow_mut().drain().collect();
+		for (_, (_, mut each)) in reads {
+			each(Fetched::Failed(Failure::Disconnected.to_string()));
+		}
+		let lists: Vec<_> = self.lists.borrow_mut().drain().collect();
+		for (_, (_, mut each)) in lists {
+			each(Listed::Failed(Failure::Disconnected.to_string()));
+		}
 		self.is_current.set(false);
 		for chat in self.open_chats() {
 			chat.lost_connection();
@@ -538,7 +627,9 @@ impl Computer {
 		} else {
 			self.set_state(State::Reconnecting);
 		}
-		let delay = (0.25 * 2f64.powi(failures as i32 - 1)).min(if failures >= TRIES { 60.0 } else { 15.0 });
+		// Someone who looks at it, as on a line that comes and goes, waits a few seconds at most once it is back.
+		let is_looked_at = gtk::Window::list_toplevels().iter().any(|window| window.downcast_ref::<gtk::Window>().is_some_and(|window| window.is_active()));
+		let delay = (0.25 * 2f64.powi(failures as i32 - 1)).min(if is_looked_at { 5.0 } else { 60.0 });
 		let me = self.me.clone();
 		glib::timeout_add_local_once(Duration::from_secs_f64(delay), move || {
 			if let Some(computer) = me.upgrade()
@@ -551,6 +642,101 @@ impl Computer {
 	/// Sends a line; false when it cannot go out now.
 	pub(crate) fn send(&self, line: String) -> bool {
 		self.link.borrow().as_ref().is_some_and(|link| link.send(line))
+	}
+
+	// MARK: Files
+
+	/// Reads a file, in pieces: `each` hears where it stands after every piece, last whole, the same as `have`, a
+	/// folder, or why not. Answers the id that gives it up.
+	pub fn read_file(&self, path: &str, have: Option<Facts>, each: impl FnMut(Fetched) + 'static) -> Option<String> {
+		let id = self.calls.borrow_mut().next_id();
+		let mut each: Box<dyn FnMut(Fetched)> = Box::new(each);
+		if self.state() != State::Live || !self.send(wire::request(&id, &Request::Read { path: path.to_owned(), have })) {
+			each(Fetched::Failed(Failure::Disconnected.to_string()));
+			return None;
+		}
+		self.reads.borrow_mut().insert(id.clone(), (Fetch::default(), each));
+		self.owe(Calls::number(&id).expect("each question is numbered") - 1);
+		Some(id)
+	}
+
+	/// A folder's entries, in pieces: `each` hears how many came, and at last all of them or why not.
+	pub fn list_folder(&self, path: &str, each: impl FnMut(Listed) + 'static) -> Option<String> {
+		let id = self.calls.borrow_mut().next_id();
+		let mut each: Box<dyn FnMut(Listed)> = Box::new(each);
+		if self.state() != State::Live || !self.send(wire::request(&id, &Request::List { path: path.to_owned() })) {
+			each(Listed::Failed(Failure::Disconnected.to_string()));
+			return None;
+		}
+		self.lists.borrow_mut().insert(id.clone(), (Listing::default(), each));
+		self.owe(Calls::number(&id).expect("each question is numbered") - 1);
+		Some(id)
+	}
+
+	/// Gives up a read or list: nothing more of it is heard, and the computer sends no more.
+	pub fn stop_reading(&self, id: &str) {
+		let was = self.reads.borrow_mut().remove(id).is_some() | self.lists.borrow_mut().remove(id).is_some();
+		if was {
+			self.ask_in_order::<Value>(&Request::Stop { read: id.to_owned() }, |_| {});
+		}
+	}
+
+	/// What is at these paths, as the computer resolves them.
+	pub fn stat(&self, paths: Vec<String>) -> impl Future<Output = Result<Vec<Option<Found>>, Failure>> + use<> {
+		let asked = self.ask::<Stats>(&Request::Stat { paths });
+		async move { asked.await.map(|stats| stats.files) }
+	}
+
+	/// Where the files read of it are kept now.
+	pub(crate) fn kept(&self) -> Kept {
+		self.kept.borrow().clone()
+	}
+
+	/// `heard` hears of the file or folder at `path` as long as what this answers lives: what the computer answers each
+	/// time it is watched, on every connection (true), and each change it tells (false). Each watch is the computer's
+	/// own, as is its end.
+	pub fn watch(&self, path: &str, heard: impl Fn(&Changed, bool) + 'static) -> Watching {
+		let token = self.watchers.get() + 1;
+		self.watchers.set(token);
+		self.watches.borrow_mut().insert(token, Watcher { asked: path.to_owned(), answered: None, heard: Rc::new(heard) });
+		if self.state() == State::Live {
+			self.ask_watch(token);
+		}
+		Watching { computer: self.me.clone(), path: path.to_owned(), token }
+	}
+
+	/// Asks the computer to watch it, and tells what it answered: what is there now, or that nothing is.
+	fn ask_watch(&self, token: u64) {
+		let Some(asked) = self.watches.borrow().get(&token).map(|watcher| watcher.asked.clone()) else { return };
+		let me = self.me.clone();
+		self.ask_in_order::<Found>(&Request::Watch { path: asked.clone() }, move |answer| {
+			let Some(computer) = me.upgrade() else { return };
+			let changed = match answer {
+				Ok(found) => Changed { path: found.path, kind: Some(found.kind), size: Some(found.size), mtime: Some(found.mtime) },
+				Err(Failure::Refused(_)) => Changed { path: asked, kind: None, size: None, mtime: None },
+				// The link went: the next one asks again.
+				Err(_) => return,
+			};
+			let heard = {
+				let mut watches = computer.watches.borrow_mut();
+				let Some(watcher) = watches.get_mut(&token) else { return };
+				watcher.answered = Some(changed.path.clone());
+				watcher.heard.clone()
+			};
+			heard(&changed, true);
+		});
+	}
+
+	fn unwatch(&self, path: &str, token: u64) {
+		if self.watches.borrow_mut().remove(&token).is_some() && self.state() == State::Live {
+			self.ask_in_order::<Value>(&Request::Unwatch { path: path.to_owned() }, |_| {});
+		}
+	}
+
+	/// Drops what the user pinned for the agents of the session of `pid`, by when it was pinned: a pin another device
+	/// dropped already is dropped once. Where the computer has the feature `pins`.
+	pub fn unpin(&self, pid: i64, at: f64) -> impl Future<Output = Result<Value, Failure>> + use<> {
+		self.ask::<Value>(&Request::Unpin { pid, at })
 	}
 
 	// MARK: Terminals
@@ -714,8 +900,16 @@ impl Computer {
 				*self.name.borrow_mut() = Some(ready.name);
 				*self.home.borrow_mut() = ready.home;
 				*self.features.borrow_mut() = ready.features;
+				// Another machine may answer to the same name: what was kept of one is never shown as the other's.
+				*self.kept.borrow_mut() = Kept::of(&self.config.id, ready.machine.as_deref());
 				self.failures.set(0);
 				self.heard.borrow_mut().clear();
+				// The computer paces what it sends by the app's pongs: a word never waits behind a file or a page.
+				self.send(wire::pong(0));
+				let watched: Vec<u64> = self.watches.borrow().keys().copied().collect();
+				for token in watched {
+					self.ask_watch(token);
+				}
 				self.set_state(State::Live);
 				for chat in self.open_chats() {
 					self.follow(&chat, 0);
@@ -766,6 +960,51 @@ impl Computer {
 			Incoming::Refused(why) => {
 				self.set_state(State::Refused(why));
 				self.link.borrow_mut().take();
+			}
+			Incoming::Ping(n) => {
+				self.send(wire::pong(n));
+			}
+			Incoming::Read(frame) => {
+				let id = frame.id.clone();
+				if let Some(n) = Calls::number(&id) {
+					self.proven(n);
+				}
+				// Taken out while its listener runs: that may read again.
+				let Some((mut fetch, mut each)) = self.reads.borrow_mut().remove(&id) else { return };
+				let Some(fetched) = fetch.take(frame) else {
+					self.reads.borrow_mut().insert(id, (fetch, each));
+					return;
+				};
+				let goes_on = matches!(fetched, Fetched::Bytes { whole: None, .. });
+				each(fetched);
+				if goes_on {
+					self.reads.borrow_mut().insert(id, (fetch, each));
+				}
+			}
+			Incoming::List(frame) => {
+				let id = frame.id.clone();
+				if let Some(n) = Calls::number(&id) {
+					self.proven(n);
+				}
+				let Some((mut listing, mut each)) = self.lists.borrow_mut().remove(&id) else { return };
+				let listed = listing.take(frame);
+				let goes_on = matches!(listed, Listed::Coming { .. });
+				each(listed);
+				if goes_on {
+					self.lists.borrow_mut().insert(id, (listing, each));
+				}
+			}
+			Incoming::Changed(changed) => {
+				let listeners: Vec<Hears> = self
+					.watches
+					.borrow()
+					.values()
+					.filter(|watcher| watcher.answered.as_deref() == Some(changed.path.as_str()) || watcher.asked == changed.path)
+					.map(|watcher| watcher.heard.clone())
+					.collect();
+				for listener in listeners {
+					listener(&changed, false);
+				}
 			}
 		}
 	}
@@ -914,26 +1153,42 @@ impl Computer {
 			}
 		};
 		chat.shown(1);
+		// Before its follow goes: the computer refuses one more than it lets a client have open.
+		self.let_go();
 		self.claim_note(&chat);
 		chat.give_back();
 		chat
 	}
 
-	/// A view of it closed. It is followed until all it asked for is answered and all that waits to be sent has gone out.
+	/// A view of it closed. It is followed as long as it is among those shown last, and until all it asked for is answered
+	/// and all that waits to be sent has gone out.
 	pub fn put_away(&self, chat: &Rc<Chat>) {
 		chat.shown(-1);
-		self.let_go(chat);
+		chat.save();
+		self.let_go();
 	}
 
-	pub fn let_go(&self, chat: &Rc<Chat>) {
-		let pid = chat.pid();
-		if chat.is_on_screen() || !chat.is_settled() || !self.chats.borrow().get(&pid).is_some_and(|open| Rc::ptr_eq(open, chat)) {
-			return;
+	/// Lets go of what is followed for nobody: a session that ended, and of more than stay followed the one shown longest
+	/// ago. One on screen stays, and one with something on its way out or a command to answer.
+	pub fn let_go(&self) {
+		loop {
+			let gone = {
+				let chats = self.chats.borrow();
+				let commanded = self.commanded.borrow();
+				let idle = || chats.values().filter(|chat| !chat.is_on_screen() && chat.is_settled() && !commanded.contains(&chat.pid()));
+				let warmed = self.warmed.borrow().as_ref().map(|chat| chat.pid());
+				let alone: HashSet<i64> = commanded.iter().copied().filter(|pid| !chats.contains_key(pid) && warmed != Some(*pid)).collect();
+				let is_full = chats.len() + alone.len().saturating_sub(1) > MOST_FOLLOWED;
+				let ended = idle().find(|chat| chat.has_ended());
+				ended.or_else(|| idle().filter(|_| is_full).min_by_key(|chat| chat.shown_at())).cloned()
+			};
+			let Some(chat) = gone else { return };
+			let pid = chat.pid();
+			chat.save();
+			self.chats.borrow_mut().remove(&pid);
+			self.settle(pid);
+			self.send(wire::close(pid));
 		}
-		chat.save();
-		self.chats.borrow_mut().remove(&pid);
-		self.settle(pid);
-		self.send(wire::close(pid));
 	}
 
 	fn made(&self, pid: i64, session_id: Option<String>) -> Rc<Chat> {
@@ -1005,6 +1260,7 @@ impl Computer {
 					if let Some(computer) = me.upgrade()
 						&& computer.is_current.get() && !computer.sessions.borrow().contains_key(&chat.pid()) {
 							chat.set_ended(true);
+							computer.let_go();
 						}
 				});
 			}
@@ -1034,6 +1290,7 @@ impl Computer {
 			}
 			let chat = self.made(pid, Some(id));
 			self.chats.borrow_mut().insert(pid, chat.clone());
+			self.let_go();
 			self.follow(&chat, 0);
 		}
 	}
@@ -1085,11 +1342,13 @@ impl Computer {
 				kept.follow().await;
 				let Some(computer) = me.upgrade() else { return };
 				computer.warmed.borrow_mut().take();
-				// Unless it was opened for real meanwhile, or has something to send first.
+				// Unless it was opened for real meanwhile.
 				if computer.chats.borrow().contains_key(&session.pid) {
 					continue;
 				}
-				if !kept.is_settled() && kept.is_current() {
+				// It has something to send or a command to answer first, or stays as it is now while there is room.
+				let stays = kept.is_current() && (!kept.is_settled() || computer.chats.borrow().len() < MOST_FOLLOWED);
+				if stays || computer.commanded.borrow().contains(&session.pid) {
 					computer.chats.borrow_mut().insert(session.pid, kept);
 				} else {
 					computer.settle(session.pid);

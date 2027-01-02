@@ -4,8 +4,10 @@
  * the answer to what the user sent never waits behind pages still crossing a slow line.
  *
  * - Frames keep their order within their stream (a session, a view, the list, the rest). A small frame goes before
- *   large ones of other streams; the list goes after small frames and before large ones; a large one goes as the line
- *   takes it. A stream whose frame waits holds its later frames behind it.
+ *   large ones of other streams, and so does a terminal's screen of any size, which the user types into; the list goes
+ *   after those and before large ones; a large one goes as the line takes it. A stream whose frame waits holds its later
+ *   frames behind it. Screens that never stop, as of a program that draws all the time, leave the others their turn:
+ *   a frame goes before them once as many of their bytes as it has went before it.
  * - A stream the phone follows ahead of need (a session it warms, not on screen) gets what the line has left: its
  *   frames go after all others, until the phone looks at it.
  * - A change of the list or the terminals that still waits takes the next one in: what is sent is the newest state, so
@@ -17,6 +19,9 @@
  *   the way are twice the bytes the line holds (its best rate of late times its shortest round trip, as BBR keeps
  *   it): enough to keep it full, and a frame that waits waits about two round trips at most. A phone that answers no
  *   ping gets frames as they come, as before.
+ * - A transport without pings of its own, as `omp remote stdio` over ssh, sends them as frames, `{t:"ping", n}`, once
+ *   its client said it answers them with `{op:"pong", n:0}`; the client answers each as it reads it, `{op:"pong", n}`.
+ *   Until then its frames go as they come, at the pace of the pipe.
  */
 
 /** How many bytes may be on their way before the line's pace is known, and at least. */
@@ -25,6 +30,11 @@ const FIRST_WINDOW = 64 * 1024;
 const GAIN = 2;
 /** A frame this large or larger waits for the frames of other streams. */
 export const LARGE_FRAME = 4 * 1024;
+/**
+ * The largest frame a stream that has much to send makes at a time, as a file in pieces: a word waits behind what is on
+ * the way, at most a window and one frame, so one of these never holds it longer than half the least window does.
+ */
+export const PIECE = FIRST_WINDOW / 2;
 /** Round trips and rates are those of this long. */
 const MEMORY_MS = 10_000;
 /** A phone that answered no ping in this long gets frames as they come. */
@@ -51,12 +61,20 @@ export interface How {
 	merge?: Merge;
 	/** Nothing queued behind it goes before it, of any stream. */
 	barrier?: boolean;
+	/** It goes as a small frame does, however large: the screen of a terminal. */
+	urgent?: boolean;
+	/** Called once it went to the socket, and never when the connection ends before. */
+	sent?: () => void;
 }
 
 interface Waiting {
 	text: string;
 	stream: string;
 	merge?: Merge;
+	urgent?: boolean;
+	sent?: () => void;
+	/** Bytes of urgent frames that went before it while it was next of its kind. */
+	overtaken: number;
 	/** Of a stream followed ahead of need. */
 	later?: boolean;
 	/** Nothing queued behind it goes before it, of any stream: a session's end, which the list after it builds on. */
@@ -87,6 +105,8 @@ export class Outbox {
 	#lastPong: { at: number; busy: boolean } | undefined;
 	/** Whether the phone answers pings; undefined until it did or the patience ran out. */
 	#pongs: boolean | undefined;
+	/** Pings go as frames of a client that did not say yet that it answers them: none go, and frames as they come. */
+	#quiet: boolean;
 	#firstPingAt: number | undefined;
 	/** The socket holds bytes back until it drains. */
 	#held = false;
@@ -98,15 +118,24 @@ export class Outbox {
 	readonly #onFlowing: () => void;
 	readonly #now: () => number;
 
-	constructor(wire: Wire, onFlowing: () => void, now: () => number = () => performance.now()) {
+	/** `quiet`: no ping goes until the client's pong for none, `n` 0, said that it answers them. */
+	constructor(wire: Wire, onFlowing: () => void, now: () => number = () => performance.now(), quiet = false) {
 		this.#wire = wire;
 		this.#onFlowing = onFlowing;
 		this.#now = now;
+		this.#quiet = quiet;
+		if (quiet) this.#pongs = false;
 	}
 
-	/** Whether more may be queued without growing a backlog: the hub's views and lines wait while not. */
+	/**
+	 * Whether more may be queued without growing a backlog: the hub's lines wait while not. What is followed ahead of need
+	 * goes after all of it, and is no backlog of theirs.
+	 */
 	get flowing(): boolean {
-		return !this.#held && this.#queued < this.window;
+		if (this.#held) return false;
+		const window = this.window;
+		if (this.#queued < window) return true;
+		return this.#queue.reduce((bytes, { later, text }) => (later ? bytes : bytes + text.length), 0) < window;
 	}
 
 	/** Bytes that may be on their way now: twice what the line holds, once its pace is known. */
@@ -130,7 +159,7 @@ export class Outbox {
 	}
 
 	/** Queues `text` of `stream`. */
-	send(text: string, stream: string, { merge, barrier }: How = {}): boolean {
+	send(text: string, stream: string, { merge, barrier, urgent, sent }: How = {}): boolean {
 		if (this.#closed) return false;
 		const last = merge ? this.#lastBefore(stream) : undefined;
 		if (last?.merge && last.merge === merge) {
@@ -138,7 +167,16 @@ export class Outbox {
 			this.#queued += merged.length - last.text.length;
 			last.text = merged;
 		} else {
-			this.#queue.push({ text, stream, merge, barrier, later: this.#later.has(stream) || undefined });
+			this.#queue.push({
+				text,
+				stream,
+				merge,
+				barrier,
+				urgent,
+				sent,
+				overtaken: 0,
+				later: this.#later.has(stream) || undefined,
+			});
 			this.#queued += text.length;
 		}
 		if (this.#queued > MOST_WAITING) {
@@ -148,7 +186,7 @@ export class Outbox {
 		}
 		this.#pump();
 		const flowing = this.flowing;
-		// Told it takes nothing more: the hub's views and lines wait until told otherwise.
+		// Told it takes nothing more: the hub's lines wait until told otherwise.
 		if (!flowing) this.#stuck = true;
 		return flowing;
 	}
@@ -172,6 +210,13 @@ export class Outbox {
 
 	/** The phone's pong for `mark`: everything sent before it arrived. */
 	pong(mark: number): void {
+		if (this.#quiet && mark === 0) {
+			// It answers pings from now on: what went before it said so counts as arrived.
+			this.#quiet = false;
+			this.#pongs = undefined;
+			this.#confirmed = this.#sent;
+			return this.#pump();
+		}
 		const now = this.#now();
 		const at = this.#marks.findIndex(m => m.mark === mark);
 		if (at < 0) return;
@@ -238,6 +283,7 @@ export class Outbox {
 			if (sent === 0) return this.close();
 			this.#sent += waiting!.text.length;
 			if (sent < 0) this.#held = true;
+			if (waiting!.sent) queueMicrotask(waiting!.sent);
 		}
 		this.#mark();
 		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
@@ -248,12 +294,13 @@ export class Outbox {
 	}
 
 	/**
-	 * The frame to send next, of those whose stream has nothing before it: the first small one, then the oldest change
-	 * of a list, then the oldest large one; those of streams followed ahead of need after all others.
+	 * The frame to send next, of those whose stream has nothing before it: the first small or urgent one, then the oldest
+	 * change of a list, then the oldest large one; those of streams followed ahead of need after all others. A list or a
+	 * large one goes first once urgent ones of its size went before it.
 	 */
 	#next(): number {
 		const blocked = new Set<string>();
-		let [list, large, later] = [-1, -1, -1];
+		let [first, list, large, later] = [-1, -1, -1, -1];
 		for (let at = 0; at < this.#queue.length; at++) {
 			const waiting = this.#queue[at]!;
 			if (!blocked.has(waiting.stream)) {
@@ -261,13 +308,21 @@ export class Outbox {
 					if (later < 0) later = at;
 				} else if (waiting.merge) {
 					if (list < 0) list = at;
-				} else if (waiting.text.length < LARGE_FRAME) return at;
-				else if (large < 0) large = at;
+				} else if (waiting.urgent || waiting.text.length < LARGE_FRAME) {
+					if (first < 0) first = at;
+				} else if (large < 0) large = at;
 			}
 			blocked.add(waiting.stream);
 			if (waiting.barrier) break;
 		}
-		return [list, large, later].find(at => at >= 0) ?? 0;
+		const next = first >= 0 ? this.#queue[first]! : undefined;
+		if (!next?.urgent) return [first, list, large, later].find(at => at >= 0) ?? 0;
+		// Each by itself: a list that changes all the time takes no turn of a large frame's.
+		const others = [large, list].filter(at => at >= 0);
+		const due = others.find(at => this.#queue[at]!.overtaken >= this.#queue[at]!.text.length);
+		if (due !== undefined) return due;
+		for (const at of others) this.#queue[at]!.overtaken += next.text.length;
+		return first;
 	}
 
 	/** A ping after the bytes sent since the last one, so the phone's pong confirms them. */

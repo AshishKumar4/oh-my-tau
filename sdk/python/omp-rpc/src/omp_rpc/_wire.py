@@ -1037,6 +1037,15 @@ class FollowGoal:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class FollowPin:
+    """A text the user pinned for the session (`/keep`)."""
+    text: str
+    """Word for word, as pinned."""
+    at: float
+    """When it was pinned, epoch ms."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FollowTaken:
     """A message the session took and that is not in the conversation yet."""
     submission: str
@@ -1052,6 +1061,15 @@ class FollowWaiting:
     kind: Literal["steering", "followUp"]
     submission: str | None = None
     """The client's number of it; absent for one typed in the terminal or sent without one."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AgentMode:
+    """How a session of another agent than Omoi Agent lets it work."""
+    approval: Literal["yolo", "ask"]
+    """`yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user."""
+    plan: bool
+    """The agent plans and changes nothing."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1092,6 +1110,13 @@ class FollowStatus:
     """What the session took, in order, from the answer to `prompt` on, whatever it waits for, and that is not in the conversation yet: an item leaves once the `entry` with its `submission` came, or the user took it back at the terminal. Always there in a session that knows submissions."""
     asking: bool | None = None
     """From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers."""
+    can: tuple[str, ...] | None = None
+    """Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none."""
+    mode: AgentMode | None = None
+    pins: tuple[FollowPin, ...] | None = None
+    """From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of."""
+    problem: str | None = None
+    """Of another agent's session: why its program does not run now, nor take a message; absent while it does."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2931,6 +2956,14 @@ def parse_follow_goal(value: object, path: str = "FollowGoal") -> FollowGoal:
     )
 
 
+def parse_follow_pin(value: object, path: str = "FollowPin") -> FollowPin:
+    payload = expect_object(value, path)
+    return FollowPin(
+        text=required(payload, "text", decode_str, path),
+        at=required(payload, "at", decode_float, path),
+    )
+
+
 def parse_follow_taken(value: object, path: str = "FollowTaken") -> FollowTaken:
     payload = expect_object(value, path)
     return FollowTaken(
@@ -2945,6 +2978,14 @@ def parse_follow_waiting(value: object, path: str = "FollowWaiting") -> FollowWa
         text=required(payload, "text", decode_str, path),
         kind=required(payload, "kind", cast('Decoder[Literal["steering", "followUp"]]', literal(frozenset({"steering", "followUp"}))), path),
         submission=optional(payload, "submission", decode_str, path),
+    )
+
+
+def parse_agent_mode(value: object, path: str = "AgentMode") -> AgentMode:
+    payload = expect_object(value, path)
+    return AgentMode(
+        approval=required(payload, "approval", cast('Decoder[Literal["yolo", "ask"]]', literal(frozenset({"yolo", "ask"}))), path),
+        plan=required(payload, "plan", decode_bool, path),
     )
 
 
@@ -2976,6 +3017,10 @@ def parse_follow_status(value: object, path: str = "FollowStatus") -> FollowStat
         waiting=optional(payload, "waiting", array(parse_follow_waiting), path),
         taken=optional(payload, "taken", array(parse_follow_taken), path),
         asking=optional(payload, "asking", decode_bool, path),
+        can=optional(payload, "can", array(decode_str), path),
+        mode=optional(payload, "mode", parse_agent_mode, path),
+        pins=optional(payload, "pins", array(parse_follow_pin), path),
+        problem=optional(payload, "problem", decode_str, path),
     )
 
 
@@ -5223,6 +5268,7 @@ __all__ = [
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
+    "AgentMode",
     "AgentSource",
     "AgentStartEvent",
     "AnthropicServerToolContent",
@@ -5301,6 +5347,7 @@ __all__ = [
     "FollowAgent",
     "FollowGoal",
     "FollowModel",
+    "FollowPin",
     "FollowRetry",
     "FollowSnapshot",
     "FollowStatus",
@@ -5474,6 +5521,7 @@ __all__ = [
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
+    "parse_agent_mode",
     "parse_agent_start_event",
     "parse_anthropic_server_tool_content",
     "parse_ask_answer",
@@ -5540,6 +5588,7 @@ __all__ = [
     "parse_follow_agent",
     "parse_follow_goal",
     "parse_follow_model",
+    "parse_follow_pin",
     "parse_follow_retry",
     "parse_follow_snapshot",
     "parse_follow_status",

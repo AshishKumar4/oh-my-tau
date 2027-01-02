@@ -19,6 +19,13 @@ export interface CallLogReading {
 	/** agy compacted the conversation on its own: its log holds a `CHECKPOINT` record, the summary it goes on from. */
 	compacted: boolean;
 }
+
+/** What a watch of agy's log tells as agy writes it ({@link CallUsageLog.watch}). */
+export interface CallLogListener {
+	onError(message: string): void;
+	onCompacted(): void;
+}
+
 const LOG_WATCH_INTERVAL_MS = 250;
 
 /**
@@ -47,15 +54,17 @@ export class CallUsageLog {
 	}
 
 	/**
-	 * Watch native retry records that agy writes to the transcript but does not send over ACP: the log is read on from
-	 * its offset every {@link LOG_WATCH_INTERVAL_MS}, one stat while it grows by nothing. Bun's `fs.watchFile`, the same
-	 * poll, at times never told of a log made after the watch began (1 of 12 runs of the quota notice tests).
+	 * Watch what agy writes to the log but does not send over ACP, its retries on an error and its own compactions: the
+	 * log is read on from its offset every {@link LOG_WATCH_INTERVAL_MS}, one stat while it grows by nothing. Bun's
+	 * `fs.watchFile`, the same poll, at times never told of a log made after the watch began (1 of 12 runs of the quota
+	 * notice tests).
 	 */
-	watchErrors(onError: (message: string) => void): () => void {
-		this.#read();
+	watch(listener: CallLogListener): () => void {
+		// An error logged before belongs to no turn watched here; a compaction is news whenever it was.
+		this.#read({ onError: () => undefined, onCompacted: () => listener.onCompacted() });
 		const timer = setInterval(() => {
 			try {
-				this.#read(onError);
+				this.#read(listener);
 			} catch (error) {
 				clearInterval(timer);
 				logger.debug("Antigravity CLI retry log became unreadable", { error: String(error) });
@@ -70,15 +79,26 @@ export class CallUsageLog {
 	 * such log (an older or newer CLI layout), in which case the caller keeps agy's turn-end usage.
 	 */
 	take(): CallLogReading | undefined {
-		this.#read();
+		const compacted = this.takeCompacted();
 		const usage = this.#usage;
-		const compacted = this.#compacted;
 		this.#usage = undefined;
-		this.#compacted = false;
 		return usage && { usage, compacted };
 	}
 
-	#read(onError?: (message: string) => void): void {
+	/** Whether agy compacted since the last call that told so; the usage stays for the next {@link take}. */
+	takeCompacted(): boolean {
+		this.#read();
+		const compacted = this.#compacted;
+		this.#compacted = false;
+		return compacted;
+	}
+
+	/** Whether the log told of a compaction that no step recorded yet. */
+	get compacted(): boolean {
+		return this.#compacted;
+	}
+
+	#read(listener?: CallLogListener): void {
 		const size = fileSize(this.#file);
 		if (size === undefined) return;
 		const usage = (this.#usage ??= {
@@ -108,10 +128,13 @@ export class CallUsageLog {
 			const record = parseRecord(line);
 			if (!record || record.createdAt < this.#since) continue;
 			if ("error" in record) {
-				onError?.(record.error);
+				listener?.onError(record.error);
 				continue;
 			}
-			if (record.checkpoint) this.#compacted = true;
+			if (record.checkpoint) {
+				this.#compacted = true;
+				listener?.onCompacted();
+			}
 			if (!record.calls) continue;
 			usage.inputTokens += record.calls.input;
 			usage.cachedReadTokens = (usage.cachedReadTokens ?? 0) + record.calls.cached;

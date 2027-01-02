@@ -37,7 +37,6 @@ it("carries the retry mark of a reply that stays on disk into a branch made at t
 	await writer.close();
 
 	const reader = await SessionManager.open(sessionFile, sessionDir);
-	expect(isColdEntry(reader.getEntry(failed)!)).toBe(true);
 	expect(markOf(reader, failed)).toEqual(recovered);
 	const branchFile = reader.createBranchedSession(reply)!;
 	await reader.close();
@@ -102,8 +101,10 @@ it("reads a pruned result as its notice once its entry leaves the output on disk
 		return read?.type === "message" && read.message.role === "toolResult" ? JSON.stringify(read.message.content) : "";
 	};
 	const reader = await SessionManager.open(sessionFile, sessionDir);
-	expect(isColdEntry(reader.getEntry(result)!)).toBe(true);
+	// Its mark changed it in memory, so it is not its line: it stays in memory, the notice and not the output.
+	expect(isColdEntry(reader.getEntry(result)!)).toBe(false);
 	expect(textOf(reader)).toBe(JSON.stringify([{ type: "text", text: notice }]));
+	expect(JSON.stringify(reader.getEntry(result))).not.toContain("line of output");
 	const branchFile = reader.createBranchedSession(reply)!;
 	await reader.close();
 

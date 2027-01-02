@@ -7,6 +7,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -139,6 +140,8 @@ describe("/recover", () => {
 		dir = TempDir.createSync("@recover-");
 		manager = SessionManager.create(dir.path(), path.join(dir.path(), "sessions"));
 		AgentRegistry.resetGlobalForTests();
+		// The bus keeps the registry it was made with, by an earlier test of the process too.
+		IrcBus.resetGlobalForTests();
 	});
 
 	afterEach(async () => {

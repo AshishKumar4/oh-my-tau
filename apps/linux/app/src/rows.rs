@@ -9,6 +9,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use omoi_core::copy::Image;
 use omoi_core::entry::{Job, Phase};
+use omoi_core::note::{self, Feedback, FeedbackQuote};
 use omoi_core::rows::Row;
 use omoi_core::step::{Kind, Step};
 use omoi_core::tally::Tally;
@@ -33,6 +34,10 @@ pub struct RowContext {
 	pub toggle_turn: Rc<dyn Fn(&str)>,
 	/// The text of a reply or prompt that was selected, for a note, and what kind of text it is.
 	pub comment: Rc<dyn Fn(&gtk::Label, &'static str)>,
+	/// What is selected in a label goes to the agents as a pin (`/keep`).
+	pub pin: Rc<dyn Fn(&gtk::Label)>,
+	/// Enabled while the session pins: an omp that has `/keep`. Each label's own way to pin follows it.
+	pub pins: gtk::gio::SimpleAction,
 }
 
 impl RowContext {
@@ -90,6 +95,10 @@ const SELECTED: std::time::Duration = std::time::Duration::from_millis(250);
 fn with_notes(label: &gtk::Label, kind: &'static str, context: &RowContext) {
 	let menu = gtk::gio::Menu::new();
 	menu.append(Some("Comment on the selection…"), Some("row.comment"));
+	// Only where the session has `/keep`.
+	let pin = gtk::gio::MenuItem::new(Some("Pin for the Agents"), Some("row.pin"));
+	pin.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+	menu.append_item(&pin);
 	label.set_extra_menu(Some(&menu));
 	let group = gtk::gio::SimpleActionGroup::new();
 	let action = gtk::gio::SimpleAction::new("comment", None);
@@ -98,6 +107,15 @@ fn with_notes(label: &gtk::Label, kind: &'static str, context: &RowContext) {
 	action.connect_activate(move |_, _| {
 		if let Some(label) = target.upgrade() {
 			comment(&label, kind);
+		}
+	});
+	group.add_action(&action);
+	let action = gtk::gio::SimpleAction::new("pin", None);
+	context.pins.bind_property("enabled", &action, "enabled").sync_create().build();
+	let (pin, target) = (context.pin.clone(), label.downgrade());
+	action.connect_activate(move |_, _| {
+		if let Some(label) = target.upgrade() {
+			pin(&label);
 		}
 	});
 	group.add_action(&action);
@@ -149,29 +167,114 @@ pub fn prompt_view(text: &str, images: usize, pictures: &[Image], waiting: bool,
 	} else if images > 0 {
 		card.append(&line_label(&if images == 1 { "1 picture".to_owned() } else { format!("{images} pictures") }, &["faint", "small"]));
 	}
-	let is_long = text.chars().count() > 700 || text.matches('\n').count() > 14;
-	if !text.is_empty() {
-		let body = markdown::view(&if is_long { start_of(text, 520, 12) } else { text.to_owned() }, &["reading"]);
-		card.append(&body);
-		if is_long {
-			let more = gtk::Button::builder().label("Show all").css_classes(["flat", "accent"]).halign(gtk::Align::Start).build();
-			let text = text.to_owned();
-			// The button is in the card: it holds the card and what it shows weakly, or the card would never go.
-			let (holder, shown) = (card.downgrade(), body.downgrade());
-			let context = context.clone();
-			more.connect_clicked(move |button| {
-				let (Some(holder), Some(shown)) = (holder.upgrade(), shown.upgrade()) else { return };
-				let whole = markdown::view(&text, &["reading"]);
-				holder.insert_child_after(&whole, Some(&shown));
-				holder.remove(&shown);
-				noted(whole.upcast_ref(), "my message", &context);
-				button.set_visible(false);
-			});
-			card.append(&more);
-		}
+	if let Some(feedback) = note::read(text) {
+		card.append(&feedback_view(&feedback, context));
+	} else if !text.is_empty() {
+		card.append(&prompt_text(text, context));
 	}
 	noted(card.upcast_ref(), "my message", context);
 	card.upcast()
+}
+
+/// The user's words; of long ones the start, until they are opened.
+fn prompt_text(text: &str, context: &RowContext) -> gtk::Box {
+	if text.chars().count() <= 700 && text.matches('\n').count() <= 14 {
+		return markdown::view(text, &["reading"]);
+	}
+	let (text, context) = (text.to_owned(), context.clone());
+	opening(move |is_open| {
+		let shown = if is_open { markdown::view(&text, &["reading"]) } else { markdown::view(&start_of(&text, 520, 12), &["reading"]) };
+		if is_open {
+			noted(shown.upcast_ref(), "my message", &context);
+		}
+		shown
+	})
+}
+
+/// What `make` shows closed, and under it the button that shows all of it.
+fn opening(make: impl Fn(bool) -> gtk::Box + 'static) -> gtk::Box {
+	let holder = gtk::Box::new(gtk::Orientation::Vertical, 8);
+	holder.append(&make(false));
+	let more = gtk::Button::builder().label("Show all").css_classes(["flat", "accent"]).halign(gtk::Align::Start).build();
+	// The button is in the holder: it holds it weakly, or the holder would never go.
+	let weak = holder.downgrade();
+	more.connect_clicked(move |button| {
+		let Some(holder) = weak.upgrade() else { return };
+		if let Some(shown) = holder.first_child() {
+			holder.remove(&shown);
+		}
+		holder.prepend(&make(true));
+		button.set_visible(false);
+	});
+	holder.append(&more);
+	holder
+}
+
+/// A message of comments as what it says: each comment in the user's words, below the words it is on.
+fn feedback_view(feedback: &Feedback, context: &RowContext) -> gtk::Box {
+	// Comments on the agent's last answer need not say so.
+	let named = |source: &Option<String>| source.clone().filter(|source| source != "your reply");
+	let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
+	let count = feedback.comments.len();
+	let what = if count == 1 { "Comment".to_owned() } else { format!("{count} comments") };
+	let on = named(&feedback.source).map_or_else(String::new, |source| format!(" on {source}"));
+	column.append(&line_label(&format!("{what}{on}"), &["comment-head", "small"]));
+	for comment in &feedback.comments {
+		let one = gtk::Box::new(gtk::Orientation::Vertical, 8);
+		if let Some(source) = named(&comment.source) {
+			one.append(&line_label(&format!("On {source}"), &["quiet", "small"]));
+		}
+		if !comment.quote.is_empty() {
+			one.append(&quoted_words(&comment.quote));
+		}
+		one.append(&prompt_text(&comment.text, context));
+		column.append(&one);
+	}
+	if let Some(overall) = &feedback.overall {
+		column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+		column.append(&prompt_text(overall, context));
+	}
+	column
+}
+
+/// The words a comment is on, quiet beside a bar: their start, until they are opened.
+fn quoted_words(quote: &[FeedbackQuote]) -> gtk::Box {
+	let parts = |quote: &[FeedbackQuote]| {
+		let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+		for part in quote {
+			match part {
+				FeedbackQuote::Words(words) => column.append(&quoted_label(words)),
+				FeedbackQuote::Table(rows) => {
+					let grid = gtk::Grid::builder().column_spacing(18).row_spacing(5).halign(gtk::Align::Start).build();
+					for (y, row) in rows.iter().enumerate() {
+						for (x, cell) in row.iter().enumerate() {
+							let label = quoted_label(cell);
+							// A first line with no name of its own holds the names of the columns.
+							if x == 0 || y == 0 && row[0].is_empty() {
+								label.add_css_class("name");
+							}
+							grid.attach(&label, x as i32, y as i32, 1, 1);
+						}
+					}
+					column.append(&grid);
+				}
+			}
+		}
+		column
+	};
+	let view = match note::quote_start(quote, 6) {
+		None => parts(quote),
+		Some(start) => {
+			let quote = quote.to_vec();
+			opening(move |is_open| parts(if is_open { &quote } else { &start }))
+		}
+	};
+	view.add_css_class("quoted");
+	view
+}
+
+fn quoted_label(words: &str) -> gtk::Label {
+	gtk::Label::builder().label(words).xalign(0.0).yalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build()
 }
 
 fn said(text: &str, context: &RowContext) -> gtk::Widget {
@@ -427,7 +530,18 @@ pub fn item_view(item: &Work, context: &RowContext) -> gtk::Widget {
 			step_time(step, &head);
 			let shown = step.clone();
 			let chat = context.chat.clone();
-			opening_line(&step.id, head, move || step_detail(&shown, &chat), context)
+			let line = opening_line(&step.id, head, move || step_detail(&shown, &chat), context);
+			// The file it read or changed opens beside the conversation, at its lines.
+			match step.targets().first() {
+				Some(target) if step.is_over || step.result.is_some() => {
+					let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+					line.set_hexpand(false);
+					row.append(&line);
+					row.append(&open_file_button(target));
+					row.upcast()
+				}
+				_ => line,
+			}
 		}
 		Work::Event(event) => event_view(&event.id, &event.kind, context),
 		Work::Thought { id, text, .. } => thoughts(id, text, false, context),
@@ -608,6 +722,19 @@ fn asked(step: &Step) -> gtk::Widget {
 	column.upcast()
 }
 
+/// A button that opens a file a step read or changed, beside the conversation, at its lines.
+fn open_file_button(target: &omoi_core::files::Target) -> gtk::Button {
+	let (first, last) = target.lines.map_or((0, 0), |lines| (lines.first as i32, lines.last as i32));
+	gtk::Button::builder()
+		.child(&line_label("Open", &["quiet", "small"]))
+		.tooltip_text(format!("Open {}", target.label()))
+		.css_classes(["flat", "open-file"])
+		.valign(gtk::Align::Center)
+		.action_name("files.open")
+		.action_target(&(target.path.clone(), first, last).to_variant())
+		.build()
+}
+
 /// What is behind a step: its code, what came out, or what it changed. The page has the start; the computer has the
 /// rest, which is asked for once the step is opened.
 fn step_detail(step: &Step, chat: &Rc<Chat>) -> gtk::Widget {
@@ -642,7 +769,16 @@ fn detail_of(step: &Step) -> gtk::Widget {
 	let changes = step.facts.changes.clone().unwrap_or_default();
 	match step.kind {
 		Kind::Edit if !changes.is_empty() => {
+			let targets = step.targets();
 			for change in &changes {
+				// Each file it changed opens from above its change.
+				if changes.len() > 1
+					&& let Some(target) = targets.iter().find(|target| Some(&target.path) == change.path.as_ref()) {
+						let open = open_file_button(target);
+						open.set_child(Some(&line_label(&format!("Open {}", omoi_core::files::name_of(&target.path)), &["quiet", "small"])));
+						open.set_halign(gtk::Align::Start);
+						column.append(&open);
+					}
 				column.append(&markdown::change(change, Some(40)));
 			}
 		}

@@ -7,6 +7,7 @@ import {
 	isCustomMessageContent,
 	isUserTurnInitiator,
 	normalizeCustomMessagePayload,
+	USER_TURN_CUSTOM_TYPES,
 } from "./messages";
 import { titleTextFromSkillPrompt } from "./skill-title-input";
 
@@ -66,6 +67,9 @@ export function isUserRequestMessage(message: AgentMessage): boolean {
 export function isUserRequestEntry(entry: TranscriptEntryLike | { type: string }): boolean {
 	if (entry.type === "message" && "message" in entry) return isUserRequestMessage(entry.message);
 	if (entry.type === "custom_message" && "content" in entry) {
+		// Only a user's own message of a turn type starts a turn: its content, left on disk in long history, is read
+		// only for those.
+		if (entry.attribution !== "user" || !USER_TURN_CUSTOM_TYPES.has(entry.customType)) return false;
 		const message = customMessageEntryMessage(entry);
 		return message !== undefined && isUserRequestMessage(message);
 	}

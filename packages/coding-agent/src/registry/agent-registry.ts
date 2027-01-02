@@ -59,6 +59,8 @@ export interface AgentHistorySummary {
 	readOnly?: boolean;
 	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
 	rootSessionId?: string;
+	/** That session's transcript, once a fork, a branch or a move gave it another than this agent's own lies under. */
+	rootSessionFile?: string;
 	/** Durable task output artifact, when the executor wrote one. */
 	outputPath?: string;
 	/** Captured isolated-worktree patch, when patch capture succeeded. */

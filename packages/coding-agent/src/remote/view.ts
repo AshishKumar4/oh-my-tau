@@ -95,9 +95,12 @@ export const TOO_MUCH = `More was typed than waits at once: ${WAITING_INPUT} byt
 /** How a view reaches its client. */
 export interface ViewLink {
 	send(frame: object): void;
-	/** Whether the client's transport takes more now; once it does again, {@link PaneView.drained} is called. */
-	readonly flowing: boolean;
-	/** A command of the client runs, a step at most: what it did shows only after the client heard how it went. */
+	/** A step; `sent` is called once it is on its way, unless the connection ends before. */
+	step(frame: object, sent: () => void): void;
+	/**
+	 * No step goes now: a command of the client runs, a step at most, since what it did shows only after the client heard
+	 * how it went; or the transport takes no more. Once one may go, {@link PaneView.released} is called.
+	 */
 	readonly holding: boolean;
 	/** What the user did in `view`, in order, and the last command whose outcome they could see: for the stream. */
 	input(view: PaneView, input: readonly unknown[], seen: unknown): void;
@@ -193,6 +196,22 @@ export class StepWindow {
 	}
 }
 
+/** A call that can be taken back: what it would reach is let go then, however long the call is kept. */
+interface Revocable {
+	readonly call: () => void;
+	readonly revoke: () => void;
+}
+
+function revocable(call: () => void): Revocable {
+	let then: (() => void) | undefined = call;
+	return {
+		call: () => then?.(),
+		revoke: () => {
+			then = undefined;
+		},
+	};
+}
+
 export class PaneView {
 	readonly v: ViewName;
 	readonly #link: ViewLink;
@@ -220,6 +239,8 @@ export class PaneView {
 	/** The screen changed since the last step. */
 	#changed = true;
 	#sentAt = -STEP_MS;
+	/** The last step, while it waits for the line. */
+	#waiting: Revocable | undefined;
 	#timer: NodeJS.Timeout | undefined;
 	/** What the program copied since the last step. */
 	#clip: string | undefined;
@@ -356,8 +377,8 @@ export class PaneView {
 		this.#changes();
 	}
 
-	/** The client's transport takes more again, or the outcome of its command was told: a step may go. */
-	drained(): void {
+	/** Nothing holds the client's steps any more. */
+	released(): void {
 		this.#next();
 	}
 
@@ -423,9 +444,9 @@ export class PaneView {
 
 	/** Sends what changed as soon as a step may go. */
 	#next(): void {
-		if (!this.#changed || this.#timer || this.#ended || this.#isOver || this.#link.holding) return;
+		if (!this.#changed || this.#timer || this.#waiting || this.#ended || this.#isOver || this.#link.holding) return;
 		const now = performance.now();
-		if (!this.#link.flowing || !this.#window.mayGo(now)) return;
+		if (!this.#window.mayGo(now)) return;
 		const wait = this.#sentAt + STEP_MS - now;
 		if (wait > 0) {
 			this.#timer = setTimeout(() => {
@@ -451,15 +472,23 @@ export class PaneView {
 		this.#sentAt = now;
 		const n = ++this.#n;
 		if (step.pane) this.#moves.push({ n, pane: this.#pane });
-		this.#window.sent(n, now);
-		this.#watchStall();
-		this.#link.send({ v: this.v, n, ...step });
+		// The client has it to answer from when it is on its way: until then the line has other things to carry, and the
+		// next step shows what changed meanwhile.
+		const waiting = revocable(() => {
+			this.#waiting = undefined;
+			this.#window.sent(n, performance.now());
+			this.#watchStall();
+			this.#next();
+		});
+		this.#waiting = waiting;
+		this.#link.step({ v: this.v, n, ...step }, waiting.call);
 	}
 
 	#end(reason: string): void {
 		this.#ended = true;
 		clearTimeout(this.#timer);
 		clearTimeout(this.#stall);
+		this.#waiting?.revoke();
 		this.#stopWatching();
 		if (!this.#closing)
 			this.#link.send({ v: this.v, n: ++this.#n, end: reason, ...(this.#lost ? { lost: true } : {}) });

@@ -5,6 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { daemonEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import { homeRows } from "@oh-my-pi/pi-natives";
+import {
+	agentSessionEndpoint,
+	agentSessionsDir,
+	forgetAgentSession,
+	tellAgentSession,
+} from "@oh-my-pi/pi-coding-agent/remote/agent-sessions";
 import { Hub, type HubSession } from "@oh-my-pi/pi-coding-agent/remote/hub";
 import { sessionEndpoint } from "@oh-my-pi/pi-coding-agent/remote/session-endpoint";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -42,14 +48,14 @@ interface ServedSession {
 /** The transcript a served session keeps for `conversation`. */
 const transcriptOf = (cwd: string, conversation: string) => path.join(cwd, `${conversation}.jsonl`);
 
-function serveSession(pid: number, title: string, cwd: string): ServedSession {
+function serveSession(pid: number, title: string, cwd: string, endpoint = sessionEndpoint(pid)): ServedSession {
 	let conversation = `session-${pid}`;
 	const entries: { id: string }[] = [];
 	let written = 0;
 	let told = Promise.resolve();
 	const followers = new Set<Bun.Socket<{ pending: string }>>();
 	const server = Bun.listen<{ pending: string }>({
-		unix: sessionEndpoint(pid),
+		unix: endpoint,
 		socket: {
 			open(socket) {
 				socket.data = { pending: "" };
@@ -231,6 +237,53 @@ describe.skipIf(process.platform === "win32")("the hub's sessions", () => {
 		expect(listed().map(({ pid }) => pid)).toEqual([process.pid, other.pid].sort((a, b) => a - b));
 		const gone = frames.flatMap(frame => (frame.t === "sessions" && Array.isArray(frame.gone) ? frame.gone : []));
 		expect(gone).toEqual([]);
+	});
+
+	it("lists and serves the sessions of other agents by their agent, and lets them go with their end", async () => {
+		const [codex, ended] = [roomMember("Gamma"), roomMember("Delta")];
+		const tell = (pid: number, agent: string, title: string, running: number) =>
+			tellAgentSession({
+				pid,
+				agent,
+				title,
+				sessionId: `session-${pid}`,
+				sessionFile: null,
+				project: home.join(title),
+				status: "idle",
+				agents: Array.from({ length: running }, (_, at) => ({ id: `A${at}`, status: "running", sessionFile: "" })),
+			});
+		await tell(codex.pid, "codex", "Gamma", 2);
+		await tell(ended.pid, "agy", "Delta", 0);
+		// One that crashed left its state behind, and its process number went to another program.
+		const reused = roomMember("Epsilon");
+		await tell(reused.pid, "pi", "Crashed", 0);
+		const left = path.join(agentSessionsDir(), `${reused.pid}.json`);
+		fs.writeFileSync(
+			left,
+			JSON.stringify({ ...JSON.parse(fs.readFileSync(left, "utf8")), startedAt: Date.now() - 86_400_000 }),
+		);
+		stops.push(() => session.stop());
+		const session = serveSession(codex.pid, "Gamma", home.join("Gamma"), agentSessionEndpoint(codex.pid));
+
+		const { hub, frames, client } = startHub();
+		const listed = () =>
+			hub
+				.sessions()
+				.map(({ agent, title, controllable, runningAgents }) => ({ agent, title, controllable, runningAgents }));
+		await waitFor(() => (listed().some(({ controllable }) => controllable) ? true : undefined), "its socket", 5_000);
+		expect(listed().sort((a, b) => (a.agent === "codex" ? -1 : b.agent === "codex" ? 1 : 0))).toEqual([
+			{ agent: "codex", title: "Gamma", controllable: true, runningAgents: 2 },
+			// Its process runs, and serves nothing yet.
+			{ agent: "agy", title: "Delta", controllable: false, runningAgents: 0 },
+		]);
+		client.receive(JSON.stringify({ op: "open", pid: codex.pid }));
+		client.receive(JSON.stringify({ s: codex.pid, f: { id: "follow", type: "follow" } }));
+		await waitFor(() => (frames.some(frame => frame.s === codex.pid) ? true : undefined), "its frames", 5_000);
+
+		process.kill(ended.pid);
+		await waitFor(() => (listed().length === 1 ? true : undefined), "the end of the process", 5_000);
+		await forgetAgentSession(codex.pid);
+		await waitFor(() => (listed().length === 0 ? true : undefined), "the end of the session", 5_000);
 	});
 
 	it("goes by what the socket says of its conversation, and ends nothing while it and the room disagree", async () => {

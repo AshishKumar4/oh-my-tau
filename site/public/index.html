@@ -2,13 +2,13 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Omoi: coding agents in your terminal, on your Mac and on your iPhone</title>
-<meta name="description" content="Omoi runs coding agents on your computer and shows all of them in one place: in the terminal, in an app for the Mac and Linux, and on the iPhone. A fork of Oh My Pi.">
+<title>Omoi: one place for your coding agents and terminals</title>
+<meta name="description" content="Omoi is one place for your coding agents and terminals. They run on your own computers, and you reach them from a terminal, an app for the Mac and Linux, and an iPhone.">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0e0b11" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#fbf8f5" media="(prefers-color-scheme: light)">
 <meta property="og:title" content="Omoi">
-<meta property="og:description" content="Coding agents in your terminal, on your Mac and on your iPhone.">
+<meta property="og:description" content="One place for your coding agents and terminals.">
 <meta property="og:image" content="https://omoi.sh/og.png">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -20,6 +20,7 @@
 <defs>
 <linearGradient id="dawn" gradientUnits="userSpaceOnUse" x1="10" y1="10" x2="52" y2="56"><stop stop-color="#ffc06a"/><stop offset=".48" stop-color="#ff6a5e"/><stop offset="1" stop-color="#8f5cf7"/></linearGradient>
 <g id="i-file"><path d="M4 1.5h5.2L13 5.3v9.2H4z" fill="currentColor"/><path d="M6 8.2h5M6 10.8h5" stroke="var(--a-chat)" stroke-width="1.1"/></g>
+<g id="i-folder"><path d="M1.5 4a1.4 1.4 0 0 1 1.4-1.4h3l1.7 1.8h5.5A1.4 1.4 0 0 1 14.5 5.8v6.3a1.4 1.4 0 0 1-1.4 1.4H2.9a1.4 1.4 0 0 1-1.4-1.4z" fill="currentColor" stroke="none"/></g>
 <g id="i-term"><rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="currentColor"/><path d="M4.2 6l2 1.9-2 1.9M7.8 10h3" fill="none" stroke="var(--a-chat)" stroke-width="1.3"/></g>
 <g id="i-pen"><path d="M2.5 13.5l.8-3.2 7.6-7.6 2.4 2.4-7.6 7.6z" fill="currentColor"/></g>
 <g id="i-mic"><rect x="5.8" y="1.5" width="4.4" height="8" rx="2.2"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2.3"/></g>
@@ -43,14 +44,14 @@
 <header class="top">
 <a class="home" href="#top" aria-label="Omoi"><svg viewBox="4.59 4.78 50.81 50.81" overflow="visible" aria-hidden="true"><use href="#mark"/></svg>
 <svg class="word" viewBox="0 0 410.93 134" role="img" aria-label="Omoi"><circle cx="47" cy="84.64" r="38.41" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><path d="M122.21 123.05V77.05a30.82 30.82 0 0 1 61.64 0V123.05M183.85 77.05a30.82 30.82 0 0 1 61.64 0V123.05" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><circle cx="320.7" cy="84.64" r="38.41" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><path d="M396.34 123.05V47.14" fill="none" stroke="currentColor" stroke-width="15.18" stroke-linecap="round" stroke-linejoin="round"/><circle cx="396.34" cy="17.08" r="11.84" fill="var(--dot)"/></svg></a>
-<nav aria-label="On this page"><a href="#terminal">Terminal</a><a href="#desk">Mac and Linux</a><a href="#phone">iPhone</a><a href="#agent">Agent</a><a href="#install">Install</a><a href="https://github.com/AshishKumar4/omoi">GitHub</a></nav>
+<nav aria-label="On this page"><a href="#terminal">Terminal</a><a href="#desk">Mac and Linux</a><a href="#phone">iPhone</a><a href="#agents">Agents</a><a href="#install">Install</a><a href="https://github.com/AshishKumar4/omoi">GitHub</a></nav>
 </header>
 
 <main id="top">
 
 <section class="hero">
-<div class="intro"><h1>Coding agents in your terminal, on your Mac and on your iPhone</h1>
-<div><p class="lead">Omoi runs coding agents on your computer and shows all of them in one place. It is my fork of <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. Omoi (思い) is Japanese for a thought or a feeling.</p>
+<div class="intro"><h1>One place for your coding agents and terminals</h1>
+<div><p class="lead">They run on your own computers. You reach all of them from a terminal, an app for the Mac and Linux, and an iPhone. Omoi (思い) is Japanese for a thought or a feeling.</p>
 <div class="run"><code class="cmd">curl -fsSL https://omoi.sh/install | sh</code><button type="button" class="copy">Copy</button></div></div></div>
 <figure class="stage" id="stage" role="img" aria-label="One session shown at once in the terminal, in the Mac app and on the iPhone. A message is typed on the Mac, the answer appears on all three, and a question is answered on the phone.">
 <div class="on-mac frame"><div class="mac" data-mac="hero"></div></div>
@@ -88,6 +89,13 @@
 </div>
 </section>
 
+<section id="agents">
+<div class="words"><h2>The agent you want</h2>
+<p>Choose it when you start: Omoi Agent, Codex, Claude Code, agy, pi or Oh My Pi. Each runs as the program you know, with its own tools, models and settings. The conversation is the same for all of them, on every screen.</p></div>
+<figure class="frame wide" role="img" aria-label="The Omoi app for the Mac. New starts a Codex session, a question of Claude Code is answered, and a change by agy is opened, each in the same kind of conversation."><div class="mac" data-mac="agents"></div></figure>
+<p class="under live" id="agents-says" aria-hidden="true"></p>
+</section>
+
 <section id="reach">
 <div class="words"><h2>How they connect</h2>
 <p>Your devices connect to your computers over your own Tailscale network, or over SSH. No server of mine is in between.</p></div>
@@ -101,8 +109,8 @@
 </section>
 
 <section id="agent">
-<div class="words"><h2>The agent</h2>
-<p>It works with Claude, ChatGPT, Gemini, API keys and local models.</p></div>
+<div class="words"><h2>Omoi Agent</h2>
+<p>The coding agent that comes with Omoi. I build it on <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a>. It works with Claude, ChatGPT, Gemini, API keys and local models.</p></div>
 <div class="cards">
 <article><figure class="pic" data-pic="tools" aria-hidden="true"></figure><h3>Tools a model knows</h3><p>Claude, Codex and Gemini models see the tool names and instructions of their own clients. Omoi runs the tools.</p></article>
 <article><figure class="pic" data-pic="fork" aria-hidden="true"></figure><h3>Shared context</h3><p>A subagent can start as a fork of the conversation. It has read what the agent has read.</p></article>
@@ -116,8 +124,8 @@
 <section id="all">
 <div class="words"><h2>All of it</h2></div>
 <div class="all">
-<div><h3>Sessions</h3><ul><li>Start in any folder, or go on with a saved one</li><li>Sorted by what needs you, what replied, what works</li><li>An alert when a session answers</li><li>Rename, fork, find, end</li><li>Several computers in one app</li></ul></div>
-<div><h3>Conversation</h3><ul><li>Live, with thinking, commands and edits</li><li>Steps fold into one line</li><li>Select text, copy it or comment on it</li><li>Steer, queue, edit what is queued, stop</li><li>Photos, files and dictation</li><li>Tables, code and diffs in color</li></ul></div>
+<div><h3>Sessions</h3><ul><li>Start in any folder, or go on with a saved one</li><li>Omoi Agent, Codex, Claude Code, agy, pi, Oh My Pi</li><li>Sorted by what needs you, what replied, what works</li><li>An alert when a session answers</li><li>Rename, fork, find, end</li><li>Several computers in one app</li></ul></div>
+<div><h3>Conversation</h3><ul><li>Live, with thinking, commands and edits</li><li>Steps fold into one line</li><li>Select text, copy it or comment on it</li><li>Steer, queue, edit what is queued, stop</li><li>Photos, files and dictation</li><li>Open a file an agent names, and its folder</li><li>Tables, code and diffs in color</li></ul></div>
 <div><h3>Terminals</h3><ul><li>Every tmux window, with all its panes</li><li>Your own prefix and keys</li><li>Split, drag, resize</li><li>Mouse, scrollback, copy on select</li></ul></div>
 <div><h3>Agents</h3><ul><li>Subagents, each with its own conversation</li><li>Background jobs that run for hours</li><li>To-dos, goals, plan mode</li><li>An advisor that reads along</li><li>Prompts sent later, or when a limit resets</li></ul></div>
 <div><h3>Tools</h3><ul><li>Files, shell, search, web</li><li>Language servers and a debugger</li><li>A browser, and your desktop</li><li>Python and JavaScript that keep their state</li><li>GitHub, images, SSH</li><li>MCP servers, skills, extensions</li></ul></div>

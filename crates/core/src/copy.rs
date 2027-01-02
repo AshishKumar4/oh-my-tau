@@ -8,6 +8,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::{RawValue, to_raw_value};
 
 use crate::entry::Entry;
 
@@ -312,10 +313,11 @@ impl Note {
 	}
 }
 
+/// A conversation as it is kept, its entries as they are or already written out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Kept {
-	pub entries: Vec<Entry>,
+pub struct Stored<Entries> {
+	pub entries: Entries,
 	pub has_more: bool,
 	/// The last line of the transcript it goes up to; without it the computer sends the conversation anew.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,6 +335,8 @@ pub struct Kept {
 	pub edits_unsettled: Vec<Unsettled>,
 }
 
+pub type Kept = Stored<Vec<Entry>>;
+
 impl Kept {
 	/// What `bytes` hold, when they hold a conversation.
 	pub fn read(bytes: &[u8]) -> Option<Kept> {
@@ -344,9 +348,28 @@ impl Kept {
 		}
 		Some(kept)
 	}
+}
 
+impl<Entries: Serialize> Stored<Entries> {
 	pub fn bytes(&self) -> Vec<u8> {
 		serde_json::to_vec(self).expect("a conversation is JSON")
+	}
+}
+
+/// The entries kept last, each with its JSON: a save writes out only those that came or changed since. One send saves up
+/// to three times, and wrote a few hundred steps anew each time, on the thread that draws.
+#[derive(Debug, Default)]
+pub struct Written(Vec<(Entry, Box<RawValue>)>);
+
+impl Written {
+	pub fn write(&mut self, entries: &[Entry]) -> Vec<&RawValue> {
+		// A conversation grows at its end, and lets go of what it began with.
+		let gone = entries.first().and_then(|first| self.0.iter().position(|(entry, _)| entry.id == first.id)).unwrap_or(self.0.len());
+		self.0.drain(..gone);
+		let same = self.0.iter().zip(entries).take_while(|((before, _), now)| before == *now).count();
+		self.0.truncate(same);
+		self.0.extend(entries[same..].iter().map(|entry| (entry.clone(), to_raw_value(entry).expect("an entry is JSON"))));
+		self.0.iter().map(|(_, json)| &**json).collect()
 	}
 }
 
@@ -374,6 +397,21 @@ mod tests {
 		assert_eq!(Kept::read(&older.bytes()), Some(kept(vec![entry("c", None), entry("d", None)], true)));
 		let own = kept(vec![entry("a", None), entry("d", Some("notice"))], false);
 		assert_eq!(Kept::read(&own.bytes()), Some(own));
+	}
+
+	/// What is put together from saves before is what one save of it all would be, whatever came, changed or went.
+	#[test]
+	fn entries_written_bit_by_bit_are_the_list() {
+		let entry = |id: usize, text: &str| Entry { summary: Some(text.to_owned()), ..Entry::new("message", &format!("e{id}"), None) };
+		let all: Vec<Entry> = (0..9).map(|id| entry(id, "a \"word\", ü")).collect();
+		let mut changed = all.clone();
+		changed[4] = entry(4, "another");
+		let lists: [&[Entry]; 11] = [&[], &all[..3], &all[..3], &all[..7], &all[2..8], &changed[2..8], &changed[4..], &all[..2], &all[6..], &[], &all];
+		let mut written = Written::default();
+		for (step, entries) in lists.into_iter().enumerate() {
+			let bytes = Stored { entries: written.write(entries), has_more: true, ..Stored::default() }.bytes();
+			assert_eq!(String::from_utf8(bytes), String::from_utf8(Kept { entries: entries.to_vec(), has_more: true, ..Kept::default() }.bytes()), "step {step}");
+		}
 	}
 
 	/// A copy the Swift app wrote reads as the core's own: numbers and flags by their names, a change on its way, the

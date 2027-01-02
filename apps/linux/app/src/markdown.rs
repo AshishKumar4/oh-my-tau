@@ -14,7 +14,7 @@ pub fn escape(text: &str) -> String {
 	glib::markup_escape_text(text).to_string()
 }
 
-fn ink_tint(ink: Ink) -> Tint {
+pub(crate) fn ink_tint(ink: Ink) -> Tint {
 	match ink {
 		Ink::Keyword => Tint::Keyword,
 		Ink::String => Tint::String,
@@ -60,6 +60,11 @@ pub fn output_markup(text: &str) -> String {
 	painted(text, &output_spans(text))
 }
 
+/// What a link to a file of the computer is to a label: `omoi-file:open:12:20:src/a.rs`, the lines 0 where none.
+/// A click on it asks the part it is in to open it (`files.open`), or, where code may name no file, to find it first
+/// (`files.find`).
+const FILE_LINK: &str = "omoi-file:";
+
 /// Emphasis, code and links of one line of Markdown.
 pub fn inline_markup(text: &str) -> String {
 	let mut out = String::new();
@@ -69,6 +74,11 @@ pub fn inline_markup(text: &str) -> String {
 		let style = &run.style;
 		if let Some(link) = &style.link {
 			open.push_str(&format!("<a href=\"{}\">", escape(link)));
+			close.insert_str(0, "</a>");
+		} else if let Some(file) = &style.file {
+			let (first, last) = file.target.lines.map_or((0, 0), |lines| (lines.first, lines.last));
+			let how = if file.is_link { "open" } else { "find" };
+			open.push_str(&format!("<a href=\"{}\">", escape(&format!("{FILE_LINK}{how}:{first}:{last}:{}", file.target.path))));
 			close.insert_str(0, "</a>");
 		}
 		if style.code {
@@ -106,6 +116,14 @@ pub fn text_label(markup: &str, classes: &[&str]) -> gtk::Label {
 	label.set_markup(markup);
 	// A selectable label takes the focus on a click, and would select all of it then.
 	label.set_focus_on_click(false);
+	label.connect_activate_link(|label, uri| {
+		let Some((how, rest)) = uri.strip_prefix(FILE_LINK).and_then(|rest| rest.split_once(':')) else { return glib::Propagation::Proceed };
+		let mut parts = rest.splitn(3, ':');
+		let (Some(first), Some(last), Some(path)) = (parts.next(), parts.next(), parts.next()) else { return glib::Propagation::Stop };
+		let number = |text: &str| text.parse::<i32>().unwrap_or(0);
+		let _ = label.activate_action(&format!("files.{how}"), Some(&(path.to_owned(), number(first), number(last)).to_variant()));
+		glib::Propagation::Stop
+	});
 	label
 }
 

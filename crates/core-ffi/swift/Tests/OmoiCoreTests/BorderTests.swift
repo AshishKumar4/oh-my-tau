@@ -141,3 +141,15 @@ private func carried(_ frame: String) -> Data { Data(#"{"s":1,"f":\#(frame)}"#.u
 	let note = try #require(memory.files["note-1"])
 	#expect(String(decoding: note, as: UTF8.self).contains("/work/app") && String(decoding: note, as: UTF8.self).contains("as it starts"))
 }
+
+/// What the core decides of files crosses as it decides it: a link's file and lines, where it is, how it is shown, and
+/// a folder's entries in their order.
+@Test func filesCrossAsTheCoreReadsThem() {
+	let target = fileLinkTarget(address: "file:///home/a/My%20Notes.md#L10-L20")
+	#expect(target?.path == "/home/a/My Notes.md" && target?.firstLine == 10 && target?.lastLine == 20)
+	#expect(fileCodeTarget(code: "x.map") == nil)
+	#expect(fileWholePath(path: "src/../a.rs", folder: "~/work", home: "/home/a") == "/home/a/work/a.rs")
+	#expect(fileKind(name: "scan", head: Data("%PDF-1.7".utf8)) == .pdf)
+	let entries = [FileEntry(name: "b.md", kind: .file, size: 2, mtime: 1, link: false), FileEntry(name: "src", kind: .folder, size: 0, mtime: 0, link: false)]
+	#expect(fileEntriesArranged(entries: entries, order: .name, descending: false, hidden: false, typed: "").map(\.name) == ["src", "b.md"])
+}

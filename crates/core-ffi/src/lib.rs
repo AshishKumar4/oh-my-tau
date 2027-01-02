@@ -12,7 +12,7 @@ use omoi_core::entry::{AgentRun, Block, Entry, Facts, Job, Message, NoticeFile, 
 use omoi_core::list::{Section, Sign};
 use omoi_core::tally::{ChangedFile, Done, Tally};
 use omp_rpc::{
-	ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
+	AgentMode, AgentModeApproval, ConfiguredThinkingLevel, RpcNotification, FollowAgent, FollowGoal, FollowModel, FollowPin, FollowRetry, FollowStatus, FollowTaken, FollowWaiting, FollowWaitingKind, GoalStatus,
 	SubagentStatus, TodoItem, TodoPhase, TodoStatus, UsageLimitLowPriority, UsageLimitState, UsageLimitWrapUp,
 };
 use serde_json::{Map, Value};
@@ -21,6 +21,7 @@ uniffi::setup_scaffolding!();
 
 #[cfg(test)]
 mod any_text;
+mod files;
 mod look;
 mod notes;
 mod questions;
@@ -241,6 +242,7 @@ pub struct ReplyBlock {
 	pub tool: Option<String>,
 	pub intent: Option<String>,
 	pub lines: i64,
+	pub steps: u32,
 }
 
 #[uniffi::remote(Record)]
@@ -326,6 +328,22 @@ pub struct FollowStatus {
 	pub waiting: Option<Vec<FollowWaiting>>,
 	pub taken: Option<Vec<FollowTaken>>,
 	pub asking: Option<bool>,
+	pub can: Option<Vec<String>>,
+	pub mode: Option<AgentMode>,
+	pub pins: Option<Vec<FollowPin>>,
+	pub problem: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct AgentMode {
+	pub approval: AgentModeApproval,
+	pub plan: bool,
+}
+
+#[uniffi::remote(Enum)]
+pub enum AgentModeApproval {
+	Yolo,
+	Ask,
 }
 
 #[uniffi::remote(Record)]
@@ -435,6 +453,12 @@ pub struct FollowRetry {
 	pub of: i64,
 	pub at: f64,
 	pub error: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct FollowPin {
+	pub text: String,
+	pub at: f64,
 }
 
 #[uniffi::remote(Record)]
@@ -564,6 +588,8 @@ pub struct ConversationState {
 	pub session_id: Option<String>,
 	pub is_current: bool,
 	pub is_asking: bool,
+	/// What shows is what is now, as far as the computer told.
+	pub shows_now: bool,
 	pub has_more: bool,
 	pub has_ended: bool,
 	pub held_messages: u64,
@@ -572,6 +598,11 @@ pub struct ConversationState {
 	/// The session's own process changes a waiting message, and takes one back, by its number: its `ready` says so.
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
+	/// The agent was asked and has not begun to answer, and no step of its runs.
+	pub is_thinking: bool,
+	/// Our messages it has though the conversation does not show them yet, by number: they stand before its thinking,
+	/// and the others after it.
+	pub with_agent: Vec<String>,
 }
 
 impl From<conversation::State> for ConversationState {
@@ -580,12 +611,15 @@ impl From<conversation::State> for ConversationState {
 			session_id: state.session_id,
 			is_current: state.is_current,
 			is_asking: state.is_asking,
+			shows_now: state.shows_now,
 			has_more: state.has_more,
 			has_ended: state.has_ended,
 			held_messages: u64::try_from(state.held_messages).expect("a count fits 64 bits"),
 			is_settled: state.is_settled,
 			can_edit_waiting: state.can_edit_waiting,
 			can_remove_waiting: state.can_remove_waiting,
+			is_thinking: state.is_thinking,
+			with_agent: state.with_agent,
 		}
 	}
 }
@@ -886,11 +920,14 @@ impl Core {
 		self.update(|core| core.folder = folder)
 	}
 
-	/// A note of this process and folder from before a restart, as `Effect::Note` kept it; false for bytes that hold none.
-	pub fn restore(&self, note: Vec<u8>) -> bool {
-		let Some(note) = copy::Note::read(&note) else { return false };
-		self.core().restore(note);
-		true
+	/// A note of this process and folder from before a restart, as `Effect::Note` kept it; bytes that hold none change
+	/// nothing.
+	pub fn restore(&self, note: Vec<u8>) -> Update {
+		self.update(|core| {
+			if let Some(note) = copy::Note::read(&note) {
+				core.restore(note);
+			}
+		})
 	}
 
 	pub fn take_draft(&self) -> Option<Draft> {
@@ -922,6 +959,13 @@ impl Core {
 	pub fn discard(&self, id: String) -> Update {
 		self.update(|core| core.discard(&id))
 	}
+
+	/// Pins `text` word for word for the agent and every subagent (`/keep`), as a command typed in the message field
+	/// goes; `id` is its number, as a message's.
+	pub fn pin(&self, id: String, text: String) -> Update {
+		self.update(|core| core.pin(id, &text))
+	}
+
 
 	pub fn retry(&self, id: String) -> Update {
 		self.update(|core| core.retry(&id))
@@ -1067,6 +1111,19 @@ pub fn quick_starts(recent: Vec<u8>, most: u32) -> Result<Vec<QuickStart>, Frame
 		.into_iter()
 		.map(|start| QuickStart { cwd: start.cwd, icon: start.icon, name: start.name, session_id: start.session_id, title: start.title })
 		.collect())
+}
+
+/// The sign of an agent that is not Omoi Agent, and the place of its color among the tints of a theme.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AgentMark {
+	pub sign: String,
+	pub tint: u32,
+}
+
+#[uniffi::export]
+pub fn agent_mark(agent: String) -> AgentMark {
+	let (sign, tint) = omoi_core::list::agent_mark(&agent);
+	AgentMark { sign, tint: tint as u32 }
 }
 
 /// The list of every computer given, in the one order of every client (crates/core list.rs); bytes that hold no list

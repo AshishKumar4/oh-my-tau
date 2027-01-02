@@ -421,6 +421,39 @@ fn what_changed_keeps_a_copy_that_is_the_conversation() {
 	assert_eq!(conversation.changes(), [Change::Appended { block: 0, text: " word".into() }]);
 }
 
+/// Hours of work in one reply, as agy writes it: all the agent said shows while it goes on, and what it did long ago
+/// between its words is counted, for a view that followed all along and for one that comes to it.
+#[test]
+fn a_reply_of_hours_shows_all_the_agent_said() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	let mut kept = Mirror::default();
+	let mut frames = vec![json!({"type": "live", "phase": "start"})];
+	for round in 0..60 {
+		frames.push(json!({"type": "live", "phase": "text", "text": format!("Found {round}")}));
+		for _ in 0..4 {
+			frames.push(json!({"type": "live", "phase": "tool", "tool": "bash"}));
+			frames.push(json!({"type": "live", "code": "ls", "intent": "List", "lines": 1}));
+			frames.push(json!({"type": "live", "phase": "thinking", "thinking": "Hm"}));
+		}
+	}
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	for frame in &frames {
+		app.receive(&mut conversation, frame.clone());
+		kept.take(&mut conversation);
+		kept.is(&conversation);
+	}
+	let followed = conversation.reply().expect("a reply").clone();
+	app.receive(&mut conversation, json!({"type": "snapshot", "snapshot": {"entries": [], "reset": true, "hasMore": false, "status": {"sessionId": "a"}, "reply": frames}}));
+	for reply in [&followed, conversation.reply().expect("a reply")] {
+		let said: Vec<&str> = reply.blocks.iter().filter(|block| block.kind == BlockKind::Text).map(|block| block.text.as_str()).collect();
+		assert_eq!(said, (0..60).map(|round| format!("Found {round}")).collect::<Vec<_>>());
+		assert_eq!(reply.blocks.iter().map(|block| block.steps).sum::<u32>(), 240);
+		assert!(reply.blocks.len() < 160, "{} blocks for 60 rounds", reply.blocks.len());
+	}
+	assert_eq!(followed.blocks.last(), conversation.reply().and_then(|reply| reply.blocks.last()));
+}
+
 /// A turn is told again only when it changed: an entry at the end tells the last turn; a result that ends a call of
 /// an earlier turn, after a new message, tells that turn and those after it; each as the turns the core builds.
 #[test]
@@ -468,6 +501,33 @@ fn a_frame_is_read_from_its_bytes() {
 	assert!(conversation.changes().is_empty());
 	conversation.read(br#"{"type": "entry", "entry": {"type": "message", "id": "e1", "message": {"role": "user", "content": []}}}"#).expect("a frame");
 	assert_eq!(conversation.entries().len(), 1);
+}
+
+/// What a command sent from here answered is a quiet notice, as the terminal shows it; a pin goes as a typed command
+/// goes; what is pinned for the agents is in the status, whole, until the computer says none is.
+#[test]
+fn a_command_answers_quietly_and_the_pins_are_the_computers() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![], true, false, json!({"sessionId": "a"})));
+	app.receive(&mut conversation, json!({"type": "command_output", "text": "Kept: Never push.\nIt stays word for word through every compaction.\n"}));
+	let notice = conversation.notices().last().expect("a notice");
+	assert!(!notice.is_problem && notice.text == "Kept: Never push.\nIt stays word for word through every compaction.");
+	app.receive(&mut conversation, status(json!({"pins": [{"text": "Never push.\nAsk first.", "at": 1.0}, {"text": "Tests first.", "at": 2.0}]})));
+	let texts = |conversation: &Conversation| conversation.status().pins.iter().flatten().map(|pin| pin.text.clone()).collect::<Vec<_>>();
+	assert_eq!(texts(&conversation), ["Never push.\nAsk first.", "Tests first."]);
+	app.receive(&mut conversation, status(json!({"working": true})));
+	assert_eq!(texts(&conversation).len(), 2);
+	// A pin goes as the command typed in the message field goes, and the session answers a command that asks no agent.
+	let command = || Ok(json!({"agentInvoked": false}));
+	let sent = |app: &App| app.prompts().iter().map(|prompt| prompt.message.clone()).collect::<Vec<_>>();
+	conversation.pin(id(), "Tests first.\nAlways.");
+	app.run(&mut conversation);
+	assert_eq!(sent(&app), ["/keep Tests first.\nAlways."]);
+	app.answer(&mut conversation, command());
+	assert!(conversation.outbox().is_empty());
+	app.receive(&mut conversation, status(json!({"pins": null})));
+	assert!(conversation.status().pins.is_none() && conversation.pins().is_empty());
 }
 
 /// The status is told whole only when it changed, and the agents are the computer's: whole in a snapshot and without
@@ -949,6 +1009,7 @@ fn while_the_computer_asks_another_conversation_is_kept_unseen() {
 	// The file's page tells of a fork and of newer entries: kept unseen.
 	app.receive(&mut conversation, snapshot(vec![said("e1"), said("e2")], true, false, json!({"sessionId": "b", "asking": true, "title": "Busy"})));
 	assert!(conversation.is_asking() && conversation.status().title.as_deref() == Some("Busy"));
+	assert!(conversation.is_current() && !conversation.state().shows_now, "the copy shows, not what is now");
 	assert!(conversation.entries().iter().map(|entry| entry.id.as_str()).eq(["e1"]) && conversation.session_id() == Some("a"));
 	assert!(conversation.outbox()[0].taken && app.disk.get("a") == copy_of_a.as_ref() && !app.disk.contains_key("b"));
 	// Meanwhile the file tells more, and a status from it names the fork and a line without our message: kept unseen, and
@@ -972,6 +1033,24 @@ fn while_the_computer_asks_another_conversation_is_kept_unseen() {
 	let kept_a = app.kept("a").expect("a's copy");
 	assert!(kept_a.entries.iter().all(|entry| entry.id == "e1") && kept_a.outbox.iter().any(|message| message.text == "written while it asks"));
 	assert!(app.prompts().is_empty());
+}
+
+/// What shows is what is now once the file told of it while the session is asked: its newer entries, or that there are
+/// none. A file that could not be read tells nothing, though it is the same conversation.
+#[test]
+fn what_shows_is_now_only_where_the_computer_told_it() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a"})));
+	assert!(conversation.state().shows_now);
+	for (page, reset, is_now) in [(vec![said("e2")], false, true), (vec![], false, true), (vec![], true, false)] {
+		app.breaks(&mut conversation);
+		assert!(!conversation.state().shows_now);
+		app.receive(&mut conversation, snapshot(page, reset, false, json!({"sessionId": "a", "asking": true})));
+		assert_eq!(conversation.state().shows_now, is_now);
+	}
+	app.receive(&mut conversation, snapshot(vec![], false, false, json!({"sessionId": "a"})));
+	assert!(conversation.state().shows_now);
 }
 
 /// A break whose history is not read yet holds back only what went out before it: a message sent after it, and taken
@@ -1011,6 +1090,25 @@ fn a_gap_is_read_before_anything_is_concluded() {
 	let Command::History(_) = app.answer(&mut conversation, Ok(page)) else { panic!("the page above") };
 	assert!(conversation.outbox().is_empty() && app.kept("a").is_some_and(|kept| kept.gap.is_none()));
 	assert!(app.calls.is_empty());
+}
+
+/// A message went out as the line broke and never arrived, and much was written meanwhile: once the pages above tell
+/// that it is nowhere, it goes again under its number by itself.
+#[test]
+fn what_never_arrived_goes_again_once_the_gap_is_read() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.receive(&mut conversation, snapshot(vec![said("e1")], true, false, json!({"sessionId": "a", "taken": []})));
+	let number = app.send(&mut conversation, "lost on the way");
+	assert_eq!(app.prompts().len(), 1);
+	app.breaks(&mut conversation);
+	app.receive(&mut conversation, snapshot(vec![said("e9")], true, true, json!({"sessionId": "a", "taken": []})));
+	app.run(&mut conversation);
+	assert!(app.prompts().is_empty());
+	let page = json!({"entries": [said("e1"), said("e5")], "leafId": null, "hasMore": true});
+	let Command::History(_) = app.answer(&mut conversation, Ok(page)) else { panic!("the page above") };
+	app.run(&mut conversation);
+	assert_eq!(app.prompts().iter().map(|prompt| (prompt.message.as_str(), prompt.submission.as_deref())).collect::<Vec<_>>(), [("lost on the way", Some(number.as_str()))]);
 }
 
 // MARK: Changes of a waiting message (CONTRACT 3e)
@@ -1534,6 +1632,42 @@ fn a_change_saved_after_the_session_closed_does_not_go() {
 	assert!(conversation.is_settled());
 }
 
+/// What the agent thinks about stands before its thinking: a message it has, though the conversation does not show it yet,
+/// and not one that waits in the line until it is done.
+#[test]
+fn the_agent_thinks_about_the_messages_it_has() {
+	let mut pc = Pc { edits: true, entries: vec![user("u1", "how are you", None), said("e1")], ..Pc::knowing_numbers() };
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	app.follow(&mut conversation, &mut pc);
+	app.receive(&mut conversation, json!({"type": "ready", "supportsEditQueuedMessage": true, "supportsRemoveWaitingMessage": true}));
+	let thinks = |conversation: &Conversation| (conversation.state().is_thinking, conversation.state().with_agent);
+	assert_eq!(thinks(&conversation), (false, vec![]));
+
+	// The last answer is whole, so an agent that starts to work does so for the message on its way.
+	let first = app.send(&mut conversation, "testing 123");
+	app.receive(&mut conversation, status(json!({"working": true})));
+	assert_eq!(thinks(&conversation), (true, vec![first.clone()]));
+	app.exchange(&mut conversation, &mut pc);
+	assert_eq!(thinks(&conversation), (true, vec![]), "it stands in the line");
+	pc.reading.insert(first.clone());
+	app.receive(&mut conversation, status(pc.status()));
+	assert_eq!(thinks(&conversation), (true, vec![first.clone()]), "the agent has it");
+
+	// Another waits behind it, and the first gets its place in the conversation.
+	let second = app.send(&mut conversation, "and then this");
+	app.exchange(&mut conversation, &mut pc);
+	assert_eq!(thinks(&conversation), (true, vec![first.clone()]));
+	app.receive(&mut conversation, entry(user("u2", "testing 123", Some(&first))));
+	assert_eq!(thinks(&conversation), (true, vec![]), "only {second} is on its way, and it waits");
+
+	// A step runs: it does that, and thinks again once its result is there.
+	app.receive(&mut conversation, entry(json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}}]}})));
+	assert!(!thinks(&conversation).0);
+	app.receive(&mut conversation, entry(json!({"type": "message", "id": "r1", "message": {"role": "toolResult", "toolCallId": "c1", "toolName": "bash", "content": [{"type": "text", "text": "done"}]}})));
+	assert_eq!(thinks(&conversation), (true, vec![]));
+}
+
 /// A message in the computer's line that the conversation has already is not in the line: the computer tells that it
 /// waits no more a moment after its entry, and the views know it for one that is shown.
 #[test]
@@ -1569,6 +1703,27 @@ fn a_message_written_down_as_its_session_is_let_go_did_not_go() {
 	assert!(conversation.outbox()[0].problem.is_none(), "not doubted: {:?}", conversation.outbox()[0].problem);
 	let (_, command) = app.calls.pop_front().expect("it goes once followed again");
 	assert!(matches!(command, Command::Prompt(prompt) if prompt.message == "one"));
+}
+
+/// The app lets go of a session while the answer to its follow is on its way to the core: nobody hears the session any
+/// more, so the answer does not make it current. Opened again, it is followed.
+#[test]
+fn an_answer_that_comes_after_the_session_was_let_go_makes_it_not_current() {
+	let mut app = App::default();
+	let mut conversation = app.open(1, Some("a"));
+	conversation.follow();
+	app.run(&mut conversation);
+	let (late, _) = app.calls.pop_front().expect("a follow");
+	conversation.lost_connection();
+	conversation.goes_on(1);
+	conversation.follow();
+	app.run(&mut conversation);
+	let page = |text: &str| json!({"entries": [said(text)], "reset": true, "hasMore": false, "status": {"sessionId": "a"}});
+	conversation.answered(late, Ok(Some(page("old"))));
+	app.run(&mut conversation);
+	assert!(!conversation.is_current() && conversation.is_following());
+	app.answer(&mut conversation, Ok(page("new")));
+	assert!(conversation.is_current() && conversation.entries().last().is_some_and(|entry| entry.id == "new"));
 }
 
 /// A follow is asked of a session only when it is not current: the app asks whenever its list or its connection may

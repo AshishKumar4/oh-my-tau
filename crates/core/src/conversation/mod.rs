@@ -10,7 +10,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use omp_rpc::{
-	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowSnapshot, FollowStatus, GetEntryCommand, GetHistoryPageCommand,
+	EditQueuedMessageCommand, FollowAgent, FollowCommand, FollowPin, FollowSnapshot, FollowStatus, GetEntryCommand, GetHistoryPageCommand,
 	HistoryPage, LiveFrame, NotifyType, PromptCommand, RemoveWaitingMessageCommand, ReplyPhase, RpcAgentEvent, RpcNotification,
 	RpcResponse, encode_command,
 };
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub use self::sending::{EditError, InLine, Ours};
-use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Unsettled, kept_from};
+use crate::copy::{Edit, Found, Image, Kept, NotTaken, Note, Pending, Stored, Unsettled, Written, kept_from};
 use crate::entry::Entry;
 use crate::rows::Row;
 use crate::tally::Tally;
@@ -69,6 +69,8 @@ pub struct ReplyBlock {
 	/// What the call is for.
 	pub intent: Option<String>,
 	pub lines: i64,
+	/// The calls it is: one, or more of long ago (`Reply::fold`); none for what it thinks or says.
+	pub steps: u32,
 }
 
 /// The reply being written, in the order it comes: some models think, speak and work in turns within one reply.
@@ -78,9 +80,28 @@ pub struct Reply {
 }
 
 impl Reply {
+	/// The newest blocks, which stay as they came.
+	const WHOLE: usize = 40;
+
 	fn begin(&mut self, kind: BlockKind) {
 		let id = self.blocks.last().map_or(0, |block| block.id + 1);
-		self.blocks.push(ReplyBlock { id, kind, text: String::new(), tool: None, intent: None, lines: 0 });
+		self.blocks.push(ReplyBlock { id, kind, text: String::new(), tool: None, intent: None, lines: 0, steps: u32::from(kind == BlockKind::Call) });
+	}
+
+	/// Of what came before the newest blocks, all the agent said stays, and what it did between is one block: agy writes
+	/// hours of work as one reply, hundreds of calls with words to the user between them. Tells whether that changed any.
+	fn fold(&mut self) -> bool {
+		let known = self.blocks.len();
+		let newest = self.blocks.split_off(known.saturating_sub(Self::WHOLE));
+		for block in std::mem::take(&mut self.blocks) {
+			match (block.kind, self.blocks.last_mut().filter(|last| last.kind == BlockKind::Call)) {
+				(BlockKind::Thinking, _) => {}
+				(BlockKind::Call, Some(last)) => (last.steps, last.tool) = (last.steps + block.steps, block.tool),
+				_ => self.blocks.push(block),
+			}
+		}
+		self.blocks.extend(newest);
+		self.blocks.len() < known
 	}
 
 	fn current(&mut self, kind: BlockKind) -> &mut ReplyBlock {
@@ -142,6 +163,7 @@ impl Reply {
 		for frame in frames {
 			reply.add(frame);
 		}
+		reply.fold();
 		reply
 	}
 }
@@ -171,6 +193,10 @@ pub struct State {
 	/// The computer answered from the session's file and asks the session meanwhile (CONTRACT 3d): the copy shows, what
 	/// is written waits, and nothing is concluded of messages on their way.
 	pub is_asking: bool,
+	/// What shows is what is now, as far as the computer told: from the session, or while it is asked from its file. Not
+	/// where that page does not show, being of another conversation or of one the app does not know yet, nor where the
+	/// file told nothing.
+	pub shows_now: bool,
 	/// Older entries precede the first one.
 	pub has_more: bool,
 	pub has_ended: bool,
@@ -182,6 +208,11 @@ pub struct State {
 	/// its `ready` says so, after each follow. Neither until it came, nor elsewhere (`omp --mode rpc`, an older session).
 	pub can_edit_waiting: bool,
 	pub can_remove_waiting: bool,
+	/// The agent was asked and has not begun to answer, and no step of its runs.
+	pub is_thinking: bool,
+	/// Our messages it has though the conversation does not show them yet, by number: it thinks about these, so they
+	/// stand before that, and the others, which wait until it is done, after it.
+	pub with_agent: Vec<String>,
 }
 
 /// What changed for the views, by kind: only this crosses to an app that keeps its own copy, never the whole
@@ -461,6 +492,7 @@ pub struct Conversation {
 	/// Saves asked for and not answered yet, by their number, with the conversation each keeps.
 	unsaved: BTreeMap<u64, String>,
 	saves: u64,
+	written: Written,
 	calls: u64,
 	/// Calls out and not answered yet, and what each is for.
 	purposes: BTreeMap<u64, Purpose>,
@@ -539,6 +571,7 @@ impl Conversation {
 			effects: Vec::new(),
 			unsaved: BTreeMap::new(),
 			saves: 0,
+			written: Written::default(),
 			calls: 0,
 			purposes: BTreeMap::new(),
 			opening: None,
@@ -633,19 +666,64 @@ impl Conversation {
 		self.status.asking == Some(true)
 	}
 
+	fn shows_now(&self) -> bool {
+		// Of its page the file told nothing new, where it goes on from what the app knows.
+		let is_same = self.early.as_ref().is_some_and(|early| !early.reset && early.entries.is_empty() && self.status.session_id == self.session_id);
+		self.is_current && (!self.is_asking() || self.known.is_some() || is_same)
+	}
+
 	pub fn state(&self) -> State {
 		State {
 			session_id: self.session_id.clone(),
 			is_current: self.is_current,
 			is_asking: self.is_asking(),
+			shows_now: self.shows_now(),
 			has_more: self.has_more,
 			has_ended: self.has_ended,
 			held_messages: self.held_messages(),
 			is_settled: self.is_settled(),
 			can_edit_waiting: self.edits_allowed,
 			can_remove_waiting: self.removes_allowed,
+			is_thinking: self.is_thinking(),
+			with_agent: self.with_agent(),
 		}
 	}
+
+	fn is_thinking(&self) -> bool {
+		let answers = self.reply.as_ref().is_some_and(|reply| !reply.blocks.is_empty());
+		let runs = self.turns.last().and_then(|turn| turn.steps().last()).is_some_and(|step| step.result.is_none());
+		self.is_working() && !answers && !runs
+	}
+
+	fn with_agent(&self) -> Vec<String> {
+		if !self.is_working() {
+			return Vec::new();
+		}
+		let in_line = |message: &Pending| self.status.waiting.iter().flatten().any(|item| item.submission.as_deref() == Some(&message.id));
+		let here: Vec<&Pending> = self.outbox.iter().filter(|message| message.sent && message.problem.is_none() && !message.in_doubt && !message.taken_back && !in_line(message)).collect();
+		// The computer that changes or takes back by number tells its whole line: what it took and is not in it, the agent has.
+		let has: Vec<String> = here.iter().filter(|message| message.taken && (self.edits_allowed || self.removes_allowed)).map(|message| message.id.clone()).collect();
+		if !has.is_empty() {
+			return has;
+		}
+		// Its last turn is over, and it works: for the first of them, though the computer did not tell of that one yet.
+		let is_over = self.turns.last().is_some_and(|turn| matches!(turn.work.iter().rfind(|work| !matches!(work, Work::Event(_))), Some(Work::Said { .. })));
+		here.first().filter(|_| is_over || self.turns.is_empty()).map(|message| message.id.clone()).into_iter().collect()
+	}
+
+	/// What the user pinned for the agents, in order; none in a session of an older omp.
+	pub fn pins(&self) -> &[FollowPin] {
+		self.status.pins.as_deref().unwrap_or_default()
+	}
+
+	/// Pins `text` word for word for the agent and every subagent, as the command `/keep` typed in the message field
+	/// does. `id` is its number, as a message's.
+	pub fn pin(&mut self, id: String, text: &str) {
+		self.send(id, format!("/keep {text}"), Vec::new(), false);
+	}
+
+	// An unpin goes to the computer itself (`hub::Request::Unpin`), by when the pin was pinned: two devices that drop
+	// the same one drop that one.
 
 	/// Why what waits to go out is not on disk, when it is not: it is lost if the app ends before it goes.
 	pub fn unkept(&self) -> Option<String> {
@@ -773,6 +851,8 @@ impl Conversation {
 			Wired::Answered(call, result) => self.answer(call, result),
 			Wired::LostConnection => {
 				(self.is_current, self.following) = (false, false);
+				// What a follow of before is answered yet tells of a session nobody hears any more.
+				self.purposes.retain(|_, purpose| !matches!(purpose, Purpose::Follow));
 				self.save();
 			}
 			Wired::Interrupted => {
@@ -853,15 +933,20 @@ impl Conversation {
 				self.edits_allowed = ready.supports_edit_queued_message == Some(true);
 				self.removes_allowed = ready.supports_remove_waiting_message == Some(true);
 			}
-			RpcNotification::RpcAgentEvent(RpcAgentEvent::Notice(notice)) => {
-				let keep = self.notices.len().saturating_sub(4);
-				self.notices.drain(..keep);
-				let id = self.notices.last().map_or(0, |last| last.id + 1);
-				self.notices.push(Notice { id, is_problem: notice.level != NotifyType::Info, text: notice.message });
-				self.changes.push(Change::Notices(self.notices.clone()));
-			}
+			RpcNotification::RpcAgentEvent(RpcAgentEvent::Notice(notice)) => self.notice(notice.level != NotifyType::Info, notice.message),
+			// What a command sent from here answered, as `/keep` tells what it kept: quiet, as the terminal shows it.
+			RpcNotification::CommandOutput(output) => self.notice(false, output.text.trim_end().to_owned()),
 			_ => {}
 		}
+	}
+
+	/// Something to know, after the last ones.
+	fn notice(&mut self, is_problem: bool, text: String) {
+		let keep = self.notices.len().saturating_sub(4);
+		self.notices.drain(..keep);
+		let id = self.notices.last().map_or(0, |last| last.id + 1);
+		self.notices.push(Notice { id, is_problem, text });
+		self.changes.push(Change::Notices(self.notices.clone()));
 	}
 
 	fn status_frame(&mut self, changes: Map<String, Value>) {
@@ -1258,8 +1343,13 @@ impl Conversation {
 		if frame.phase == Some(ReplyPhase::Start) || self.reply.is_none() {
 			self.set_reply(Some(Reply::default()));
 		}
-		let changes = self.reply.as_mut().map(|reply| reply.add(frame)).unwrap_or_default();
-		self.changes.extend(changes);
+		let Some(reply) = &mut self.reply else { return };
+		let changes = reply.add(frame);
+		if reply.fold() {
+			self.changes.push(Change::Reply(Some(reply.clone())));
+		} else {
+			self.changes.extend(changes);
+		}
 	}
 
 	/// The fields of a status that changed; `agents` as the status tells them, if it names them: all of them, or, when
@@ -1476,6 +1566,8 @@ impl Conversation {
 					self.listed(true);
 				}
 				self.save();
+				// What never arrived goes again now: nothing else may come that would send it.
+				self.deliver();
 			} else if !older.is_empty() {
 				self.fill_gap();
 			}
@@ -1509,20 +1601,23 @@ impl Conversation {
 			return None;
 		}
 		self.is_kept = true;
+		let mut written = std::mem::take(&mut self.written);
 		let (entries, has_more) = self.known();
 		let start = kept_from(entries);
-		let kept = Kept {
-			entries: entries[start..].to_vec(),
+		let bytes = Stored {
+			entries: written.write(&entries[start..]),
 			has_more: has_more || start > 0,
 			leaf: self.leaf.clone(),
 			outbox: self.outbox.clone(),
 			gap: self.gap.clone(),
 			edits_not_taken: self.edits_not_taken.clone(),
 			edits_unsettled: self.edits_unsettled.clone(),
-		};
+		}
+		.bytes();
+		self.written = written;
 		self.saves += 1;
 		self.unsaved.insert(self.saves, session_id.clone());
-		self.effects.push(Effect::Save { conversation: session_id, save: self.saves, bytes: kept.bytes() });
+		self.effects.push(Effect::Save { conversation: session_id, save: self.saves, bytes });
 		if std::mem::take(&mut self.noted) {
 			self.note_settled_by = Some(self.saves);
 		}

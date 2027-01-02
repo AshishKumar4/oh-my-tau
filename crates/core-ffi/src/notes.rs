@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use omoi_core::note::{self, Note};
+use omoi_core::note::{self, Feedback, FeedbackComment, FeedbackQuote, Note};
 
 /// A part of a text, in UTF-16 units from its start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
@@ -69,20 +69,50 @@ pub fn note_anchored(shown: String, range: NoteRange, quote: String) -> Option<N
 	note.anchored(&shown).range.map(|range| units(&shown, range))
 }
 
-/// The comments as one message: on the text `on` names, or, without it, on the texts each names.
+/// What goes out as the user sends `text` while these comments wait: one message of both; none where they do not go
+/// with it, as with a command.
 #[uniffi::export]
-pub fn notes_feedback(notes: Vec<NoteText>, on: Option<String>) -> String {
+pub fn message_with_notes(text: String, notes: Vec<NoteText>) -> Option<String> {
 	let notes: Vec<Note> = notes.into_iter().map(|said| Note::on_words(String::new(), said.quote, said.text, said.source)).collect();
-	match on {
-		Some(source) => note::feedback(&notes, &source),
-		None => note::feedback_on_each(&notes),
-	}
+	note::message(&text, &notes)
+}
+
+#[uniffi::remote(Record)]
+pub struct Feedback {
+	pub source: Option<String>,
+	pub comments: Vec<FeedbackComment>,
+	pub overall: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct FeedbackComment {
+	pub source: Option<String>,
+	pub quote: Vec<FeedbackQuote>,
+	pub text: String,
+}
+
+#[uniffi::remote(Enum)]
+pub enum FeedbackQuote {
+	Words(String),
+	Table(Vec<Vec<String>>),
+}
+
+/// The comments in a message, as `notes_feedback` made them; none when it is any other message.
+#[uniffi::export]
+pub fn read_feedback(message: String) -> Option<Feedback> {
+	note::read(&message)
 }
 
 /// What a passage is, for the message its comments go out in: `your reply that begins with "The new client…"`.
 #[uniffi::export]
 pub fn passage_source(kind: String, passage: String) -> String {
 	note::source(&kind, &passage)
+}
+
+/// The start of a quote, as much as about `lines` lines hold; none when that is all of it.
+#[uniffi::export]
+pub fn quote_start(quote: Vec<FeedbackQuote>, lines: u32) -> Option<Vec<FeedbackQuote>> {
+	note::quote_start(&quote, lines as usize)
 }
 
 #[cfg(test)]

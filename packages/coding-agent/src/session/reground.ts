@@ -5,7 +5,9 @@
  * since the block does that job afterwards.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { PINS_MESSAGE_TYPE } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { PROMPT_BUDGET_BYTES } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import regroundTemplate from "../prompts/system/reground.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
@@ -15,8 +17,10 @@ import { REGROUND_MESSAGE_TYPE } from "./transcript/messages";
 import { blockAnswers, MESSAGE_SHARE, UserWordsCollector } from "./user-words";
 
 /** The most tokens what a reground brings may take, and its share of the model's window. */
-const REGROUND_TOKENS = 30_000;
-const REGROUND_WINDOW_SHARE = 0.03;
+const REGROUND_TOKENS = 50_000;
+const REGROUND_WINDOW_SHARE = 0.05;
+/** agy reads the first {@link PROMPT_BUDGET_BYTES} of a prompt: a reground leaves room for what is sent beside it. */
+const AGY_REGROUND_BYTES = PROMPT_BUDGET_BYTES - 20_000;
 
 /** What `/reground` was asked for: a time frame, and the user's own word on what to look at. */
 export interface RegroundRequest {
@@ -71,7 +75,7 @@ export type Reground =
 
 /**
  * The reground message for `request`: the branch read backwards from its leaf, the user's words and the agent's
- * answers sized as the block sizes them (quotes and long messages cut with their link, none past a quarter), all
+ * answers, theirs whole with what they quoted and the agent's sized as the block sizes them (none past a quarter), all
  * redacted, until {@link REGROUND_TOKENS} or {@link REGROUND_WINDOW_SHARE} of `model`'s window, the focus included.
  */
 export function buildReground(source: RegroundSource, request: RegroundRequest): Reground {
@@ -80,6 +84,12 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 		contextWindow > 0
 			? Math.min(REGROUND_TOKENS, Math.floor(contextWindow * REGROUND_WINDOW_SHARE))
 			: REGROUND_TOKENS;
+	// Bytes weigh as the tokens they would fill, so a reground fits both measures.
+	const count =
+		source.model?.api === "antigravity-acp"
+			? (text: string) =>
+					Math.max(source.count(text), Math.ceil((Buffer.byteLength(text) * cap) / AGY_REGROUND_BYTES))
+			: source.count;
 	const since = request.window?.since;
 	const context = {
 		since: since === undefined ? undefined : localMinute(since),
@@ -94,10 +104,11 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
 	const bareTokens = source.count(bare);
 	const collector = new UserWordsCollector({
 		tokens: cap,
-		count: source.count,
+		count,
 		sessionId: source.sessionId,
 		redact: source.redact,
 		answers: blockAnswers(cap, true),
+		whole: true,
 		since,
 		frame: { template: regroundTemplate, context },
 	});
@@ -125,4 +136,11 @@ export function buildReground(source: RegroundSource, request: RegroundRequest):
  */
 export function withoutReground(messages: readonly AgentMessage[]): AgentMessage[] {
 	return messages.filter(message => !(message.role === "custom" && message.customType === REGROUND_MESSAGE_TYPE));
+}
+
+/** `messages` without what `/reground` sent and what the user pinned, which comes back whole after a compaction. */
+export function withoutRestated(messages: readonly AgentMessage[]): AgentMessage[] {
+	return withoutReground(messages).filter(
+		message => !(message.role === "custom" && message.customType === PINS_MESSAGE_TYPE),
+	);
 }

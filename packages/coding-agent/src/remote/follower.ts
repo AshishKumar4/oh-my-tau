@@ -4,9 +4,11 @@
  * Saved entries are the truth; the text of a running reply is a preview that its saved entry replaces. So a phone
  * that was away names the last entry it has and receives what is newer.
  */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
+import type { AsyncJobManagerApi } from "../async/job-manager";
+import type { AgentSessionEvent } from "../session/agent-session";
 import { cacheHitPercent } from "../session/prompt-cache-stats";
 import { sessionEntryLeafId } from "../session/session-entries";
 import { isHistoryEntry, pageRpcHistory } from "../modes/rpc/rpc-messages";
@@ -21,8 +23,10 @@ import type {
 	RpcWaitingMessage,
 } from "../modes/rpc/rpc-types";
 import { queueChipText } from "../session/queued-messages";
-import { messageLabel, submissionOf } from "../session/taken-messages";
+import type { SessionManager } from "../session/session-manager";
+import { messageLabel, submissionOf, type TakenMessages } from "../session/taken-messages";
 import { compactEntry } from "./compact";
+import { RunningReply } from "./link";
 
 /** Text arrives this often and the phone types it out; smaller frames only cost packets, some 100 bytes each. */
 const TEXT_DELAY_MS = 100;
@@ -37,13 +41,43 @@ const CODE_CHARS = 420;
 /** Where a call keeps what it is for, and its code. */
 const INTENT_KEYS = [INTENT_FIELD, "description", "title", "path", "file_path"];
 const CODE_KEYS = ["command", "code", "content", "new_string", "input", "message", "prompt"];
-/** Blocks of a running reply for a phone that comes to it. */
-const REPLY_BLOCKS = 40;
 /** Two or three screens of a phone, and most often under 15 KB on the wire. */
 const DEFAULT_LIMIT = 16;
 
+/** What a followed session gives: an omp session, or another agent's session process. */
+export interface FollowedSession {
+	readonly sessionManager: Pick<
+		SessionManager,
+		| "branchNavigationRevision"
+		| "getEntry"
+		| "getLeafId"
+		| "getUsageStatistics"
+		| "onBranchNavigation"
+		| "onEntryAppended"
+		| "onLocationChanged"
+		| "onSessionNameChanged"
+	>;
+	readonly taken: Pick<TakenMessages, "isTold" | "list" | "onChange" | "published">;
+	readonly agent: { readonly state: { readonly streamMessage: AgentMessage | null } };
+	readonly asyncJobManager?: Pick<AsyncJobManagerApi, "getRunningJobs" | "onJobsChanged">;
+	subscribe(listener: (event: AgentSessionEvent) => void): () => void;
+	registerSessionChangeCallback(callback: () => void): () => void;
+	getWaitingMessages(): { message: AgentMessage; kind: "steering" | "followUp" }[];
+	getSessionStatsWithoutAiu(): { cost: number };
+	/** A change of the status that no event of the session tells. */
+	onStatusChanged?(listener: () => void): () => void;
+}
+
+/** The agents of a followed session, as the phone shows them. */
+export interface FollowedAgents {
+	/** Every running agent and the last ones that ended; undefined for none. */
+	rows(): RpcFollowAgent[] | undefined;
+	/** Called after any change of {@link rows}. */
+	onChange: (() => void) | undefined;
+}
+
 /** What the phone shows of the session around its transcript. */
-function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
+export function phoneStatus(status: RpcSessionStatus): RpcFollowStatus {
 	const { model, contextUsage, goal, queuedMessages } = status;
 	return {
 		sessionId: status.sessionId,
@@ -70,12 +104,61 @@ const oneLine = (text: string | undefined): string | undefined =>
 
 type LiveFrame = Extract<RpcFollowFrame, { type: "live" }>;
 
-export class Follower {
-	readonly #session: AgentSession;
-	readonly #readStatus: () => RpcSessionStatus;
-	readonly #agents: RpcSubagentRegistry | undefined;
+/** The rows of an omp session's subagents. */
+export class SubagentRows implements FollowedAgents {
+	readonly #registry: RpcSubagentRegistry;
 	/** When each agent started, fixed at first sight so that it is sent once. */
-	readonly #agentStarts = new Map<string, number>();
+	readonly #starts = new Map<string, number>();
+
+	constructor(registry: RpcSubagentRegistry) {
+		this.#registry = registry;
+	}
+
+	get onChange(): (() => void) | undefined {
+		return this.#registry.onChange;
+	}
+
+	set onChange(listener: (() => void) | undefined) {
+		this.#registry.onChange = listener;
+	}
+
+	rows(): RpcFollowAgent[] | undefined {
+		const isRunning = ({ status }: RpcSubagentSnapshot) => status === "running" || status === "pending";
+		const registry = this.#registry;
+		const rows = [...registry.getSubagents(), ...[...registry.getEnded()].reverse()].map(agent => {
+			const { id, status, progress, lastUpdate } = agent;
+			const startedAt = this.#starts.get(id) ?? lastUpdate - (progress?.durationMs ?? 0);
+			this.#starts.set(id, startedAt);
+			const tool = [progress?.currentTool, progress?.currentToolArgs].filter(Boolean).join(" ");
+			return {
+				id,
+				name: agent.agent,
+				task: oneLine(agent.description ?? agent.assignment ?? agent.task),
+				status,
+				model: progress?.resolvedModel,
+				startedAt,
+				call: agent.parentToolCallId,
+				tools: progress?.toolCount || undefined,
+				contextPercent:
+					progress?.contextTokens && progress.contextWindow
+						? Math.round((progress.contextTokens / progress.contextWindow) * 100)
+						: undefined,
+				...(isRunning(agent)
+					? {
+							doing: oneLine(progress?.currentToolIntent ?? (tool || progress?.lastIntent)),
+							tool: progress?.currentTool,
+						}
+					: { seconds: Math.round((progress?.durationMs ?? 0) / 1000), cost: progress?.cost }),
+			};
+		});
+		return rows.length > 0 ? rows : undefined;
+	}
+}
+
+export class Follower {
+	readonly #session: FollowedSession;
+	readonly #readStatus: () => RpcFollowStatus;
+	readonly #agents: FollowedAgents | undefined;
 	readonly #output: (frame: RpcFollowFrame) => void;
 	readonly #unsubscribe: (() => void)[];
 	/** JSON of each status field as the phone has it. */
@@ -103,10 +186,11 @@ export class Follower {
 	#cacheHit: number | undefined;
 	#retry: RpcFollowStatus["retry"];
 
+	/** `readStatus`: what the phone shows of the session around its transcript, as {@link phoneStatus} makes it. */
 	constructor(
-		session: AgentSession,
-		readStatus: () => RpcSessionStatus,
-		agents: RpcSubagentRegistry | undefined,
+		session: FollowedSession,
+		readStatus: () => RpcFollowStatus,
+		agents: FollowedAgents | undefined,
 		output: (frame: RpcFollowFrame) => void,
 	) {
 		this.#session = session;
@@ -144,6 +228,8 @@ export class Follower {
 			if ((JSON.stringify(this.#jobs()) ?? "null") !== (this.#sent.get("jobs") ?? "null")) this.#statusLater();
 		});
 		if (jobs) this.#unsubscribe.push(jobs);
+		const status = session.onStatusChanged?.(() => this.#statusLater());
+		if (status) this.#unsubscribe.push(status);
 	}
 
 	stop(): void {
@@ -174,54 +260,22 @@ export class Follower {
 		this.#readSpend();
 		const { streamMessage } = this.#session.agent.state;
 		const running = streamMessage?.role === "assistant" ? streamMessage : undefined;
-		// Some providers write an hour of work as one reply; the phone shows its end.
-		this.#goTo(running, Math.max(0, (running?.content.length ?? 0) - REPLY_BLOCKS));
-		const reply: LiveFrame[] = [];
-		this.#tellReply(frame => reply.push(frame));
-		this.#tellCode(frame => reply.push(frame));
+		this.#goTo(running, 0);
+		const reply = new RunningReply();
+		reply.reset(running && []);
+		this.#tellReply(frame => reply.add(frame));
+		this.#tellCode(frame => reply.add(frame));
 		return {
 			entries: entries.map(entry => compactEntry(this.#session.taken.published(entry))),
 			reset: metAfter !== true,
 			hasMore,
 			status: this.#changedStatus(),
-			reply: running && reply,
+			reply: reply.frames(),
 		};
 	}
 
 	#restart(): void {
 		this.#output({ type: "snapshot", snapshot: this.snapshot(undefined, this.#limit) });
-	}
-
-	#agentRows(): RpcFollowAgent[] | undefined {
-		if (!this.#agents) return undefined;
-		const isRunning = ({ status }: RpcSubagentSnapshot) => status === "running" || status === "pending";
-		const rows = [...this.#agents.getSubagents(), ...[...this.#agents.getEnded()].reverse()].map(agent => {
-			const { id, status, progress, lastUpdate } = agent;
-			const startedAt = this.#agentStarts.get(id) ?? lastUpdate - (progress?.durationMs ?? 0);
-			this.#agentStarts.set(id, startedAt);
-			const tool = [progress?.currentTool, progress?.currentToolArgs].filter(Boolean).join(" ");
-			return {
-				id,
-				name: agent.agent,
-				task: oneLine(agent.description ?? agent.assignment ?? agent.task),
-				status,
-				model: progress?.resolvedModel,
-				startedAt,
-				call: agent.parentToolCallId,
-				tools: progress?.toolCount || undefined,
-				contextPercent:
-					progress?.contextTokens && progress.contextWindow
-						? Math.round((progress.contextTokens / progress.contextWindow) * 100)
-						: undefined,
-				...(isRunning(agent)
-					? {
-							doing: oneLine(progress?.currentToolIntent ?? (tool || progress?.lastIntent)),
-							tool: progress?.currentTool,
-						}
-					: { seconds: Math.round((progress?.durationMs ?? 0) / 1000), cost: progress?.cost }),
-			};
-		});
-		return rows.length > 0 ? rows : undefined;
 	}
 
 	/**
@@ -245,7 +299,7 @@ export class Follower {
 	#changedStatus(): Record<string, unknown> {
 		const changed: Record<string, unknown> = {};
 		const own = {
-			agents: this.#agentRows(),
+			agents: this.#agents?.rows(),
 			jobs: this.#jobs(),
 			cost: this.#cost,
 			cacheHitPercent: this.#cacheHit,
@@ -253,7 +307,7 @@ export class Follower {
 			taken: this.#session.taken.isTold ? this.#session.taken.list() : undefined,
 			waiting: this.#waiting(),
 		};
-		for (const [key, value] of Object.entries({ ...phoneStatus(this.#readStatus()), ...own })) {
+		for (const [key, value] of Object.entries({ ...this.#readStatus(), ...own })) {
 			const json = JSON.stringify(value) ?? "null";
 			if ((this.#sent.get(key) ?? "null") === json) continue;
 			this.#sent.set(key, json);

@@ -12,11 +12,11 @@ use gtk::{gdk, gio};
 use omoi_core::conversation::{BlockKind, Conversation, Ours, Outcome};
 use omoi_core::copy::{Image, Pending};
 use omoi_core::drafts;
-use omoi_core::note::{Note, Passage, messages};
+use omoi_core::note::{self, Note};
 use omoi_core::question::{Number, Question, number};
 use omoi_core::rows::Row;
 use omoi_core::step::Kind;
-use omp_rpc::FollowWaitingKind;
+use omp_rpc::{FollowPin, FollowWaitingKind};
 
 use crate::chat::{Chat, ChatChange};
 use crate::computer::{Change, Computer, State};
@@ -67,6 +67,8 @@ pub struct ConversationView {
 	composer: gtk::TextView,
 	placeholder: gtk::Label,
 	model: gtk::Label,
+	/// Opens the session's folder beside the conversation, where the computer shows its files.
+	files: gtk::Button,
 	stop: gtk::Button,
 	note: gtk::Label,
 	question: adw::Bin,
@@ -81,6 +83,11 @@ pub struct ConversationView {
 	draft_key: RefCell<String>,
 	notes_tray: gtk::Box,
 	notes_label: gtk::Label,
+	/// What the user pinned for the agents, one click away, and the pins it shows with whether they could be unpinned.
+	pins_button: gtk::MenuButton,
+	pins_shown: RefCell<Option<Vec<FollowPin>>>,
+	/// Enabled while the session pins (`/keep`): the selection's menus offer it then.
+	can_pin: gio::SimpleAction,
 	images_tray: gtk::Box,
 	/// What an empty conversation shows.
 	fresh: gtk::Box,
@@ -119,9 +126,12 @@ impl ConversationView {
 		model.set_valign(gtk::Align::Start);
 		let stop = gtk::Button::builder().icon_name("media-playback-stop-symbolic").tooltip_text("Stop").css_classes(["circular", "destructive-action"]).valign(gtk::Align::Center).visible(false).build();
 		let bar = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(10).css_classes(["composer"]).build();
+		// The session's folder, one click from its conversation: it opens beside it.
+		let files = gtk::Button::builder().icon_name("folder-symbolic").tooltip_text("Files of this session (Ctrl+Shift+O)").css_classes(["flat", "circular", "files-button"]).valign(gtk::Align::Start).action_name("files.folder").visible(false).build();
 		bar.append(&mark);
 		bar.append(&field);
 		bar.append(&model);
+		bar.append(&files);
 		bar.append(&stop);
 		let note = text_label("", &["composer-note"]);
 		note.set_visible(false);
@@ -130,9 +140,11 @@ impl ConversationView {
 		let notes_tray = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).css_classes(["notes-tray"]).visible(false).build();
 		notes_tray.append(&notes_label);
 		let images_tray = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).css_classes(["images-tray"]).visible(false).build();
+		let pins_button = gtk::MenuButton::builder().css_classes(["flat", "pins-button"]).halign(gtk::Align::Start).tooltip_text("What the agents keep word for word").popover(&gtk::Popover::new()).visible(false).build();
 		let question = adw::Bin::new();
 		let writing = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).margin_start(18).margin_end(18).margin_top(6).margin_bottom(16).build();
 		writing.append(&question);
+		writing.append(&pins_button);
 		writing.append(&notes_tray);
 		writing.append(&images_tray);
 		writing.append(&bar);
@@ -167,6 +179,7 @@ impl ConversationView {
 			composer,
 			placeholder,
 			model,
+			files,
 			stop,
 			note,
 			question,
@@ -177,6 +190,9 @@ impl ConversationView {
 			draft_key: RefCell::new(String::new()),
 			notes_tray,
 			notes_label,
+			pins_button,
+			pins_shown: RefCell::new(None),
+			can_pin: gio::SimpleAction::new("can-pin", None),
 			images_tray,
 			fresh,
 			toast,
@@ -236,7 +252,7 @@ impl ConversationView {
 
 	fn row_context(self: &Rc<Self>) -> RowContext {
 		let weak = Rc::downgrade(self);
-		let comment = Rc::downgrade(self);
+		let (comment, pin) = (Rc::downgrade(self), Rc::downgrade(self));
 		RowContext {
 			chat: self.chat.clone(),
 			opened: Rc::new(RefCell::new(HashSet::new())),
@@ -256,6 +272,12 @@ impl ConversationView {
 					view.comment_on(label, kind);
 				}
 			}),
+			pin: Rc::new(move |label: &gtk::Label| {
+				if let Some(view) = pin.upgrade() {
+					view.pin_selection(label);
+				}
+			}),
+			pins: self.can_pin.clone(),
 		}
 	}
 
@@ -458,12 +480,12 @@ impl ConversationView {
 			self.fresh.remove(&child);
 		}
 		let conversation = self.chat.conversation.borrow();
-		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none();
+		let is_empty = conversation.turns().is_empty() && conversation.outbox().is_empty() && conversation.reply().is_none() && waiting_elsewhere(&conversation).next().is_none() && conversation.status().problem.is_none();
 		self.fresh.set_visible(is_empty);
 		if !is_empty {
 			return;
 		}
-		if conversation.is_current() {
+		if conversation.is_current() && !conversation.is_asking() {
 			self.fresh.append(&gtk::Label::builder().use_markup(true).label(crate::sidebar::brand_markup()).css_classes(["empty-title"]).build());
 			let folder = self.computer.session_info(self.chat.pid()).map(|session| omoi_core::list::shortened(session.cwd.as_deref().unwrap_or(&session.project), self.computer.home().as_deref())).unwrap_or_default();
 			let lines: [(&str, &[&str]); 2] = [("What should it do?", &["empty-title"]), (&folder, &["empty-detail", "mono"])];
@@ -491,13 +513,14 @@ impl ConversationView {
 			let mut calls: Vec<&omoi_core::conversation::ReplyBlock> = Vec::new();
 			let calls_piece = |calls: &[&omoi_core::conversation::ReplyBlock], is_last: bool| -> Option<(String, Build)> {
 				let call = *calls.last()?;
+				let steps = calls.iter().map(|call| call.steps).sum::<u32>();
 				let kind = Kind::of(call.tool.as_deref().unwrap_or(""));
 				let title = if is_last {
 					call.intent.clone().unwrap_or_else(|| format!("Preparing {}", call.tool.as_deref().unwrap_or("a step")))
-				} else if calls.len() == 1 {
+				} else if steps == 1 {
 					call.intent.clone().or(call.tool.clone()).unwrap_or_else(|| "1 step".into())
 				} else {
-					format!("{} steps", calls.len())
+					format!("{steps} steps")
 				};
 				let lines = call.lines;
 				let key = format!("calls {} {is_last} {lines} {title}", calls[0].id);
@@ -518,7 +541,7 @@ impl ConversationView {
 				});
 				Some((key, build))
 			};
-			for block in reply.blocks.iter().rev().take(40).collect::<Vec<_>>().into_iter().rev() {
+			for block in &reply.blocks {
 				if block.kind == BlockKind::Call {
 					calls.push(block);
 					continue;
@@ -545,13 +568,9 @@ impl ConversationView {
 			let is_last = calls.last().is_some_and(|call| Some(call.id) == last);
 			pieces.extend(calls_piece(&calls, is_last));
 		}
-		let waiting = conversation.is_working()
-			&& conversation.reply().is_none_or(|reply| reply.blocks.is_empty())
-			&& conversation.turns().last().and_then(|turn| turn.steps().last().map(|step| step.result.is_some())).unwrap_or(true);
+		let state = conversation.state();
 		if conversation.status().compacting == Some(true) {
 			pieces.push(("live Compacting".into(), Box::new(|| live_label("Compacting the context"))));
-		} else if waiting {
-			pieces.push(("live Thinking".into(), Box::new(|| live_label("Thinking"))));
 		}
 		// The end of what the running command puts out.
 		let running = conversation.turns().last().and_then(|turn| turn.steps().filter(|step| step.is_running() && step.kind == Kind::Run).last().map(|step| step.call.clone()));
@@ -573,7 +592,16 @@ impl ConversationView {
 			None => "Waiting for the computer".to_owned(),
 		};
 		let changing = self.changing.borrow().as_ref().map(|change| (change.id.clone(), change.root.clone()));
-		for ours in &ours {
+		// What the agent has stands before its thinking, and what waits until it is done after that.
+		let (had, waiting): (Vec<_>, Vec<_>) = ours.iter().partition(|ours| state.with_agent.contains(&ours.message.id));
+		let thinks = state.is_thinking && conversation.status().compacting != Some(true);
+		for ours in had.into_iter().map(Some).chain([None]).chain(waiting.into_iter().map(Some)) {
+			let Some(ours) = ours else {
+				if thinks {
+					pieces.push(("live Thinking".into(), Box::new(|| live_label("Thinking"))));
+				}
+				continue;
+			};
 			let message = &ours.message;
 			// The field its words are changed in stays as it is while everything around it goes on.
 			if let Some((_, field)) = changing.as_ref().filter(|(id, _)| *id == message.id) {
@@ -585,6 +613,28 @@ impl ConversationView {
 			let key = format!("out {} {} {waits} {:?} {} {} {:?} {}", message.id, message.images.len(), message.problem, ours.editable, ours.can_take_back, message.editing.as_ref().map(|edit| &edit.text), message.text);
 			let context = &context;
 			pieces.push((key, Box::new(move || self.pending(ours, &waits, context))));
+		}
+		// What waits there from another device, or from the terminal.
+		for (text, kind) in waiting_elsewhere(&conversation) {
+			let waits = place_named(kind);
+			let context = &context;
+			pieces.push((
+				format!("elsewhere {waits} {text}"),
+				Box::new(move || {
+					let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+					column.append(&rows::prompt_view(text, 0, &[], true, context));
+					let line = line_label(waits, &["faint", "small"]);
+					line.set_halign(gtk::Align::End);
+					column.append(&line);
+					column.upcast()
+				}),
+			));
+		}
+		// Why another agent's program does not run now, unless its last notice said it just above.
+		let told = conversation.notices().last().map(|notice| notice.text.as_str());
+		if let Some(problem) = conversation.status().problem.as_deref().filter(|problem| told != Some(problem)) {
+			let why = format!("The agent is not running: {problem}");
+			pieces.push((format!("stopped {problem}"), Box::new(move || text_label(&escape(&why), &["notice", "small", "problem"]).upcast())));
 		}
 		// What is the same at the start and at the end stays, with what is selected or written in it.
 		let mut keys = self.tail_keys.borrow_mut();
@@ -817,13 +867,26 @@ impl ConversationView {
 		});
 		self.model.set_label(conversation.status().model.as_ref().map(|model| model.name.as_str()).or(session.as_ref().and_then(|session| session.model.as_deref())).unwrap_or(""));
 		self.stop.set_visible(conversation.is_working());
+		self.files.set_visible(self.computer.has("files"));
+		drop(conversation);
+		self.chat.learn_commands();
+		self.can_pin.set_enabled(self.chat.can_pin());
+		self.update_pins();
+		let conversation = self.chat.conversation.borrow();
 		let state = self.computer.state();
+		// What shows is from before while the computer has not told what is now: it stands there pale.
+		let is_live = conversation.has_ended() || state == State::Live && conversation.state().shows_now;
+		if is_live {
+			self.scroller.remove_css_class("stale");
+		} else {
+			self.scroller.add_css_class("stale");
+		}
 		let note = if conversation.has_ended() {
 			Some(format!("Not running on {}. Resume it to go on.", self.computer.name()))
 		} else if session.as_ref().is_some_and(|session| !session.controllable) {
 			Some("Read only. Restart omp in its terminal to write from here.".to_owned())
 		} else if state != State::Live && state != State::Connecting {
-			Some(format!("{} is not connected. What you write goes out when it is.", self.computer.name()))
+			Some(format!("{} is not connected: this is from before. What you write goes out when it is.", self.computer.name()))
 		} else {
 			None
 		};
@@ -893,7 +956,7 @@ impl ConversationView {
 			return;
 		}
 		let images = draft.images();
-		if text.trim().is_empty() && images.is_empty() {
+		if text.trim().is_empty() && images.is_empty() && draft.notes.is_empty() {
 			return;
 		}
 		if let (true, Ok(typed)) = (images.is_empty(), text.trim().parse::<usize>()) {
@@ -917,11 +980,17 @@ impl ConversationView {
 			}
 		}
 		let sent: Vec<u64> = draft.pictures.iter().map(|picture| picture.id).collect();
-		match self.chat.send_for(&key, text, images, true) {
+		let with_notes = note::message(&text, &draft.notes);
+		let noted: Vec<String> = if with_notes.is_some() { draft.notes.iter().map(|note| note.id.clone()).collect() } else { Vec::new() };
+		match self.chat.send_for(&key, with_notes.unwrap_or(text), images, true) {
 			Ok(()) => {
 				buffer.set_text("");
-				self.computer.drafts.borrow_mut().sent_pictures(&key, &sent);
+				let mut drafts = self.computer.drafts.borrow_mut();
+				drafts.sent_pictures(&key, &sent);
+				drafts.remove_notes(&key, &noted);
+				drop(drafts);
 				self.update_images();
+				self.update_notes();
 				self.to_end();
 			}
 			Err(why) => (self.toast)(why),
@@ -1073,30 +1142,13 @@ impl ConversationView {
 	// MARK: Notes
 
 	fn connect_notes(self: &Rc<Self>) {
-		let send = gtk::Button::builder().label("Send").css_classes(["flat", "accent"]).build();
 		let clear = gtk::Button::builder().label("Clear").css_classes(["flat"]).build();
 		self.notes_tray.append(&clear);
-		self.notes_tray.append(&send);
-		let weak = Rc::downgrade(self);
-		send.connect_clicked(move |_| {
-			let Some(view) = weak.upgrade() else { return };
-			let key = view.draft_key.borrow().clone();
-			let notes = view.computer.drafts.borrow().get(&key).notes;
-			// The comments on each passage go as one message; each goes from the tray once it is kept to be sent.
-			for (message, ids) in messages(&notes) {
-				match view.chat.send_for(&key, message, Vec::new(), false) {
-					Ok(()) => view.computer.drafts.borrow_mut().remove_notes(&key, &ids),
-					Err(why) => (view.toast)(why),
-				}
-			}
-			view.to_end();
-			view.update_notes();
-		});
 		let weak = Rc::downgrade(self);
 		clear.connect_clicked(move |_| {
 			if let Some(view) = weak.upgrade() {
 				let key = view.draft_key.borrow().clone();
-				let ids: Vec<String> = view.computer.drafts.borrow().get(&key).notes.into_iter().map(|(_, note)| note.id).collect();
+				let ids: Vec<String> = view.computer.drafts.borrow().get(&key).notes.into_iter().map(|note| note.id).collect();
 				view.computer.drafts.borrow_mut().remove_notes(&key, &ids);
 				view.update_notes();
 			}
@@ -1107,7 +1159,80 @@ impl ConversationView {
 		let key = self.draft_key.borrow().clone();
 		let count = self.computer.drafts.borrow().get(&key).notes.len();
 		self.notes_tray.set_visible(count > 0);
-		self.notes_label.set_label(&if count == 1 { "1 comment".to_owned() } else { format!("{count} comments") });
+		self.notes_label.set_label(&if count == 1 { "1 comment goes with your next message".to_owned() } else { format!("{count} comments go with your next message") });
+	}
+
+	/// What is selected in a label goes to the agents as a pin (`/keep`), at once, and the selection goes.
+	fn pin_selection(self: &Rc<Self>, label: &gtk::Label) {
+		let Some((start, end)) = label.selection_bounds() else { return };
+		let text: String = label.text().chars().skip(start.min(end) as usize).take(start.abs_diff(end) as usize).collect();
+		self.pin(label, &text);
+	}
+
+	/// `text`, selected in `label`, goes to the agents as a pin, and the selection goes.
+	fn pin(&self, label: &gtk::Label, text: &str) {
+		if text.trim().is_empty() || !self.chat.can_pin() {
+			return;
+		}
+		self.chat.pin(text);
+		label.select_region(0, 0);
+	}
+
+	/// What the user pinned for the agents, above the message field: each whole on a click, with a way to unpin it. Made
+	/// anew only when the pins changed, in the popover that may be open.
+	fn update_pins(self: &Rc<Self>) {
+		let pins = self.chat.pins();
+		let can_unpin = self.computer.has("pins") && !self.chat.has_ended();
+		if self.pins_shown.borrow().as_ref() == Some(&pins) {
+			return;
+		}
+		self.pins_shown.replace(Some(pins.clone()));
+		self.pins_button.set_visible(!pins.is_empty());
+		let count = if pins.len() == 1 { "1 text".to_owned() } else { format!("{} texts", pins.len()) };
+		let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+		head.append(&gtk::Image::from_icon_name("view-pin-symbolic"));
+		head.append(&line_label(&format!("{count} pinned for the agents"), &["quiet", "small"]));
+		self.pins_button.set_child(Some(&head));
+		let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).width_request(360).build();
+		for pin in &pins {
+			let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+			let name = line_label(&omoi_core::text::first_line(&pin.text), &[]);
+			name.set_hexpand(true);
+			name.set_max_width_chars(40);
+			title.append(&name);
+			title.append(&line_label(&crate::files::time_text(pin.at), &["quiet", "small"]));
+			let whole = text_label(&escape(&pin.text), &["pin-text"]);
+			whole.set_selectable(true);
+			let unpin = gtk::Button::builder().label("Unpin").css_classes(["flat", "small"]).halign(gtk::Align::End).visible(can_unpin).build();
+			let (weak, pin) = (Rc::downgrade(self), pin.clone());
+			unpin.connect_clicked(move |button| {
+				// It goes by when it was pinned: a second click, or another device, drops that one too, and no other.
+				let Some(view) = weak.upgrade() else { return };
+				let Some(asked) = view.chat.unpin(&pin) else { return };
+				button.set_sensitive(false);
+				let (button, toast) = (button.downgrade(), view.toast.clone());
+				glib::spawn_future_local(async move {
+					if let Err(why) = asked.await {
+						toast(format!("It was not unpinned: {why}"));
+						if let Some(button) = button.upgrade() {
+							button.set_sensitive(true);
+						}
+					}
+				});
+			});
+			let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_start(8).margin_bottom(6).build();
+			body.append(&whole);
+			body.append(&unpin);
+			let pin = gtk::Expander::builder().label_widget(&title).child(&body).build();
+			list.append(&pin);
+		}
+		let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).max_content_height(420).child(&list).build();
+		if let Some(popover) = self.pins_button.popover() {
+			popover.set_child(Some(&scroller));
+			if pins.is_empty() {
+				popover.popdown();
+			}
+		}
 	}
 
 	/// A field under what is selected in a label: what is written there is a comment on it, kept until the comments are
@@ -1121,6 +1246,9 @@ impl ConversationView {
 		let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 		row.append(&field);
 		row.append(&add);
+		// Beside the comment, what is selected can go to the agents as a pin, where the session has `/keep`.
+		let pin = gtk::Button::builder().label("Pin for the Agents").tooltip_text("It stays word for word before the agent and all its subagents").css_classes(["flat"]).visible(range.is_some() && self.chat.can_pin()).build();
+		row.append(&pin);
 		let popover = gtk::Popover::builder().child(&row).position(gtk::PositionType::Bottom).css_classes(["comment"]).build();
 		// On the view, not the label: a row can be drawn anew while the comment is written.
 		popover.set_parent(&self.root);
@@ -1140,8 +1268,8 @@ impl ConversationView {
 			Rc::new(move || {
 				let text = field.upgrade().map(|field| field.text().to_string()).unwrap_or_default();
 				let (Some(view), Some(popover), false) = (weak.upgrade(), popover.upgrade(), text.trim().is_empty()) else { return };
-				let passage = Passage { kind: kind.to_owned(), text: shown.clone() };
-				view.computer.drafts.borrow_mut().add_note(&key, passage, Note::new(glib::uuid_string_random().into(), range.clone(), &shown, text));
+				let note = Note { source: Some(note::source(kind, &shown)), ..Note::new(glib::uuid_string_random().into(), range.clone(), &shown, text) };
+				view.computer.drafts.borrow_mut().add_note(&key, note);
 				view.update_notes();
 				popover.popdown();
 			})
@@ -1149,6 +1277,18 @@ impl ConversationView {
 		let written = write.clone();
 		field.connect_activate(move |_| written());
 		add.connect_clicked(move |_| write());
+		{
+			// What was selected when it opened: the popover has the keyboard now.
+			let (weak, label, popover, quote) = (Rc::downgrade(self), label.downgrade(), popover.downgrade(), quote.clone());
+			pin.connect_clicked(move |_| {
+				if let (Some(view), Some(label)) = (weak.upgrade(), label.upgrade()) {
+					view.pin(&label, &quote);
+				}
+				if let Some(popover) = popover.upgrade() {
+					popover.popdown();
+				}
+			});
+		}
 		// Ctrl+C still copies what is selected: the field has nothing of its own to copy yet.
 		let keys = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
 		let (typed, closes) = (field.clone(), popover.downgrade());
@@ -1202,6 +1342,20 @@ impl Changing {
 	}
 }
 
+fn place_named(kind: FollowWaitingKind) -> &'static str {
+	match kind {
+		FollowWaitingKind::FollowUp => "After this, waits for the agent",
+		_ => "Next, waits for the agent",
+	}
+}
+
+/// The messages in the computer's line that are not of this app, by their first lines.
+fn waiting_elsewhere(conversation: &Conversation) -> impl Iterator<Item = (&str, FollowWaitingKind)> {
+	let is_ours = |id: &str| conversation.outbox().iter().any(|message| message.id == id);
+	let elsewhere = conversation.status().waiting.iter().flatten().filter(move |item| !item.submission.as_deref().is_some_and(is_ours));
+	elsewhere.map(|item| (item.text.as_str(), item.kind))
+}
+
 /// Where a message that the computer took stands now, in a few words; none for one that is still here.
 fn place_in_line(conversation: &Conversation, message: &Pending) -> Option<String> {
 	if message.editing.is_some() {
@@ -1210,8 +1364,7 @@ fn place_in_line(conversation: &Conversation, message: &Pending) -> Option<Strin
 	let place = conversation.status().waiting.iter().flatten().find(|item| item.submission.as_deref() == Some(&message.id)).map(|item| item.kind);
 	let state = conversation.state();
 	match place {
-		Some(FollowWaitingKind::FollowUp) => Some("After this, waits for the agent".to_owned()),
-		Some(_) => Some("Next, waits for the agent".to_owned()),
+		Some(kind) => Some(place_named(kind).to_owned()),
 		// The computer tells its line by number, and it is not in it, though not written down yet: the agent has it.
 		None if message.taken && (state.can_edit_waiting || state.can_remove_waiting) => Some("The agent has it".to_owned()),
 		None => message.taken.then(|| "On your PC, waits for the agent".to_owned()),

@@ -180,7 +180,7 @@ describe("antigravity-cli planTurn", () => {
 		expect(text).toContain("reply 39 ");
 		expect(text).not.toContain("reply 0 ");
 		expect(Buffer.byteLength(text)).toBeLessThan(PROMPT_BUDGET_BYTES);
-		expect(updatePrompt([], [])).toEqual({ blocks: [], omitted: 0 });
+		expect(updatePrompt([], [])).toEqual({ blocks: [], omitted: 0, lost: false });
 	});
 
 	it("briefs a fresh conversation on restated words instead of counting them as the new input", () => {
@@ -192,9 +192,20 @@ describe("antigravity-cli planTurn", () => {
 			restated: true,
 			timestamp: 0,
 		};
-		const { blocks } = handoffPrompt([...turn(), restated, user(paste)]);
-		const texts = blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
-		expect(texts.at(-1)).toBe(paste);
-		expect(texts.join("")).toContain("<user-words>");
+		const brief = handoffPrompt([...turn(), restated, user("and now?")]);
+		const texts = brief.blocks.flatMap(block => (block.type === "text" ? [block.text] : []));
+		expect(texts.at(-1)).toBe("and now?");
+		// Whole, however long: a cut pin or a cut word of the user's would pass for the real one.
+		expect(texts.join("")).toContain(String(restated.content));
+		expect(brief.omitted).toBe(0);
+		// So do those that came while a tool of the reply ran.
+		const [asked, reply, toolResult] = turn();
+		if (!asked || !toolResult || reply?.role !== "assistant") throw new Error("a turn is a question and its reply");
+		const cut = [asked, { ...reply, stopReason: "toolUse" as const }, toolResult, restated, user("and now?")];
+		expect(JSON.stringify(handoffPrompt(cut).blocks)).toContain(String(restated.content));
+		// Beside an input that leaves no room for them they are left out, and the brief says it does not hold all.
+		const crowded = handoffPrompt([...turn(), restated, user(paste)]);
+		expect(JSON.stringify(crowded.blocks)).not.toContain("<user-words>");
+		expect(crowded.omitted).toBe(1);
 	});
 });

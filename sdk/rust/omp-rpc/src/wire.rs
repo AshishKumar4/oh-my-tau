@@ -3626,6 +3626,15 @@ pub struct FollowGoal {
 	pub status: GoalStatus,
 }
 
+/// A text the user pinned for the session (`/keep`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FollowPin {
+	/// Word for word, as pinned.
+	pub text: String,
+	/// When it was pinned, epoch ms.
+	pub at: f64,
+}
+
 /// A message the session took and that is not in the conversation yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FollowTaken {
@@ -3643,6 +3652,15 @@ pub struct FollowWaiting {
 	/// The client's number of it; absent for one typed in the terminal or sent without one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub submission: Option<String>,
+}
+
+/// How a session of another agent than Omoi Agent lets it work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentMode {
+	/// `yolo` allows everything without asking; `ask` puts each permission the agent asks for to the user.
+	pub approval: AgentModeApproval,
+	/// The agent plans and changes nothing.
+	pub plan: bool,
 }
 
 /// What a phone shows of a session around its transcript; a field without a value is absent.
@@ -3708,6 +3726,17 @@ pub struct FollowStatus {
 	/// From `omp remote`, for an `early` follow: the session is yet to answer, and this is what the PC knows of it. Its state comes as a `snapshot` once it answers.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub asking: Option<bool>,
+	/// Of another agent's session, the controls it answers: of `compact`, `fork`, `steer_subagent`, `cancel_subagent`, `mode`. Omoi Agent's sessions, which answer all of theirs, tell none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub can: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mode: Option<AgentMode>,
+	/// From `omp remote`: what the user pinned for the agent and every subagent of the session (`/keep`), in the order pinned, as the file beside its transcript holds it; `/kept drop <n>` drops the nth. Absent when nothing is, and for a session `omp remote` only reads the transcript of.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pins: Option<Vec<FollowPin>>,
+	/// Of another agent's session: why its program does not run now, nor take a message; absent while it does.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub problem: Option<String>,
 }
 
 /// Where a followed session stands: all a client needs to draw it.
@@ -6932,6 +6961,24 @@ impl FollowWaitingKind {
 		match self {
 			Self::Steering => "steering",
 			Self::FollowUp => "followUp",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgentModeApproval {
+	#[serde(rename = "yolo")]
+	Yolo,
+	#[serde(rename = "ask")]
+	Ask,
+}
+
+impl AgentModeApproval {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Yolo => "yolo",
+			Self::Ask => "ask",
 		}
 	}
 }

@@ -39,6 +39,7 @@ import {
 	tableExists,
 	tableHasColumn,
 } from "../session/session-db-purge";
+import { isHistoryIndexPath, removeHistoryIndexes } from "../session/history-index";
 import { readSessionHeaderId } from "../session/session-loader";
 import { FileSessionStorage, SESSION_STAGING_RE, tryAcquireSessionLease } from "../session/session-storage";
 import {
@@ -1084,6 +1085,8 @@ async function moveSessionWithArtifacts(candidate: ArchiveCandidate): Promise<vo
 		await gzipSessionFile(sourceSession, destSession);
 		moved.push({ source: sourceSession, destination: destSession, compressed: true });
 		if (await pathExists(sourceArtifacts)) {
+			// The archive keeps the session, not the caches of its live transcripts.
+			await removeHistoryIndexes(sourceArtifacts);
 			await movePath(sourceArtifacts, destArtifacts);
 			moved.push({ source: sourceArtifacts, destination: destArtifacts });
 		}
@@ -1907,7 +1910,8 @@ async function collectSessionFiles(transcript: string): Promise<string[]> {
 	const files = [transcript];
 	try {
 		for await (const name of ANY_FILE_GLOB.scan({ cwd: artifactsDir, dot: true, onlyFiles: true })) {
-			if (isCompressScratchPath(name)) continue;
+			// A history index is a cache of the transcript it sits beside, not a file of the session.
+			if (isCompressScratchPath(name) || isHistoryIndexPath(path.join(artifactsDir, name))) continue;
 			files.push(path.join(artifactsDir, name));
 		}
 	} catch (error) {

@@ -41,25 +41,43 @@ const READ_CHUNK_BYTES = 16 * 1024 * 1024;
 /** How many entries a scan looks past an unmatched one before treating a line as foreign. */
 const PAIRING_LOOKAHEAD = 8;
 
-/** Never reads a field: on a cold holder that would warm it. */
-function coldFieldsOf(entry: SessionEntry): ColdFields | undefined {
-	switch (entry.type) {
+/**
+ * The payload keys of an entry of `type` that may go cold, by the facts that decide them: a message's role and tool
+ * name, and whether a prune blanked its result. The history index reads these facts from a line's bytes.
+ */
+export function coldKeysFor(
+	type: string,
+	role: string | undefined,
+	toolName: string | undefined,
+	pruned: boolean,
+): readonly string[] | undefined {
+	switch (type) {
 		case "message": {
-			const message = entry.message;
-			if (!COLD_MESSAGE_ROLES[message.role]) return undefined;
-			if (message.role !== "toolResult") return { holder: message, keys: MESSAGE_FIELDS };
-			const task = message.toolName === "task";
-			if (message.prunedAt === undefined)
-				return { holder: message, keys: task ? TASK_RESULT_FIELDS : MESSAGE_FIELDS };
-			return { holder: message, keys: task ? PRUNED_TASK_RESULT_FIELDS : PRUNED_RESULT_FIELDS };
+			if (role === undefined || !Object.hasOwn(COLD_MESSAGE_ROLES, role)) return undefined;
+			if (role !== "toolResult") return MESSAGE_FIELDS;
+			const task = toolName === "task";
+			if (!pruned) return task ? TASK_RESULT_FIELDS : MESSAGE_FIELDS;
+			return task ? PRUNED_TASK_RESULT_FIELDS : PRUNED_RESULT_FIELDS;
 		}
 		case "custom_message":
-			return { holder: entry, keys: CUSTOM_MESSAGE_FIELDS };
+			return CUSTOM_MESSAGE_FIELDS;
 		case "custom":
-			return { holder: entry, keys: CUSTOM_FIELDS };
+			return CUSTOM_FIELDS;
 		default:
 			return undefined;
 	}
+}
+
+/** Never reads a field: on a cold holder that would warm it. */
+function coldFieldsOf(entry: SessionEntry): ColdFields | undefined {
+	if (entry.type === "message") {
+		const message = entry.message;
+		const result = message.role === "toolResult" ? message : undefined;
+		const keys = coldKeysFor(entry.type, message.role, result?.toolName, result?.prunedAt !== undefined);
+		return keys && { holder: message, keys };
+	}
+	const keys = coldKeysFor(entry.type, undefined, undefined, false);
+	return keys && { holder: entry, keys };
 }
 
 const closeOnCollect = new FinalizationRegistry<number>(fd => {
@@ -79,9 +97,13 @@ class SourceFile {
 	 */
 	wholeRecords = true;
 
-	constructor(readonly path: string) {
-		this.fd = fs.openSync(path, "r");
-		closeOnCollect.register(this, this.fd);
+	/** `fd`: a descriptor of `path` to keep reading, opened here when not given. */
+	constructor(
+		readonly path: string,
+		fd = fs.openSync(path, "r"),
+	) {
+		this.fd = fd;
+		closeOnCollect.register(this, fd);
 	}
 
 	size(): number {
@@ -105,19 +127,44 @@ class SourceFile {
 	}
 }
 
-/** Where one entry's line sits in a source file. */
+/** An entry a scan read as its skeleton, and the line it read it from (see `history-index.ts`). */
+export interface SkeletonEntry {
+	/** The skeleton: the entry with each of {@link cold} of its payload holder as `null`. */
+	entry: SessionEntry;
+	offset: number;
+	length: number;
+	/** The payload keys the skeleton leaves on disk; undefined for an entry read whole. */
+	cold: readonly string[] | undefined;
+	/** {@link fingerprintOf} the skeleton as the line holds it. */
+	fingerprint: string;
+	/** {@link lineDigest} of the line with `seed`: what proves it whenever it is read again. */
+	digest: string;
+	seed: number;
+	/** The ids of the tool calls of an assistant reply left on disk, when its line told them. */
+	toolCallIds: readonly string[] | undefined;
+}
+
+/** Where one entry's line sits in a source file, and what proves the line is still there. */
 interface LineRef {
 	file: SourceFile;
 	offset: number;
 	length: number;
+	/** {@link lineDigest} of the line's bytes with `seed`. */
+	digest: string;
+	seed: number;
 }
 
 interface ColdRef extends LineRef {
 	id: string;
 	keys: readonly string[];
 	blobs: BlobStore;
-	/** {@link warmFingerprint} of the fields beside the payload that the line holds. */
-	warm: number | bigint;
+	/** {@link skeletonFingerprint} of the entry as the line holds it. */
+	warm: string;
+	/**
+	 * An entry loaded as its skeleton that a full load would have held in memory (see {@link ColdHistory.holdLoaded}):
+	 * read back, it goes cold again at its line once proven unchanged, whatever its reader.
+	 */
+	loaded?: boolean;
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
@@ -129,12 +176,51 @@ interface WarmedLine {
 	file: WeakRef<SourceFile>;
 	offset: number;
 	length: number;
+	digest: string;
+	seed: number;
+	/** Read back from a skeleton a full load would have held in memory ({@link ColdRef.loaded}). */
+	loaded: boolean;
 }
 const warmedLines = new WeakMap<object, WarmedLine>();
+/** The tool call ids of assistant replies left on disk, kept so finding a call without its result reads no reply. */
+const keptToolCallIds = new WeakMap<object, readonly string[]>();
+
+function toolCallIdsIn(content: readonly { type: string; id?: string }[]): string[] {
+	const ids: string[] = [];
+	for (const block of content) if (block.type === "toolCall" && block.id !== undefined) ids.push(block.id);
+	return ids;
+}
+
+/**
+ * The ids of `message`'s tool calls. A reply left on disk answers from what was kept of it, or from a detached
+ * copy of its line: reading them never brings its payload back into memory.
+ */
+export function toolCallIdsOf(
+	message: Extract<SessionMessageEntry["message"], { role: "assistant" }>,
+): readonly string[] {
+	const ref = coldRefs.get(message);
+	if (!ref || !keysOnDisk(message, ref).includes("content")) return toolCallIdsIn(message.content);
+	const kept = keptToolCallIds.get(message);
+	if (kept) return kept;
+	const detached = detachedMessage(message);
+	return detached.role === "assistant" ? toolCallIdsIn(detached.content) : [];
+}
+
+/** A digest of a line's bytes: recorded when an entry's line is found, checked whenever it is read again. */
+export function lineDigest(bytes: Uint8Array, seed: number): string {
+	return Bun.hash(bytes, seed).toString(36);
+}
+
+/** The bytes of the line `ref` places, when they are still the line it recorded; undefined when they changed. */
+function provenBytes(ref: LineRef): Buffer | undefined {
+	const bytes = ref.file.read(ref.offset, ref.length);
+	return lineDigest(bytes, ref.seed) === ref.digest ? bytes : undefined;
+}
 
 /** The entry as its line holds it, with blob refs resolved the way a load resolves them. */
 function readEntry(ref: ColdRef): SessionEntry {
-	const parsed: SessionEntry = JSON.parse(ref.file.read(ref.offset, ref.length).toString("utf8"));
+	const bytes = provenBytes(ref);
+	const parsed: SessionEntry | undefined = bytes && JSON.parse(bytes.toString("utf8"));
 	if (parsed?.id !== ref.id) {
 		throw new Error(`Session file ${ref.file.path} no longer holds entry ${ref.id} where it was recorded`);
 	}
@@ -142,20 +228,26 @@ function readEntry(ref: ColdRef): SessionEntry {
 	return parsed;
 }
 
-/** `holder`'s own fields but `cold`, read without touching an accessor. */
-function warmFields(holder: object, cold: readonly string[]): Record<string, unknown> {
+/** `value`'s own fields in their order, each of `cold` as `null`, read without touching an accessor. */
+function withColdAsNull(value: object, cold: readonly string[]): Record<string, unknown> {
 	const fields: Record<string, unknown> = {};
-	for (const key of Object.keys(holder)) if (!cold.includes(key)) fields[key] = Reflect.get(holder, key);
+	for (const key of Object.keys(value)) fields[key] = cold.includes(key) ? null : Reflect.get(value, key);
 	return fields;
 }
 
-/** A hash of every field of `entry` but its cold payload `keys` on `holder`. */
-function warmFingerprint(entry: SessionEntry, holder: object, keys: readonly string[]): number | bigint {
-	const fields =
-		holder === entry
-			? warmFields(entry, keys)
-			: { ...warmFields(entry, ["message"]), message: warmFields(holder, keys) };
-	return Bun.hash(stringifyJson(fields) ?? "");
+/** The fingerprint of an entry's skeleton, its JSON with each cold payload value written as `null`. */
+export function fingerprintOf(skeleton: string | Uint8Array): string {
+	return Bun.hash(skeleton).toString(36);
+}
+
+/**
+ * {@link fingerprintOf} `entry` as its skeleton, with each cold payload key of `holder` as `null`. An entry that is
+ * still what its line says has the fingerprint the history index gives that line.
+ */
+function skeletonFingerprint(entry: SessionEntry, holder: object, keys: readonly string[]): string {
+	const skeleton =
+		holder === entry ? withColdAsNull(entry, keys) : { ...entry, message: withColdAsNull(holder, keys) };
+	return fingerprintOf(stringifyJson(skeleton) ?? "");
 }
 
 /**
@@ -167,11 +259,11 @@ function warmFingerprint(entry: SessionEntry, holder: object, keys: readonly str
 export function persistedLine(entry: SessionEntry): { text: string; bytes: number } | undefined {
 	const fields = coldFieldsOf(entry);
 	const ref = fields && coldRefs.get(fields.holder);
-	if (!fields || !ref || warmFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
-	const line = ref.file.read(ref.offset, ref.length).toString("utf8");
-	// As the pairing that recorded the position matched it.
-	if (!line.includes(`"id":"${ref.id}"`)) return undefined;
-	return { text: `${line}\n`, bytes: ref.length + 1 };
+	if (!fields || !ref || keysOnDisk(fields.holder, ref).length !== ref.keys.length) return undefined;
+	if (skeletonFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
+	// A line another writer changed where it stands is not copied: the entry is written from what it is.
+	const bytes = provenBytes(ref);
+	return bytes && { text: `${bytes.toString("utf8")}\n`, bytes: ref.length + 1 };
 }
 
 /** Turn a cold holder back into a plain object holding its own fields. */
@@ -181,11 +273,26 @@ function hydrate(holder: object): void {
 	const parsed = readEntry(ref);
 	const source = parsed.type === "message" ? parsed.message : parsed;
 	coldRefs.delete(holder);
-	warmedLines.set(holder, { file: new WeakRef(ref.file), offset: ref.offset, length: ref.length });
-	for (const key of ref.keys) {
+	warmedLines.set(holder, {
+		file: new WeakRef(ref.file),
+		offset: ref.offset,
+		length: ref.length,
+		digest: ref.digest,
+		seed: ref.seed,
+		loaded: ref.loaded === true,
+	});
+	for (const key of keysOnDisk(holder, ref)) {
 		const value = Reflect.get(source, key);
 		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
 	}
+}
+
+/**
+ * The keys of `ref` whose value `holder` still leaves on disk: those it reads through the accessor cooling put there.
+ * A key deleted since, or defined anew, is its caller's, and no read of the line brings the old value back.
+ */
+function keysOnDisk(holder: object, ref: ColdRef): string[] {
+	return ref.keys.filter(key => Object.getOwnPropertyDescriptor(holder, key)?.get === accessorFor(key).get);
 }
 
 const accessors = new Map<string, PropertyDescriptor>();
@@ -230,14 +337,14 @@ export function coldEntryBytes(entry: SessionEntry): number {
 	return fields ? coldLineBytes(fields.holder) : 0;
 }
 
-/** Copy `from`'s warm fields onto `to`, the parsed form of the same object, leaving its cold keys as read. */
-function overlayWarmFields(to: object, from: object, cold: readonly string[]): void {
-	for (const key of Object.keys(to)) {
-		if (!cold.includes(key) && !Object.hasOwn(from, key)) Reflect.deleteProperty(to, key);
-	}
-	for (const key of Object.keys(from)) {
-		if (!cold.includes(key)) Reflect.set(to, key, Reflect.get(from, key));
-	}
+/**
+ * Make `to`, the parsed line of `from`, hold `from`'s own fields in `from`'s order: those of `onDisk` as the line
+ * holds them, every other as `from` holds it. The copy is then what `from` would be with its payload read back.
+ */
+function mirrorFields(to: object, from: object, onDisk: readonly string[]): void {
+	const fields = Object.keys(from).map(key => [key, Reflect.get(onDisk.includes(key) ? to : from, key)] as const);
+	for (const key of Object.keys(to)) Reflect.deleteProperty(to, key);
+	for (const [key, value] of fields) Reflect.set(to, key, value);
 }
 
 /**
@@ -249,17 +356,18 @@ export function materializeEntry(entry: SessionEntry): SessionEntry {
 	const ref = fields && coldRefs.get(fields.holder);
 	if (!ref) return entry;
 	const parsed = readEntry(ref);
+	const onDisk = keysOnDisk(fields.holder, ref);
 	if (entry.type === "message" && parsed.type === "message") {
-		overlayWarmFields(parsed, entry, ["message"]);
-		overlayWarmFields(parsed.message, entry.message, ref.keys);
+		mirrorFields(parsed.message, entry.message, onDisk);
+		mirrorFields(parsed, entry, ["message"]);
 	} else {
-		overlayWarmFields(parsed, entry, ref.keys);
+		mirrorFields(parsed, entry, onDisk);
 	}
 	return parsed;
 }
 
 /** JSON's whitespace: a record may carry it around its value, as a line ending in CRLF does. */
-function isJsonSpace(byte: number): boolean {
+export function isJsonSpace(byte: number | undefined): boolean {
 	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
 }
 
@@ -283,7 +391,7 @@ export function detachedMessage(message: SessionMessageEntry["message"]): Sessio
 	if (!ref) return message;
 	const parsed = readEntry(ref);
 	if (parsed.type !== "message") return message;
-	overlayWarmFields(parsed.message, message, ref.keys);
+	mirrorFields(parsed.message, message, keysOnDisk(message, ref));
 	return parsed.message;
 }
 
@@ -295,7 +403,21 @@ class LinePairing {
 	#carry = Buffer.alloc(0);
 	readonly #positions = new WeakMap<SessionEntry, LineRef>();
 
-	constructor(readonly file: SourceFile) {}
+	/** `paired`: the file's lines up to byte `end` are those of the first `count` entries. */
+	constructor(
+		readonly file: SourceFile,
+		paired?: { end: number; count: number },
+	) {
+		if (!paired) return;
+		this.#bytes = paired.end;
+		this.#next = paired.count;
+		this.#paired = paired.count > 0;
+	}
+
+	/** Record that `entry`'s line is `length` bytes at `offset`, proven by `digest` with `seed`, as a scan found it. */
+	place(entry: SessionEntry, offset: number, length: number, digest: string, seed: number): void {
+		this.#positions.set(entry, { file: this.file, offset, length, digest, seed });
+	}
 
 	position(entry: SessionEntry): LineRef | undefined {
 		return this.#positions.get(entry);
@@ -331,7 +453,14 @@ class LinePairing {
 		for (let index = this.#next; index < limit; index++) {
 			const entry = entries[index]!;
 			if (line.indexOf(`"id":"${entry.id}"`) === -1) continue;
-			this.#positions.set(entry, { file: this.file, offset, length: line.length });
+			// The record without the whitespace that may end its line (a CRLF), as a rewrite writes it; hashed as the
+			// entry's cold line is, so a rewrite that copied that line is recognised as it.
+			let length = line.length;
+			while (length > 0 && isJsonSpace(line[length - 1])) length--;
+			const fields = coldFieldsOf(entry);
+			const seed = (fields && coldRefs.get(fields.holder)?.seed) ?? 0;
+			const digest = lineDigest(line.subarray(0, length), seed);
+			this.#positions.set(entry, { file: this.file, offset, length, digest, seed });
 			this.#next = index + 1;
 			this.#paired = true;
 			// A whole record opens and closes the line. One split over lines cannot pass this and the rule below: a
@@ -355,10 +484,70 @@ export class ColdHistory {
 	#pairing: LinePairing;
 	readonly #blobs: BlobStore;
 
-	/** Start reading `path`, whose lines after the title slot and header are the manager's entries in order. */
-	constructor(path: string, blobs: BlobStore) {
-		this.#pairing = new LinePairing(new SourceFile(path));
+	/**
+	 * Start reading `path`, whose lines after the title slot and header are the manager's entries in order. `scanned`:
+	 * the file is open as `fd`, and a scan read its lines up to byte `end` as the first `count` entries.
+	 */
+	constructor(path: string, blobs: BlobStore, scanned?: { fd: number; end: number; count: number }) {
+		this.#pairing = new LinePairing(new SourceFile(path, scanned?.fd), scanned);
 		this.#blobs = blobs;
+	}
+
+	/**
+	 * Cold history of entries a scan of `path`, open as `fd`, read as their skeletons (`history-index.ts`) up to byte
+	 * `end`. Each payload key a skeleton holds as `null` reads the entry's line on first touch, when it is asked for.
+	 * An entry read whole is paired with its line.
+	 */
+	static fromSkeletons(
+		path: string,
+		fd: number,
+		end: number,
+		lines: readonly SkeletonEntry[],
+		blobs: BlobStore,
+	): ColdHistory {
+		const history = new ColdHistory(path, blobs, { fd, end, count: lines.length });
+		const file = history.#pairing.file;
+		for (const { entry, offset, length, cold, fingerprint, digest, seed, toolCallIds } of lines) {
+			if (!cold) {
+				history.#pairing.place(entry, offset, length, digest, seed);
+				continue;
+			}
+			const holder = entry.type === "message" ? entry.message : entry;
+			coldRefs.set(holder, {
+				file,
+				offset,
+				length,
+				digest,
+				seed,
+				id: entry.id,
+				keys: cold,
+				blobs,
+				warm: fingerprint,
+			});
+			if (toolCallIds) keptToolCallIds.set(holder, toolCallIds);
+			// Each key holds `null` in its place among the others: defined there, it keeps its enumeration order.
+			for (const key of cold) Object.defineProperty(holder, key, accessorFor(key));
+		}
+		return history;
+	}
+
+	/**
+	 * Of a skeleton load's `entries`, those a full load would have held in memory are `hot`, what the model reads, and
+	 * those the load itself read back (marks it applied): each goes cold again at its line once proven unchanged, as
+	 * such an entry does after the next compaction.
+	 */
+	holdLoaded(hot: ReadonlySet<SessionEntry>, entries: readonly SessionEntry[]): void {
+		for (const entry of entries) {
+			const fields = coldFieldsOf(entry);
+			if (!fields) continue;
+			const ref = coldRefs.get(fields.holder);
+			if (ref) {
+				if (hot.has(entry)) ref.loaded = true;
+				continue;
+			}
+			const warmed = warmedLines.get(fields.holder);
+			if (warmed) warmed.loaded = true;
+		}
 	}
 
 	/** Re-point at a newly published file holding the same entries, e.g. after a full rewrite. */
@@ -367,55 +556,101 @@ export class ColdHistory {
 	}
 
 	/**
-	 * Leave the payload of every warm entry `isHot` rejects on disk, and re-point cold entries still reading a
-	 * previous file. Entries a read warmed go cold again. Entries without a complete line in the file (still
-	 * buffered, or never written) stay warm, and so does everything while the file holds a record split over lines
-	 * (see {@link SourceFile.wholeRecords}). `isHot` only ever sees warm entries, so it may read any field.
+	 * Leave the payload of every warm entry `isHot` rejects on disk, and bring every cold entry onto the file this
+	 * history reads now. Entries a read warmed go cold again at the line they were read from.
+	 *
+	 * A cold entry still reading a file published before moves to its line here when that line has the digest of the
+	 * one it read; any other comes back into memory from the file it read, and is then a warm entry like the rest: no
+	 * cold entry keeps an earlier file open once this file holds the entries.
+	 *
+	 * A warm entry goes cold at a line only while what a rewrite would write for it now (`lineOf`) is that line, byte
+	 * for byte by its digest: the file is then the same whether it stays warm or not. Of its payload keys, those the
+	 * line reads back as the entry holds them go to disk; one the line holds otherwise (what persistence takes out of
+	 * it, such as a signature another record repeats) stays in memory, so what the model is sent never changes.
+	 * Entries without a complete line in the file (still buffered, or never written) stay warm, and so does everything
+	 * while the file holds a record split over lines (see {@link SourceFile.wholeRecords}). `isHot` only ever sees
+	 * warm entries, so it may read any field.
 	 */
 	cool(
 		entries: readonly SessionEntry[],
 		isHot: (entry: SessionEntry) => boolean,
+		lineOf: (entry: SessionEntry) => string,
 		onCooled?: (entry: SessionEntry) => void,
 		/** Put back on disk what a read warmed, at the line it was read from. */
 		recoolWarmed = false,
 	): void {
 		this.#pairing.advance(entries);
-		if (!this.#pairing.file.wholeRecords) return;
+		const file = this.#pairing.file;
 		for (const entry of entries) {
 			const fields = coldFieldsOf(entry);
 			if (!fields) continue;
 			const { holder } = fields;
 			const current = coldRefs.get(holder);
-			if (!current && isHot(entry)) continue;
-			let position = this.#pairing.position(entry);
-			const warmed = !position && recoolWarmed ? warmedLines.get(holder) : undefined;
-			if (warmed && warmed.file.deref() === this.#pairing.file) {
-				const line = { file: this.#pairing.file, offset: warmed.offset, length: warmed.length };
-				// Edited since the read warmed it, the entry is no longer its line: it stays warm, as any other does.
-				if (this.#holdsLine(entry, holder, fields.keys, line)) position = line;
-				else warmedLines.delete(holder);
-			}
-			if (!position) continue;
-			this.#pairing.forget(entry);
-			warmedLines.delete(holder);
-			if (current) {
-				// The new line was written from the entry as it is now.
-				Object.assign(current, position, { warm: warmFingerprint(entry, holder, current.keys) });
+			if (current && current.file !== file) {
+				const position = this.#pairing.position(entry);
+				if (position && position.length === current.length && position.digest === current.digest) {
+					this.#pairing.forget(entry);
+					Object.assign(current, { file, offset: position.offset });
+					continue;
+				}
+				hydrate(holder);
+				warmedLines.delete(holder);
+			} else if (current) {
 				continue;
 			}
-			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
+			if (!file.wholeRecords || isHot(entry)) continue;
+			let line = this.#pairing.position(entry);
+			let loaded = false;
+			if (!line) {
+				const warmed = warmedLines.get(holder);
+				if (!warmed || (!recoolWarmed && !warmed.loaded) || warmed.file.deref() !== file) continue;
+				const { offset, length, digest, seed } = warmed;
+				line = { file, offset, length, digest, seed };
+				loaded = warmed.loaded;
+			}
+			this.#pairing.forget(entry);
+			warmedLines.delete(holder);
+			const read = this.#readAsWritten(entry, line, lineOf);
+			if (!read) continue;
+			const source = read.type === "message" ? read.message : read;
+			const keys = fields.keys.filter(key => {
+				if (!Object.hasOwn(holder, key)) return false;
+				const value = Reflect.get(holder, key);
+				return value !== undefined && stringifyJson(Reflect.get(source, key)) === stringifyJson(value);
+			});
 			if (keys.length === 0) continue;
-			const warm = warmFingerprint(entry, holder, keys);
-			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm });
+			const warm = skeletonFingerprint(entry, holder, keys);
+			if (entry.type === "message" && entry.message.role === "assistant" && keys.includes("content"))
+				keptToolCallIds.set(holder, toolCallIdsIn(entry.message.content));
+			coldRefs.set(holder, { ...line, id: entry.id, keys, blobs: this.#blobs, warm, loaded });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
 			onCooled?.(entry);
 		}
 	}
-	/** Whether `holder`'s payload `keys` are still what `line` holds for `entry`. */
-	#holdsLine(entry: SessionEntry, holder: object, keys: readonly string[], line: LineRef): boolean {
-		const parsed = readEntry({ ...line, id: entry.id, keys, blobs: this.#blobs, warm: 0 });
-		const source = parsed.type === "message" ? parsed.message : parsed;
-		return keys.every(key => Bun.deepEquals(Reflect.get(source, key), Reflect.get(holder, key), true));
+
+	/**
+	 * The entry `line` holds, read back, when it is what a rewrite would write for `entry` now (`lineOf`): the same
+	 * bytes by their digest. Undefined for any other line.
+	 */
+	#readAsWritten(
+		entry: SessionEntry,
+		line: LineRef,
+		lineOf: (entry: SessionEntry) => string,
+	): SessionEntry | undefined {
+		let written: Buffer;
+		try {
+			written = Buffer.from(lineOf(entry), "utf8");
+		} catch {
+			// An entry that cannot be written now is no line's: it stays warm, and the rewrite that meets it says why.
+			return undefined;
+		}
+		if (written.length !== line.length || lineDigest(written, line.seed) !== line.digest) return undefined;
+		try {
+			return readEntry({ ...line, id: entry.id, keys: [], blobs: this.#blobs, warm: "" });
+		} catch {
+			// The file no longer holds the line as it was written (another writer changed it): the entry stays warm.
+			return undefined;
+		}
 	}
 }

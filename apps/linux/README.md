@@ -11,12 +11,14 @@ It is the desktop sibling of Home in the terminal and of the iPhone app: the sam
 - A session opens as a conversation drawn by the app: Markdown with colored code, the reply as it is written, and the work folded into lines that open.
 - A question is answered with one click, or by typing its number and Enter. One that asks for more opens as a form.
 - What you write is kept on disk until the computer has it. After a lost connection it goes out once, or the app asks you.
-- Select text in a reply and comment on it; the comments go out together as one message.
+- Select text in a reply and comment on it; the comments go out together as one message. Or pin it for the agents, where the session's omp has `/keep`: it stays word for word before the agent and all its subagents, and what is pinned shows above the message field, each whole on a click, to unpin.
 - Paste a picture, as a screenshot, into the message; it goes with it.
 - A terminal opens as the whole tmux window, every pane where tmux puts it. Your tmux prefix works as in Home: after a moment it shows your keys; new and numbered windows, splits, next pane, rename and close work, and every other key of your table runs in tmux on the pane.
 - A session that runs in tmux shows its terminal instead of its conversation, and back, with one key.
 - What you select does not move or change while new output comes, and what you copy is what you saw.
 - Parts side by side, in any mix of conversations and terminals: split right or down, go from part to part, show one part alone. A split starts a terminal in the folder of what is open.
+- The files your agents make open beside the conversation with one click: links, file names written as code, and the files a step read or changed. Markdown is drawn as a reply is, with its source on demand; code and text are colored and numbered, at the lines the link names; pictures, PDFs, pages of HTML, tables and films show as they are. A file that changes on the computer shows its new state by itself. Save a copy, copy its path, or open it with another program.
+- The folder of a session opens beside it with the folder button under the conversation, or Ctrl+Shift+O: files and folders with their size and time, in the order you choose, hidden ones with Ctrl+H, filtered as you type. It only reads: nothing is deleted, renamed or uploaded.
 - Light and dark as GNOME is, in the omp theme of your computer, or one you choose.
 
 ## Keys
@@ -34,6 +36,8 @@ It is the desktop sibling of Home in the terminal and of the iPhone app: the sam
 | Ctrl+Shift+W | Close the part |
 | Ctrl+B | The full sidebar or its tiles (outside a terminal) |
 | Ctrl+Shift+J | A session's conversation or its terminal |
+| Ctrl+Shift+O | The files of the session's folder, beside it |
+| Alt+Left, Alt+Up | Back, and the enclosing folder, among files |
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy and paste in a terminal |
 | Ctrl+? | All keys |
 

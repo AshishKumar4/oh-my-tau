@@ -210,6 +210,17 @@ export function isUserWordsMessage(message: AgentMessage): boolean {
 	return message.role === "custom" && message.customType === USER_WORDS_MESSAGE_TYPE;
 }
 
+/** What the user pinned, whole, as the model keeps to it: restated whenever its context no longer holds it. */
+export const PINS_MESSAGE_TYPE = "pins";
+
+/**
+ * Whether `message` restates what the model's context no longer holds, the user's words or their pins: it goes with
+ * the next request there is, and never starts one.
+ */
+export function isRestatement(message: AgentMessage): boolean {
+	return isUserWordsMessage(message) || (message.role === "custom" && message.customType === PINS_MESSAGE_TYPE);
+}
+
 /** The message of the user's words a compaction keeps, timed as the compaction entry `at` (ISO). */
 export function createUserWordsMessage(words: string, at: string): CustomMessage {
 	return createCustomMessage(USER_WORDS_MESSAGE_TYPE, words, false, undefined, at, "agent");
@@ -266,7 +277,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
 				// The user's words are a user turn, as the user's messages were; never system authority.
-				if (message.customType === USER_WORDS_MESSAGE_TYPE) {
+				if (message.customType === USER_WORDS_MESSAGE_TYPE || message.customType === PINS_MESSAGE_TYPE) {
 					return { role: "user", content, attribution: "agent", restated: true, timestamp: message.timestamp };
 				}
 				return {
