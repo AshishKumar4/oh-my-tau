@@ -534,6 +534,9 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			await using home = new Home(lab, pty);
 			await home.listing("quiet");
 			await home.open();
+			// What Home asks as it opens the window has to be answered in time: the pane is one at rest.
+			await until(() => pty.sees("ready"), "the window's first frame");
+			await Bun.sleep(300);
 			process.kill(server, "SIGSTOP");
 			await Bun.sleep(7_000);
 			process.kill(server, "SIGCONT");
