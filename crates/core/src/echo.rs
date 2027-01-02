@@ -105,8 +105,12 @@ impl Place {
 		columns.map(|column| self.at(column).chars().next().filter(|letter| is_plain(*letter) && self.at(column).chars().count() == 1)).collect()
 	}
 
-	/// Where what the program wrote behind the cursor by itself ends: at two blanks, or the edge of a box.
+	/// Where what the program proposes at the cursor ends: at two blanks, or the edge of a box. What stands a blank away
+	/// is no proposal.
 	fn proposed(&self) -> usize {
+		if self.at(self.column) == " " {
+			return self.column;
+		}
 		(self.column..self.columns).find(|column| is_edge(self.at(*column)) || (self.at(*column) == " " && matches!(self.at(column + 1), " "))).unwrap_or(self.columns)
 	}
 
@@ -136,7 +140,7 @@ impl Place {
 			typed.high = typed.high.max(typed.cursor());
 		}
 		// What is proposed goes on behind the letters it began with.
-		let goes_on = rest.is_empty() && typed.low == self.column && typed.letters.iter().enumerate().all(|(index, letter)| self.at(self.column + index).chars().eq([*letter]));
+		let goes_on = rest.is_empty() && typed.low == self.column && typed.high == typed.cursor() && typed.letters.iter().enumerate().all(|(index, letter)| self.at(self.column + index).chars().eq([*letter]));
 		if typed.count > 0 && !goes_on {
 			// As far as the line ever went with them: a picture on the way can show that.
 			let blank = was.max(typed.high + rest.len()) - typed.cursor();
@@ -224,7 +228,10 @@ impl Echo {
 		let is_plain = !keys().any(|key| key == Key::Other);
 		let shown = (0..=count).rev().filter(|_| is_plain).find_map(|count| {
 			let typed = place.typed(keys().take(count), &own);
-			(typed.count == count && place.becomes(&next, &typed)).then_some(typed)
+			// On another line it is the same text only if it took the letters along that were on their way: another field can
+			// read the same.
+			let is_here = next.line == place.line || !typed.letters.is_empty();
+			(typed.count == count && is_here && place.becomes(&next, &typed)).then_some(typed)
 		});
 		let Some(typed) = shown else {
 			// Something else came of it: another line, a prompt, a mark for each letter.
@@ -234,7 +241,12 @@ impl Echo {
 			self.inputs.drain(..count);
 			return self.arrive(Some(place), Some(next), behind);
 		};
-		if let Some(first) = self.inputs.drain(..typed.count).next() {
+		let answered = self.inputs.drain(..typed.count).collect::<Vec<_>>();
+		// What showed before something was taken back counts no more.
+		if answered.iter().any(|input| input.key == Key::Erase) {
+			self.proof = None;
+		}
+		if let Some(first) = answered.first() {
 			let took = now.saturating_sub(first.at);
 			self.round_trip = Some(self.round_trip.map_or(took, |known| if took < known { took } else { known + (took - known) / 8 }));
 			// What the user wrote behind the cursor moved with it, if it is there still.
@@ -254,12 +266,10 @@ impl Echo {
 
 	/// A picture came that may hold some of what is on its way.
 	fn passed(&mut self, next: Option<Place>) {
-		let Some(place) = &mut self.place else { return };
+		let Some(place) = &self.place else { return };
 		let typed = place.typed(self.inputs.iter().map(|input| input.key), &self.own.clone().unwrap_or(place.column..place.column));
-		match next.filter(|next| (typed.low..=typed.high).contains(&next.column) && place.reads(next, typed.low)) {
-			Some(next) => (place.line, self.is_elsewhere) = (next.line, false),
-			None => self.is_elsewhere = true,
-		}
+		// Once it went elsewhere, only a complete picture tells where it is.
+		self.is_elsewhere |= next.is_none_or(|next| next.line != place.line || !(typed.low..=typed.high).contains(&next.column) || !place.reads(&next, typed.low));
 	}
 
 	/// The cursor went from `before` to somewhere else, behind `letters` typed there: what the program does with letters
@@ -561,7 +571,7 @@ mod tests {
 		let mut far = Far::new(500, "> ");
 		far.words = &["contact"];
 		far.late_of("go c", 700);
-		for (key, shown) in [('o', "> go co|ntact"), ('n', "> go con|tact"), ('e', "> go cone|"), ('\u{8}', "> go con|tact")] {
+		for (key, shown) in [('o', "> go co|ntact"), ('n', "> go con|tact"), ('e', "> go cone|"), ('\u{8}', "> go con|")] {
 			far.press(key);
 			assert_eq!(far.shown(), shown);
 			far.wait(60);
@@ -602,16 +612,84 @@ mod tests {
 	}
 
 	#[test]
-	fn a_line_that_moves_on_the_screen_keeps_what_was_typed() {
+	fn a_line_that_moves_on_the_screen_never_shows_a_letter_elsewhere() {
 		let mut far = Far::new(500, "> ");
 		assert!(far.late_of("go", 700) == 2);
-		for (at, letter) in "on with it".chars().enumerate() {
+		for (at, letter) in " on with it".chars().enumerate() {
 			far.press(letter);
 			// What the program writes above moves its box down while the user types.
-			if at % 3 == 1 { far.there.0 += 1; far.tell(None); }
-			far.wait(130);
-			assert!(far.shown().starts_with(&format!("> go{}", &"on with it"[..=at])), "{}", far.shown());
+			if at % 3 == 1 {
+				far.there.0 += 1;
+				far.tell(None);
+			}
+			for _ in 0..13 {
+				far.wait(10);
+				assert!("> go on with it|".starts_with(far.shown().trim_end_matches('|').trim_end()), "{}", far.shown());
+			}
 		}
+		far.wait(2_000);
+		assert_eq!(far.shown(), "> go on with it|");
+		far.press('!');
+		assert_eq!(far.shown(), "> go on with it!|", "the letters went along: it is the same text");
+	}
+
+	#[test]
+	fn another_field_that_reads_the_same_is_asked_anew() {
+		let mut far = Far::new(500, "Key: ");
+		far.late_of("ab", 700);
+		// The program goes on to its next field by itself.
+		far.there.0 += 1;
+		far.tell(None);
+		far.wait(700);
+		far.shows = false;
+		far.press('s');
+		assert_eq!(far.echo.ahead(), None);
+		// Or while a letter is on its way, and back: what shows then is the picture alone.
+		let mut far = Far::new(500, "Key: ");
+		far.late_of("ab", 700);
+		far.press('c');
+		assert!(far.echo.ahead().is_some());
+		for step in [1, -1] {
+			far.there.0 += step;
+			far.tell(None);
+			far.wait(1);
+		}
+		far.wait(252);
+		assert_eq!(far.echo.ahead(), None);
+	}
+
+	#[test]
+	fn a_letter_taken_back_never_comes_back() {
+		let mut far = Far::new(500, "> ");
+		far.late_of("ab", 700);
+		far.press('x');
+		far.wait(100);
+		far.press('\u{8}');
+		for _ in 0..90 {
+			far.wait(10);
+			assert_eq!(far.shown(), "> ab|");
+		}
+		// Nor does one count with the next one: two in a row are the proof.
+		let mut far = Far::new(500, "> ");
+		far.late_of("a", 700);
+		far.press('\u{8}');
+		far.wait(700);
+		far.late_of("b", 700);
+		far.press('c');
+		assert_eq!(far.echo.ahead(), None);
+	}
+
+	#[test]
+	fn a_label_beside_the_text_stays() {
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		for (number, text, more) in [(0, "> ", ""), (1, "> ab", "")] {
+			let line = cells(&format!("{text:<8}a label {more}"));
+			echo.stepped(Seen { line: 0, column: text.len(), is_visible: true, columns: 40, cells: &line }, Some(number), number * 400);
+			echo.typed(number + 1, if number == 0 { "ab" } else { "cde" }, number * 400);
+		}
+		// The letters end before it, and nothing of it is painted over.
+		assert_eq!(echo.ahead(), Some(Ahead { line: 0, column: 4, text: "cde".into(), cursor: 7 }));
 	}
 
 	#[test]

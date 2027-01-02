@@ -481,8 +481,9 @@ export class PaneView {
 			return;
 		}
 		const shown = this.#view.panes().get(this.#pane.id);
-		// Before the first picture of its pane there is nothing to show; the picture changes the version.
-		if (!shown?.terminal) return;
+		// Before the first picture of its pane there is nothing to show, and what is there can still be of the program
+		// before; the picture changes the version.
+		if (!shown?.terminal || !isSamePane(shown.ref, this.#pane)) return;
 		this.#changed = false;
 		const step = this.#encoder.step(shown.terminal, shown.title() || undefined);
 		if (this.#clip !== undefined) step.clip = this.#clip;

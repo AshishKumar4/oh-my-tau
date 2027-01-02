@@ -129,6 +129,29 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 	);
 
 	keysTest(
+		"never shows what a program left as the one that took its pane over",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell(["sh", "-c", "printf 'Password: '; sleep 60"]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			const view = new ScreenClient(wire, "a");
+			view.open(pane, 100, 30, false);
+			await view.until(() => view.text()[0] === "Password:");
+			const shown: string[] = [];
+			const apply = view.apply.bind(view);
+			view.apply = step => {
+				apply(step);
+				if (step.pane) shown.push(view.text()[0]!);
+			};
+			await home.tmux(["respawn-pane", "-k", "-t", /%\d+$/.exec(pane.id)![0], "printf 'another program'; sleep 60"]);
+			await view.until(() => view.text()[0] === "another program");
+			expect(shown).toHaveLength(1);
+			expect(shown[0]).not.toContain("Password");
+		},
+		60_000,
+	);
+
+	keysTest(
 		"never lets one client's command redirect another's typing",
 		async () => {
 			await using home = new Home();
