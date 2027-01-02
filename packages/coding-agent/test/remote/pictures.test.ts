@@ -8,7 +8,7 @@ import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { BlobStore } from "../../src/session/blob-store";
 import type { MeshPeer } from "../../src/irc/mesh-protocol";
 import { OpenSession } from "../../src/remote/open-session";
-import { type Picture, pictureIn } from "../../src/remote/picture";
+import { drawPicture, type Picture, pictureIn } from "../../src/remote/picture";
 import { until } from "../home/lab";
 import { CLI, type Frame, Home, Wire } from "./wire";
 
@@ -81,11 +81,27 @@ describe("pictures", () => {
 		expect(JSON.stringify(page).length).toBeLessThan(2_000);
 		const whole = await open.whole("r1");
 		if (!whole) throw new Error("No entry");
-		expect(await seen(await pictureIn(whole, 0, 480))).toEqual(["image/webp", "webp", 480, 300]);
+		const draw = (index: number, most: number) => drawPicture(() => pictureIn(whole, index), most);
+		expect(await seen(await draw(0, 480))).toEqual(["image/webp", "webp", 480, 300]);
 		// Never larger than it is, and its longer side counts.
-		expect(await seen(await pictureIn(whole, 1, 480))).toEqual(["image/webp", "webp", 160, 480]);
-		expect(await seen(await pictureIn(whole, 1, 4_000))).toEqual(["image/webp", "webp", 300, 900]);
-		for (const index of [2, 3]) expect(pictureIn(whole, index, 480)).rejects.toThrow();
+		expect(await seen(await draw(1, 480))).toEqual(["image/webp", "webp", 160, 480]);
+		expect(await seen(await draw(1, 4_000))).toEqual(["image/webp", "webp", 300, 900]);
+		await expect(draw(2, 480)).rejects.toThrow("It is not on this computer any more");
+		await expect(draw(3, 480)).rejects.toThrow("There is no such picture");
+		// One that fails keeps none of those behind it, and only one is in memory at a time.
+		let [held, most] = [0, 0];
+		const asked = [0, 9, 1, 0, 1].map(index =>
+			drawPicture(async () => {
+				most = Math.max(most, ++held);
+				await Bun.sleep(5);
+				return pictureIn(whole, index).finally(() => held--);
+			}, 480).then(
+				() => true,
+				() => false,
+			),
+		);
+		expect(await Promise.all(asked)).toEqual([true, false, true, true, true]);
+		expect(most).toBe(1);
 		open.close();
 	}, 20_000);
 

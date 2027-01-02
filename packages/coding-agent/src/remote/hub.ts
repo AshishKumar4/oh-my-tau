@@ -86,7 +86,7 @@ import { ReadMarks } from "./read-marks";
 import { agentSessionEndpoint, agentSessions, type AgentSessionState, isAgentSessionRunning } from "./agent-sessions";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
-import { pictureAt, pictureIn } from "./picture";
+import { drawPicture, pictureAt, pictureIn } from "./picture";
 import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
@@ -516,14 +516,13 @@ export class HubClient {
 	 * of its own, and none is made in a session's turn: nothing else waits for one.
 	 */
 	async #showPicture({ id, pid, entry, index, path, base, most }: Record<string, unknown>): Promise<void> {
-		const pixels = Number(most) || 0;
-		const made = async () => {
-			if (path !== undefined) return pictureAt(await resolvePath(path, base), pixels);
+		const bytes = async () => {
+			if (path !== undefined) return pictureAt(await resolvePath(path, base));
 			const whole = await this.#open.get(Number(pid))?.whole(String(entry));
 			if (!whole) throw new Error("This entry cannot be read now");
-			return pictureIn(whole, Number(index) || 0, pixels);
+			return pictureIn(whole, Number(index) || 0);
 		};
-		const answer = await made().then(
+		const answer = await drawPicture(bytes, Number(most) || 0).then(
 			data => ({ data }),
 			error => ({ error: plain(error) }),
 		);
