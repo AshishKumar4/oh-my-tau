@@ -240,6 +240,8 @@ export class PaneView {
 	#lost = false;
 	/** The newest input that is done with, by the client's number, and when it was: its pane may still be at it. */
 	#typed = { n: 0, at: -ANSWER_MS };
+	/** The newest input that came: until it is done with, no picture is known to be without it. */
+	#came = 0;
 	/** The number the client was told last. */
 	#toldTyped: number | undefined;
 	#answer: NodeJS.Timeout | undefined;
@@ -371,10 +373,12 @@ export class PaneView {
 	receive(frame: Record<string, unknown>): void {
 		if (typeof frame.ack === "number") this.#ack(frame.ack);
 		const { typed } = frame;
-		if (Array.isArray(frame.input) && this.open)
+		if (Array.isArray(frame.input) && this.open) {
+			if (isCount(typed)) this.#came = typed;
 			this.#link.input(this, frame.input, frame.seen, () => {
 				if (isCount(typed)) this.#reached(typed);
 			});
+		}
 		if (Array.isArray(frame.size)) {
 			const room = roomOf(frame.size[0], frame.size[1]);
 			if (!room) return this.#stop(ROOM);
@@ -494,9 +498,10 @@ export class PaneView {
 		}
 		if (this.#lost) step.lost = true;
 		[this.#moved, this.#lost] = [false, false];
+		const { n: typed, at } = this.#typed;
 		// The timer can come a little early.
-		if (this.#typed.n !== this.#toldTyped && now - this.#typed.at >= ANSWER_MS - 1)
-			step.typed = this.#toldTyped = this.#typed.n;
+		if (typed === this.#came && typed !== this.#toldTyped && now - at >= ANSWER_MS - 1)
+			step.typed = this.#toldTyped = typed;
 		if (Object.keys(step).length === 0) return;
 		this.#sentAt = now;
 		const n = ++this.#n;
