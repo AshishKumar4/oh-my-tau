@@ -148,7 +148,11 @@ import {
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
-import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
+import {
+	forgetExternalizedBlobs,
+	prepareEntryForPersistence,
+	withStoredSnapcompactFrames,
+} from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
@@ -4576,7 +4580,10 @@ export class SessionManager {
 			providerReplayThroughEntryId: options.providerReplayThroughEntryId,
 			details: options.details,
 			fromExtension: options.fromExtension,
-			preserveData: options.preserveData,
+			// Held as the file holds it: the frames in the blob store, read back when the context picks them.
+			preserveData: this.#persist
+				? withStoredSnapcompactFrames(options.preserveData, this.#blobs)
+				: options.preserveData,
 			userWords: options.userWords,
 		};
 		this.#recordEntry(entry);
