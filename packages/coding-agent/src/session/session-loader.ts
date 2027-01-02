@@ -8,6 +8,7 @@ import {
 	isEnoent,
 	isEnotdir,
 	isRecord,
+	logger,
 	parseJsonlLenient,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -591,12 +592,21 @@ interface BlobRefSite {
 	asDataUrl: boolean;
 	/** Store the resolved data in place; a blob that is gone resolves to `ref` itself. */
 	settle(data: string): void;
+	/** A snapcompact frame: one whose blob cannot be read stays its reference (see {@link keepFrameRef}). */
+	frame?: boolean;
 }
 
-function fieldSite(holder: Record<string, unknown>, key: string, ref: string, asDataUrl: boolean): BlobRefSite {
+function fieldSite(
+	holder: Record<string, unknown>,
+	key: string,
+	ref: string,
+	asDataUrl: boolean,
+	frame = false,
+): BlobRefSite {
 	return {
 		ref,
 		asDataUrl,
+		frame,
 		settle: data => {
 			holder[key] = data;
 		},
@@ -627,16 +637,16 @@ function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobR
 
 /**
  * Collect the blob references in session image blocks and provider image URLs.
- * Snapcompact frames stay as references until context rebuilding selects them.
+ * Snapcompact frames stay as references until context rebuilding selects them, unless `frames` asks for them too.
  */
-function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
-	if (key !== "frames" && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
-		sites.push(fieldSite(value, "data", value.data, false));
+function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string, frames = false): void {
+	if ((frames || key !== "frames") && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
+		sites.push(fieldSite(value, "data", value.data, false, key === "frames"));
 		return;
 	}
 
 	if (Array.isArray(value)) {
-		for (const item of value) collectBlobRefSites(item, sites, key);
+		for (const item of value) collectBlobRefSites(item, sites, key, frames);
 		return;
 	}
 
@@ -652,7 +662,7 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 
 	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
-	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
+	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey, frames);
 }
 
 /**
@@ -661,7 +671,7 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
  * {@link collectBlobRefSites} descent entirely. Conservative — a blob ref in a
  * non-resolved position still returns true, which only costs an extra (no-op) walk.
  */
-function containsBlobRef(value: unknown): boolean {
+export function containsBlobRef(value: unknown): boolean {
 	if (typeof value === "string") return isBlobRef(value);
 	if (Array.isArray(value)) {
 		for (const item of value) {
@@ -697,10 +707,10 @@ function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
 	});
 }
 
-function blobRefSites(values: readonly unknown[]): BlobRefSite[] {
+function blobRefSites(values: readonly unknown[], frames = false): BlobRefSite[] {
 	const sites: BlobRefSite[] = [];
 	for (const value of values) {
-		if (containsBlobRef(value)) collectBlobRefSites(value, sites);
+		if (containsBlobRef(value)) collectBlobRefSites(value, sites, undefined, frames);
 	}
 	return sites;
 }
@@ -709,11 +719,23 @@ function blobSiteKey(site: BlobRefSite): string {
 	return `${site.asDataUrl ? "url" : "base64"}:${site.ref}`;
 }
 
-async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
+/**
+ * A frame whose blob cannot be read stays its reference, as a load that reads no frames leaves it: the context reads
+ * it again when it selects that frame. Any other site's failure is the caller's.
+ */
+function keepFrameRef(site: BlobRefSite, error: unknown): void {
+	if (!site.frame) throw error;
+	logger.warn("A snapcompact frame could not be read; it stays a blob reference", {
+		ref: site.ref,
+		error: String(error),
+	});
+}
+
+async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore, frames = false): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
 	await Promise.all(
-		blobRefSites(values).map(async site => {
+		blobRefSites(values, frames).map(async site => {
 			const key = blobSiteKey(site);
 			let data = resolved.get(key);
 			if (!data) {
@@ -729,7 +751,11 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 				})();
 				resolved.set(key, data);
 			}
-			site.settle(await data);
+			try {
+				site.settle(await data);
+			} catch (error) {
+				keepFrameRef(site, error);
+			}
 		}),
 	);
 }
@@ -741,21 +767,39 @@ function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	return sessionEntries;
 }
 
+/** What {@link resolveBlobRefsInEntries} restores besides images: snapcompact frames too, for a journal gc does not read. */
+export interface BlobResolution {
+	frames?: boolean;
+}
+
 /** Restore the image data that persistence externalized to the blob store, in place. */
-export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
-	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
+export async function resolveBlobRefsInEntries(
+	entries: FileEntry[],
+	blobStore: BlobStore,
+	options?: BlobResolution,
+): Promise<void> {
+	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore, options?.frames);
 }
 
 /** Synchronous {@link resolveBlobRefsInEntries}. */
-export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: BlobStore): void {
+export function resolveBlobRefsInEntriesSync(
+	entries: FileEntry[],
+	blobStore: BlobStore,
+	options?: BlobResolution,
+): void {
 	const resolved = new Map<string, string>();
-	for (const site of blobRefSites(entriesForBlobResolution(entries))) {
+	for (const site of blobRefSites(entriesForBlobResolution(entries), options?.frames)) {
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
-			data = site.asDataUrl
-				? resolveImageDataUrlSync(blobStore, site.ref)
-				: resolveImageDataSync(blobStore, site.ref);
+			try {
+				data = site.asDataUrl
+					? resolveImageDataUrlSync(blobStore, site.ref)
+					: resolveImageDataSync(blobStore, site.ref);
+			} catch (error) {
+				keepFrameRef(site, error);
+				continue;
+			}
 			resolved.set(key, data);
 		}
 		site.settle(data);

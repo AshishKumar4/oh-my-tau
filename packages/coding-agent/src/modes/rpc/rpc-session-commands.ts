@@ -17,7 +17,7 @@ import {
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import type { AgentSession } from "../../session/agent-session";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
-import type { SessionTreeNode } from "../../session/session-entries";
+import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { probeSessionLeases } from "../../session/session-storage";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
@@ -208,21 +208,25 @@ export type RpcQueueModeCommand = Extract<
 	{ type: "set_steering_mode" } | { type: "set_follow_up_mode" } | { type: "set_interrupt_mode" }
 >;
 
+/** `entry` whole, as a client outside the process gets it. */
+function fullEntry(session: AgentSession, entry: SessionEntry): SessionEntry {
+	return session.taken.published(session.sessionManager.entryForReader(entry));
+}
+
+/** The tree as a reader outside the session gets it: numbers of messages only where they are told (CONTRACT 3c). */
+function publishedTree(session: AgentSession, nodes: SessionTreeNode[]): SessionTreeNode[] {
+	return nodes.map(node => ({
+		...node,
+		entry: fullEntry(session, node.entry),
+		children: publishedTree(session, node.children),
+	}));
+}
+
 /**
  * Applies a queue-mode RPC command to the calling session only. Owns the
  * `persist: false` contract (#11555) in one place so no dispatcher arm can
  * silently restore machine-global writes.
  */
-/** The tree as a reader outside the session gets it: numbers of messages only where they are told (CONTRACT 3c). */
-function publishedTree(session: AgentSession, nodes: SessionTreeNode[]): SessionTreeNode[] {
-	if (session.taken.isTold) return nodes;
-	return nodes.map(node => ({
-		...node,
-		entry: session.taken.published(node.entry),
-		children: publishedTree(session, node.children),
-	}));
-}
-
 export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueueModeCommand): void {
 	switch (command.type) {
 		case "set_steering_mode":
@@ -459,15 +463,15 @@ export class RpcSessionCommands {
 
 			case "get_entries": {
 				try {
-					return rpcSuccess(
-						id,
-						"get_entries",
-						selectRpcEntries(
-							session.sessionManager.getEntries().map(entry => session.taken.published(entry)),
-							session.sessionManager.getLeafId(),
-							command.since,
-						),
+					const selected = selectRpcEntries(
+						session.sessionManager.getEntries(),
+						session.sessionManager.getLeafId(),
+						command.since,
 					);
+					return rpcSuccess(id, "get_entries", {
+						...selected,
+						entries: selected.entries.map(entry => fullEntry(session, entry)),
+					});
 				} catch (err) {
 					return rpcError(id, "get_entries", err instanceof Error ? err.message : String(err), "unknown_since");
 				}
@@ -489,7 +493,7 @@ export class RpcSessionCommands {
 			case "get_entry": {
 				const entry = session.sessionManager.getEntry(command.entryId);
 				if (!entry) return rpcError(id, command.type, `Entry ${command.entryId} not found`, "entry_not_found");
-				return rpcSuccess(id, command.type, { entry: session.taken.published(entry) });
+				return rpcSuccess(id, command.type, { entry: fullEntry(session, entry) });
 			}
 
 			case "get_tree": {

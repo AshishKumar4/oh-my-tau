@@ -4,7 +4,7 @@ import { polyphonicRecallEnabled } from "../../config";
 import { generateId, stableMemoryId } from "../../util/ids";
 import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
-import { EpisodicGraph } from "../episodic-graph";
+import { type ContentTokens, EpisodicGraph } from "../episodic-graph";
 import { type ExtractedFactCategories, heuristicExtractFacts } from "../extraction";
 import { clipHead } from "../text-window";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
@@ -29,6 +29,8 @@ type ConsolidateOptions = {
 	validUntil?: string | null;
 	scope?: string;
 	veracity?: string | null;
+	/** Content tokens shared by the consolidations of one batch (see {@link IngestOptions.tokenSets}). */
+	tokenSets?: Map<string, ContentTokens>;
 };
 
 const CONTAMINATED_VERACITY: Record<string, true> = {
@@ -500,16 +502,24 @@ function timelineDate(description: string): string | null {
  * — consolidation is the explicit "settle and compress" step where the graph
  * is supposed to gain edges.
  */
-function ingestIntoEpisodicGraph(beam: BeamMemoryState, memoryId: string, summary: string): void {
+function episodicGraphOf(beam: BeamMemoryState): EpisodicGraph {
+	return beam.episodicGraph instanceof EpisodicGraph
+		? beam.episodicGraph
+		: new EpisodicGraph({ db: beam.db, dbPath: beam.dbPath });
+}
+
+function ingestIntoEpisodicGraph(
+	beam: BeamMemoryState,
+	memoryId: string,
+	summary: string,
+	tokenSets: Map<string, ContentTokens> | undefined,
+): void {
 	try {
-		const graph =
-			beam.episodicGraph instanceof EpisodicGraph
-				? beam.episodicGraph
-				: new EpisodicGraph({ db: beam.db, dbPath: beam.dbPath });
-		graph.ingestMemory(summary, memoryId, {
+		episodicGraphOf(beam).ingestMemory(summary, memoryId, {
 			sessionId: sourceSession(beam),
 			linkExisting: true,
 			extractEntities: true,
+			tokenSets,
 		});
 	} catch {
 		// Graph enrichment is best-effort and never blocks consolidation.
@@ -554,7 +564,7 @@ export function consolidateToEpisodic(
 		],
 	);
 	extractAndStoreFacts(beam, summary, 0, memoryId);
-	ingestIntoEpisodicGraph(beam, memoryId, summary);
+	ingestIntoEpisodicGraph(beam, memoryId, summary, options.tokenSets);
 	scheduleEmbedding(beam, [{ memoryId, content: summary }]);
 	emitEvent(beam, "MEMORY_CONSOLIDATED", memoryId, summary, source, importance, {
 		summary_of: [...sourceWmIds],
@@ -1079,12 +1089,15 @@ export function health(
 function eligibleWorkingRows(beam: BeamMemoryState, sessionId: string): Row[] {
 	const ttl = beam.config?.workingMemoryTtlHours ?? 24;
 	const cutoff = cutoffIso(Math.floor(ttl / 2), 60 * 60 * 1000);
+	// `session_id = ?` (and `IS NULL` for the default session, which a row without one belongs to) is what the
+	// partial index of open rows answers: a scan would read every row up to its session, long contents included.
+	const sessionMatch = sessionId === "default" ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?";
 	return asRows(
 		beam.db
 			.query(
 				`SELECT id, COALESCE(embed_text, content) AS content, source, memory_type, scope, valid_until, veracity
 		 FROM working_memory
-		 WHERE COALESCE(session_id, 'default') = ? AND timestamp < ? AND consolidated_at IS NULL
+		 WHERE ${sessionMatch} AND timestamp < ? AND consolidated_at IS NULL
 		 ORDER BY timestamp ASC LIMIT ?`,
 			)
 			.all(sessionId, cutoff, SLEEP_BATCH_SIZE),
@@ -1095,7 +1108,16 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 	let rows = eligibleWorkingRows(beam, sourceSession(beam));
 	if (rows.length === 0)
 		return { dry_run: dryRun, status: "no_op", message: "No old working memories to consolidate" };
+	// The memories each summary is linked against are tokenized once for the whole sleep, before the rows are claimed:
+	// from the claim to the last summary no more runs than the summaries, so a process ended in between loses no more.
+	// Each ingest still reads every memory, and tokenizes again one another session changed since.
+	const tokenSets = new Map<string, ContentTokens>();
 	if (!dryRun) {
+		try {
+			episodicGraphOf(beam).fillTokenSets(tokenSets);
+		} catch {
+			// Graph enrichment is best-effort: the ingests tokenize what they still lack.
+		}
 		const claimTs = isoNow();
 		const ids = rows.map(row => rowValue(row, "id")).filter((id): id is string => id !== null);
 		const placeholders = ids.map(() => "?").join(",");
@@ -1151,6 +1173,7 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 			const summary = sleepSummary.summary;
 			if (!dryRun) {
 				consolidateToEpisodic(beam, summary, ids, "sleep_consolidation", 0.6, {
+					tokenSets,
 					scope,
 					validUntil,
 					veracity: aggregateEpisodicVeracity(chunk.items.map(item => rowValue(item, "veracity") ?? "unknown")),

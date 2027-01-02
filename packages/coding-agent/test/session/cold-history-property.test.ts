@@ -4,8 +4,11 @@ import * as path from "node:path";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { BlobStore, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
+import { useOwnAgentDir } from "../helpers/own-agent-dir";
 import { assistantMsg, userMsg } from "../utilities";
 
 // Cold history must change nothing anyone reads or writes. The same operations run on two copies of one session: one
@@ -37,6 +40,21 @@ spyOn(crypto, "randomUUID").mockImplementation(() => {
 			.padStart(8, "0");
 	return `${hex()}-${hex().slice(0, 4)}-4${hex().slice(0, 3)}-8${hex().slice(0, 3)}-${hex()}${hex().slice(0, 4)}`;
 });
+
+// The blobs the sessions write, and the records gc reads, in an agent directory of the test's own.
+useOwnAgentDir("@pi-cold-property-agent-");
+
+/**
+ * `entries` as a reader gets them: a frame the blob store keeps reads as its base64, as the context reads it, whether
+ * memory holds the base64 or the reference.
+ */
+function asRead(entries: readonly SessionEntry[]): string {
+	const blobs = new BlobStore(getBlobsDir());
+	return JSON.stringify(entries, (_key, value: unknown) => {
+		const hash = typeof value === "string" ? parseBlobRef(value) : null;
+		return hash ? (blobs.getSync(hash)?.toString("base64") ?? value) : value;
+	});
+}
 
 afterEach(() => {
 	setSystemTime();
@@ -101,9 +119,32 @@ function edit(entry: SessionEntry, field: number, value: number): void {
 	} else if (entry.type === "custom_message") {
 		if (field % 2 === 0) entry.content = text;
 		else entry.details = { edited: value };
+	} else if (entry.type === "compaction") {
+		if (field % 3 === 0) entry.userWords = text;
+		else if (field % 3 === 1) entry.preserveData = { edited: value };
+		else entry.summary = text;
 	} else {
 		entry.timestamp = new Date(value).toISOString();
 	}
+}
+
+/** A snapcompact archive as a compaction keeps it: its text, and a frame the blob store holds once it is appended. */
+function archiveData(step: number): Record<string, unknown> {
+	const frame = {
+		data: Buffer.alloc(3000, step).toString("base64"),
+		mimeType: "image/png",
+		cols: 10,
+		rows: 10,
+		chars: 100,
+	};
+	return {
+		[snapcompact.PRESERVE_KEY]: {
+			frames: [frame],
+			totalChars: 100,
+			truncatedChars: 0,
+			text: `archive ${step} ${"t".repeat(20_000)}`,
+		},
+	};
 }
 
 /**
@@ -128,7 +169,9 @@ function reshape(entry: SessionEntry, how: number, value: number): void {
 				? "data"
 				: entry.type === "custom_message"
 					? "details"
-					: undefined;
+					: entry.type === "compaction"
+						? "userWords"
+						: undefined;
 	if (how % 3 === 0) {
 		if (optional) Reflect.deleteProperty(holder, optional);
 		return;
@@ -204,7 +247,11 @@ async function runSeed(root: string, seed: number): Promise<void> {
 				// A compaction that keeps the last few entries of the branch.
 				const kept = branch[Math.max(0, branch.length - 1 - Math.floor(next() * 6))]!;
 				both(pair, seed * 100 + step, manager =>
-					manager.appendCompaction(`summary ${step}`, undefined, kept, 1000),
+					manager.appendCompaction(`summary ${step}`, undefined, kept, 1000, {
+						method: "snapcompact",
+						preserveData: archiveData(step),
+						userWords: `words of step ${step}`,
+					}),
 				);
 				break;
 			}
@@ -261,7 +308,7 @@ async function runSeed(root: string, seed: number): Promise<void> {
 	await pair.disk.rewriteEntries();
 	await pair.memory.rewriteEntries();
 	await sameFiles("end");
-	expect(JSON.stringify(pair.disk.getEntries())).toBe(JSON.stringify(pair.memory.getEntries()));
+	expect(asRead(pair.disk.getEntries())).toBe(asRead(pair.memory.getEntries()));
 	await pair.disk.close();
 	await pair.memory.close();
 }

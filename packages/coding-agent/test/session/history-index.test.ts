@@ -12,6 +12,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
+import { useOwnAgentDir } from "../helpers/own-agent-dir";
+
+useOwnAgentDir("@pi-history-index-agent-");
 
 /** Output of one tool call: long enough that a session of some dozens of them is a long one to load. */
 const OUTPUT_BYTES = 160_000;

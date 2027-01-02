@@ -362,6 +362,19 @@ describe("runGcCommand blob sweep", () => {
 		await expectSweepScans(sessionFile);
 	});
 
+	test("--apply keeps a blob referenced only by a journal outside the managed roots whose breadcrumb was left out", async () => {
+		setAgentDir(root);
+		const outside = path.join(root, "parent-artifacts");
+		// A subagent's own journal: no terminal breadcrumb names it.
+		const manager = await SessionManager.open(path.join(outside, "Lane.jsonl"), outside, undefined, {
+			suppressBreadcrumb: true,
+		});
+		const sessionFile = manager.getSessionFile();
+		await manager.close();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await expectSweepScans(sessionFile);
+	});
+
 	test("keeps raw blob references split across chunks in journals, archives, and backups", async () => {
 		const active = await writeBlob("active-chunks");
 		const archived = await writeBlob("archived-chunks");

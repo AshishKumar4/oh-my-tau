@@ -19,7 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEexist, isEisdir, isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { coldKeysFor, fingerprintOf, isJsonSpace, lineDigest, type SkeletonEntry } from "./cold-history";
+import { BLOB_REF_MARK, coldKeysFor, fingerprintOf, isJsonSpace, lineDigest, type SkeletonEntry } from "./cold-history";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import { CURRENT_SESSION_VERSION, type SessionEntry, type SessionHeader } from "./session-entries";
 import { applyTitleSlot } from "./session-loader";
@@ -53,9 +53,10 @@ const COLD_LOAD_MIN_BYTES = 8 * 1024 * 1024;
 const INDEX_REFRESH_BYTES = 4 * 1024 * 1024;
 /**
  * The format of the index; a reader of another one leaves it to its own writer. 2: records without text, each
- * proven by the line it describes. 3: the ids of a reply's tool calls kept on disk, in its record.
+ * proven by the line it describes. 3: the ids of a reply's tool calls kept on disk, in its record. 4: a compaction's
+ * archive and user words left on disk too.
  */
-const INDEX_VERSION = 3;
+const INDEX_VERSION = 4;
 const INDEX_FILE = `history.v${INDEX_VERSION}.idx`;
 /** An index, of any version, and a write of one in progress: `history.v2.idx`, `history.v2.idx.<writer>.tmp`. */
 const INDEX_FILE_PATTERN = /^history\.v\d+\.idx(?:\..+\.tmp)?$/;
@@ -65,7 +66,14 @@ const STALE_WRITE_MS = 60 * 60_000;
 /** How many records a write hands to the file between turns of the event loop. */
 const WRITE_SLICE_RECORDS = 8_192;
 /** The payload keys a record may name, and the number each is hashed as. */
-const COLD_KEY_CODES: Readonly<Record<string, number>> = { content: 1, details: 2, providerPayload: 3, data: 4 };
+const COLD_KEY_CODES: Readonly<Record<string, number>> = {
+	content: 1,
+	details: 2,
+	providerPayload: 3,
+	data: 4,
+	preserveData: 5,
+	userWords: 6,
+};
 
 /** Where the payloads of a line left on disk are: key, start and end within the line, in the order of the line. */
 type ColdCuts = [key: string, start: number, end: number][];
@@ -427,7 +435,7 @@ function wholeLine(source: Buffer, start: number, end: number, offset: number): 
  * The line `source[start, end)` at file offset `offset` walked into its skeleton; undefined when the line is not one
  * JSON object of an entry as `JSON.parse` takes it, which only the full loader reads as the session does.
  */
-function walkLine(source: Buffer, start: number, end: number, offset: number): ReadLine | undefined {
+function walkLine(source: Buffer, start: number, end: number, offset: number, gcReads: boolean): ReadLine | undefined {
 	if (!readObject(source, start, end, entryMembers, true)) return undefined;
 	// Keys spelled with escapes or given twice are found by the parser as the loader finds them: the line is read whole.
 	if (!entryMembers.plainKeys(source)) return wholeLine(source, start, end, offset);
@@ -455,7 +463,8 @@ function walkLine(source: Buffer, start: number, end: number, offset: number): R
 		const member = holder.find(source, key);
 		if (member !== -1) cuts.push({ key, start: holder.valueStart(member), end: holder.valueEnd(member) });
 	}
-	if (cuts.length === 0) return wholeLine(source, start, end, offset);
+	// A blob the line names stays only while a journal gc reads names it: elsewhere the payload is read now.
+	if (cuts.length === 0 || (!gcReads && namesBlob(source, start, end))) return wholeLine(source, start, end, offset);
 	// What stays on disk is read back on first touch: it must be JSON as the full load would have read it, or the
 	// line is one the cold load leaves to that load. The rest of the line is checked by parsing its skeleton.
 	for (const cut of cuts) if (!isJsonValue(source, cut.start, cut.end)) return undefined;
@@ -475,6 +484,11 @@ function walkLine(source: Buffer, start: number, end: number, offset: number): R
 		text,
 		entry,
 	};
+}
+
+/** Whether the line `source[start, end)` names a blob. */
+function namesBlob(source: Buffer, start: number, end: number): boolean {
+	return source.subarray(start, end).includes(BLOB_REF_MARK);
 }
 
 /** The skeleton of the line `source[start, end)`: each payload `cold` places in it written as `null`. */
@@ -811,7 +825,13 @@ interface ChunkLine {
  * digest proves it (and where it ends is not searched for), any other is walked. The skeletons of the proven lines of
  * each chunk are parsed at once. Undefined when a line is none the cold load takes, or the last has no newline.
  */
-function readLinesProven(fd: number, from: number, to: number, indexed: readonly IndexRecord[]): LinesRead | undefined {
+function readLinesProven(
+	fd: number,
+	from: number,
+	to: number,
+	indexed: readonly IndexRecord[],
+	gcReads: boolean,
+): LinesRead | undefined {
 	const read: LinesRead = { lines: [], records: [], walkedBytes: 0 };
 	let next = 0;
 	let carry = Buffer.alloc(0);
@@ -840,7 +860,8 @@ function readLinesProven(fd: number, from: number, to: number, indexed: readonly
 				if (
 					end < bytes.length &&
 					bytes[end] === NEWLINE &&
-					recordDigest(bytes, lineStart, end, record.cold, record.calls) === record.digest
+					recordDigest(bytes, lineStart, end, record.cold, record.calls) === record.digest &&
+					(gcReads || !record.cold || !namesBlob(bytes, lineStart, end))
 				) {
 					skeletonParts(bytes, lineStart, end, record.cold, skeletons);
 					chunk.push({ offset, length: record.length, at: lineStart, record });
@@ -850,7 +871,7 @@ function readLinesProven(fd: number, from: number, to: number, indexed: readonly
 			}
 			const lineEnd = bytes.indexOf(NEWLINE, lineStart);
 			if (lineEnd === -1) break;
-			const line = walkLine(bytes, lineStart, lineEnd, offset);
+			const line = walkLine(bytes, lineStart, lineEnd, offset, gcReads);
 			if (!line) return undefined;
 			read.walkedBytes += lineEnd - lineStart + 1;
 			chunk.push({
@@ -948,7 +969,7 @@ export interface ColdLoad {
  * walked. Undefined for a file a full load reads instead: a small one, one of an older version, or one with a line
  * the walk does not take for a whole entry.
  */
-export async function loadColdSession(filePath: string): Promise<ColdLoad | undefined> {
+export async function loadColdSession(filePath: string, gcReads: boolean): Promise<ColdLoad | undefined> {
 	let fd: number;
 	try {
 		fd = fs.openSync(filePath, "r");
@@ -959,14 +980,14 @@ export async function loadColdSession(filePath: string): Promise<ColdLoad | unde
 	}
 	let load: ColdLoad | undefined;
 	try {
-		load = await readColdSession(filePath, fd);
+		load = await readColdSession(filePath, fd, gcReads);
 		return load;
 	} finally {
 		if (!load) fs.closeSync(fd);
 	}
 }
 
-async function readColdSession(filePath: string, fd: number): Promise<ColdLoad | undefined> {
+async function readColdSession(filePath: string, fd: number, gcReads: boolean): Promise<ColdLoad | undefined> {
 	const stat = fs.fstatSync(fd);
 	if (stat.size < COLD_LOAD_MIN_BYTES) return undefined;
 	const prefix = readFilePrefix(fd, stat.size, line => parseTitleSlotLine(line) !== undefined);
@@ -985,7 +1006,7 @@ async function readColdSession(filePath: string, fd: number): Promise<ColdLoad |
 
 	const indexPath = historyIndexPath(filePath);
 	const indexed = indexPath ? await readIndexRecords(indexPath, header.id) : [];
-	const read = readLinesProven(fd, prefix.bodyStart, stat.size, indexed);
+	const read = readLinesProven(fd, prefix.bodyStart, stat.size, indexed, gcReads);
 	if (!read) return undefined;
 	const { lines, records, walkedBytes } = read;
 	const indexWrite =

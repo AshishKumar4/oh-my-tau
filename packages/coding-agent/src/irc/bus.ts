@@ -147,7 +147,8 @@ export class IrcBus implements IrcBusApi {
 		IrcBus.#global?.recordReply(from, to);
 	}
 
-	readonly #registry: AgentRegistryApi;
+	/** The registry this bus was given; none means whichever is global when it delivers. */
+	readonly #given: AgentRegistryApi | undefined;
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
@@ -164,11 +165,16 @@ export class IrcBus implements IrcBusApi {
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
 
-	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
-		this.#registry = registry;
+	constructor(registry?: AgentRegistryApi, lifecycle?: AgentLifecycleApi) {
+		this.#given = registry;
 		// Lazy: the lifecycle global self-constructs against the global registry,
 		// so only touch it when a parked recipient actually needs reviving.
 		this.#lifecycle = () => lifecycle ?? AgentLifecycleManager.global();
+	}
+
+	/** The registry it delivers through: a global one replaced since this bus was built is not the one it reads. */
+	get #registry(): AgentRegistryApi {
+		return this.#given ?? AgentRegistry.global();
 	}
 
 	/**

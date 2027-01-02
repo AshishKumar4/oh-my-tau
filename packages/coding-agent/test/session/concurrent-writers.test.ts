@@ -10,6 +10,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
+import { useOwnAgentDir } from "../helpers/own-agent-dir";
+
+useOwnAgentDir("@pi-concurrent-writers-agent-");
 
 // Two managers on one journal: what one writes, the other's next rewrite keeps as a load would read it.
 // On files both hold the claim of their process; in memory there is no claim at all.
