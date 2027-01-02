@@ -110,11 +110,17 @@ registerCustomApi(WORKING_API, model => {
 const workingAgy: Model = { ...bundledAgy, api: WORKING_API };
 
 /** A session file whose agent-client lane ran `ROUNDS` tool rounds, each result holding `output`. */
-function writeLane(dir: string, output = OLD_OUTPUT, firstQuestion = "question 0"): string {
+function writeLane(
+	dir: string,
+	output = OLD_OUTPUT,
+	firstQuestion = "question 0",
+	providerPayload?: Record<string, unknown>,
+): string {
 	const file = path.join(dir, "lane.jsonl");
 	const cwd = dir;
+	// The title slot ends its own line.
+	const titleSlot = serializeTitleSlot({ title: "", source: "user", updatedAt: new Date(0).toISOString() });
 	const lines = [
-		serializeTitleSlot({ title: "", source: "user", updatedAt: new Date(0).toISOString() }),
 		JSON.stringify({ type: "session", version: 3, id: Snowflake.next(), timestamp: new Date(0).toISOString(), cwd }),
 	];
 	let parentId: string | null = null;
@@ -142,6 +148,7 @@ function writeLane(dir: string, output = OLD_OUTPUT, firstQuestion = "question 0
 			},
 			stopReason: "toolUse",
 			timestamp: time++,
+			...(providerPayload ? { providerPayload } : {}),
 		});
 		append({
 			role: "toolResult",
@@ -152,7 +159,7 @@ function writeLane(dir: string, output = OLD_OUTPUT, firstQuestion = "question 0
 			timestamp: time++,
 		});
 	}
-	fs.writeFileSync(file, `${lines.join("\n")}\n`);
+	fs.writeFileSync(file, `${titleSlot}${lines.join("\n")}\n`);
 	return file;
 }
 
@@ -168,7 +175,14 @@ describe("an agent client's held history", () => {
 	});
 
 	async function openLane(
-		options: { output?: string; secret?: string; secrets?: string; firstQuestion?: string; model?: Model } = {},
+		options: {
+			output?: string;
+			secret?: string;
+			secrets?: string;
+			firstQuestion?: string;
+			model?: Model;
+			providerPayload?: Record<string, unknown>;
+		} = {},
 	): Promise<{ session: AgentSession; entries: () => SessionEntry[]; settings: Settings }> {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cold-history-"));
 		dirs.push(dir);
@@ -178,7 +192,10 @@ describe("an agent client's held history", () => {
 		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 		authStorage.keys.setRuntime("antigravity-cli", "test-key");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const sessionManager = await SessionManager.open(writeLane(dir, options.output, options.firstQuestion), dir);
+		const sessionManager = await SessionManager.open(
+			writeLane(dir, options.output, options.firstQuestion, options.providerPayload),
+			dir,
+		);
 		const { session } = await createAgentSession({
 			cwd: dir,
 			agentDir: dir,
@@ -335,5 +352,29 @@ describe("an agent client's held history", () => {
 		expect(result).toMatchObject({ kind: "switched" });
 		expect(requests).toHaveLength(1);
 		expect(session.messages[0]).toMatchObject({ role: "compactionSummary" });
+	});
+
+	test("a long lane opens without reading the replies the client holds", async () => {
+		const parseJson = JSON.parse;
+		let heldReads = 0;
+		const parse = vi
+			.spyOn(JSON, "parse")
+			.mockImplementation((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+				// The latest reply is not held: the client is answered after it.
+				if (text.includes("held-reply-payload") && !text.includes(`"call_${ROUNDS - 1}"`)) heldReads++;
+				return parseJson(text, reviver);
+			});
+		let session: AgentSession;
+		try {
+			// Over the size that loads as skeletons, without a compaction: the whole branch is the context.
+			({ session } = await openLane({
+				output: "o".repeat(220_000),
+				providerPayload: { type: "test", note: "held-reply-payload" },
+			}));
+		} finally {
+			parse.mockRestore();
+		}
+		expect(heldReads).toBe(0);
+		expect(session.sessionManager.getBranch().filter(isColdEntry).length).toBeGreaterThan(ROUNDS);
 	});
 });

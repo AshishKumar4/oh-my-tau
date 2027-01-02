@@ -33,6 +33,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { toolCallIdsOf } from "./cold-history";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
@@ -1012,10 +1013,9 @@ export function buildSessionContext(
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role !== "assistant") continue;
+		// A reply left on disk answers from what was kept of it: looking for an unanswered call reads no payload.
 		let strippedToolCalls = 0;
-		for (const block of message.content) {
-			if (block.type === "toolCall" && !pairedToolResultIds.has(block.id)) strippedToolCalls++;
-		}
+		for (const id of toolCallIdsOf(message)) if (!pairedToolResultIds.has(id)) strippedToolCalls++;
 		if (strippedToolCalls === 0) continue;
 		const normalized = message.content
 			.filter(

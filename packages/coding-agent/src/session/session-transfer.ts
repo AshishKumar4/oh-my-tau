@@ -37,6 +37,7 @@ import { findSessionFiles } from "./session-listing";
 import { loadEntriesFromFile, parseSessionContent, readSessionHeaderId } from "./session-loader";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
+import { isHistoryIndexPath } from "./history-index";
 
 /** Archive format version written by {@link packSession} and the only one {@link unpackSession} reads. */
 export const SESSION_ARCHIVE_VERSION = 1;
@@ -236,7 +237,8 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
 		for (const entry of entries) {
 			const child = relative ? `${relative}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) await walk(child);
-			else if (entry.isFile()) files.push(child);
+			// A history index describes its own session file: a pack does not carry it.
+			else if (entry.isFile() && !isHistoryIndexPath(path.join(dir, child))) files.push(child);
 		}
 	};
 	await walk("");
