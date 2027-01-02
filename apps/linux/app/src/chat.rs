@@ -437,7 +437,7 @@ impl Chat {
 	/// One entry with everything a page leaves out.
 	pub async fn whole(&self, entry: &str) -> Result<Entry, Failure> {
 		let Some(computer) = self.computer() else { return Err(Failure::Disconnected) };
-		let json = computer.call(self.pid(), &GetEntryCommand { entry_id: entry.to_owned() }, false).await?;
+		let json = computer.call(self.pid(), &GetEntryCommand { entry_id: entry.to_owned(), pictures: None }, false).await?;
 		Entry::from_json(&json).ok_or_else(|| Failure::Refused("This entry could not be read.".into()))
 	}
 }
