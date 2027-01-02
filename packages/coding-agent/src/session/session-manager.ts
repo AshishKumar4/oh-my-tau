@@ -137,7 +137,7 @@ import {
 	visitEntriesFromFile,
 } from "./session-loader";
 import { generateId, migrateToCurrentVersion } from "./session-migrations";
-import { type ColdLoad, type HistoryIndexWrite, isHistoryIndexFile, loadColdSession } from "./history-index";
+import { type ColdLoad, type HistoryIndexWrite, isHistoryIndexPath, loadColdSession } from "./history-index";
 import { applyMarks, marksToCarry } from "./entry-marks";
 import {
 	computeDefaultSessionDir,
@@ -272,7 +272,7 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				recursive: true,
 				force: false,
 				errorOnExist: false,
-				filter: source => !isHistoryIndexFile(path.basename(source)),
+				filter: source => !isHistoryIndexPath(source),
 			});
 		}
 	} catch (error) {
@@ -3124,6 +3124,7 @@ export class SessionManager {
 		if (coldLoad) {
 			// Payloads are read when asked for: what the model reads, once its reader's range is known.
 			this.#coldRevision = this.#bodyRevision;
+			this.#cold?.holdLoaded(this.#hotHistory(), this.#entries);
 			this.#coolHistory();
 			const { indexWrite } = coldLoad;
 			this.#historyIndexWrite = indexWrite;

@@ -383,6 +383,7 @@ it("takes no history index into a copy of the artifacts or a pack, and keeps one
 	// A subagent's own index, and a write of one in progress, deeper in the tree.
 	const artifacts = sessionFile.slice(0, -".jsonl".length);
 	fs.mkdirSync(path.join(artifacts, "Sub1"), { recursive: true });
+	fs.writeFileSync(path.join(artifacts, "Sub1.jsonl"), "");
 	fs.writeFileSync(path.join(artifacts, "Sub1", "history.v2.idx"), "{}\n");
 	fs.writeFileSync(path.join(artifacts, "history.v2.idx.1.abc.tmp"), "{}\n");
 	fs.writeFileSync(path.join(artifacts, "Sub1", "notes.txt"), "kept\n");
@@ -390,7 +391,7 @@ it("takes no history index into a copy of the artifacts or a pack, and keeps one
 	const fork = path.join(path.dirname(sessionFile), "fork.jsonl");
 	fs.copyFileSync(sessionFile, fork);
 	await copySessionArtifacts(sessionFile, fork);
-	expect(filesBelow(fork.slice(0, -".jsonl".length))).toEqual([path.join("Sub1", "notes.txt")]);
+	expect(filesBelow(fork.slice(0, -".jsonl".length)).sort()).toEqual(["Sub1.jsonl", path.join("Sub1", "notes.txt")]);
 
 	const pack = path.join(root.path(), "session.tar");
 	await packSession(sessionFile, pack);
@@ -529,4 +530,71 @@ it("writes its index under a name of its own beside another writer's, and remove
 	await indexSession(sessionFile);
 	expect(fs.readFileSync(busy, "utf8")).toBe("in progress\n");
 	expect(fs.existsSync(left)).toBe(false);
+});
+
+it("never copies a cold line another writer changed where it stands: a rewrite fails rather than publish it", async () => {
+	await using root = await TempDir.create("@pi-history-index-shifted-");
+	const { sessionFile, writer, replies } = writeLongSession(root.path());
+	await writer.close();
+	const reader = await SessionManager.open(sessionFile);
+	// Another writer makes one early result a byte longer and the next a byte shorter: the file keeps its size.
+	const text = fs.readFileSync(sessionFile, "utf8");
+	const shifted = text
+		.replace("output 3 ", "output 3  ")
+		.replace("output 4  ", "output 4 ")
+		.replace("output 4 {", "output 4{");
+	expect(Buffer.byteLength(shifted)).toBe(Buffer.byteLength(text));
+	fs.writeFileSync(sessionFile, shifted);
+	const edited = reader.getEntry(replies[60]!)!;
+	if (edited.type !== "message" || edited.message.role !== "assistant") throw new Error("expected a reply");
+	edited.message.content = [{ type: "text", text: "edited in memory" }];
+	let failed = false;
+	try {
+		await reader.rewriteEntries();
+	} catch {
+		failed = true;
+	}
+	expect(failed).toBe(true);
+	// The failure stays with the session, which does not write its file again.
+	await reader.close().catch(() => undefined);
+	const onDisk = await loadSessionFile(sessionFile);
+	expect(onDisk.malformedRecords).toBe(0);
+	expect(fs.readFileSync(sessionFile, "utf8")).toContain("output 3  ");
+});
+
+it("never puts an edit back on disk under its old line, over a reader that holds it", async () => {
+	await using root = await TempDir.create("@pi-history-index-held-");
+	const { sessionFile, writer, replies, users } = writeLongSession(root.path());
+	await writer.close();
+	const reader = await SessionManager.open(sessionFile);
+	// The reader holds what the model reads up to the last turn.
+	reader.setReaderHeldThrough(users[63]);
+	const edited = reader.getEntry(replies[62]!)!;
+	if (edited.type !== "message" || edited.message.role !== "assistant") throw new Error("expected a reply");
+	edited.message.content = [{ type: "text", text: "edited while held" }];
+	reader.setReaderHeldThrough(reader.readerHeldThrough);
+	expect(isColdEntry(edited)).toBe(false);
+	await reader.rewriteEntries();
+	await reader.close();
+	const reopened = await SessionManager.open(sessionFile);
+	expect(JSON.stringify(reopened.getEntry(replies[62]!))).toContain("edited while held");
+	await reopened.close();
+});
+
+it("leaves a user's own file named like an index where a copy or a pack finds it", async () => {
+	await using root = await TempDir.create("@pi-history-index-own-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	await writer.close();
+	await indexSession(sessionFile);
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	fs.mkdirSync(path.join(artifacts, "local"), { recursive: true });
+	fs.writeFileSync(path.join(artifacts, "local", "history.v2.idx"), "a user's notes\n");
+
+	const fork = path.join(path.dirname(sessionFile), "fork.jsonl");
+	fs.copyFileSync(sessionFile, fork);
+	await copySessionArtifacts(sessionFile, fork);
+	expect(filesBelow(fork.slice(0, -".jsonl".length))).toEqual([path.join("local", "history.v2.idx")]);
+	const pack = path.join(root.path(), "session.tar");
+	await packSession(sessionFile, pack);
+	expect(fs.readFileSync(pack, "latin1")).toContain("a user's notes");
 });

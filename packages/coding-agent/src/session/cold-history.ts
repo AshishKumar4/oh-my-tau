@@ -137,13 +137,21 @@ export interface SkeletonEntry {
 	cold: readonly string[] | undefined;
 	/** {@link fingerprintOf} the skeleton as the line holds it. */
 	fingerprint: string;
+	/** {@link lineDigest} of the line with `seed`: what proves it whenever it is read again. */
+	digest: string;
+	seed: number;
+	/** The ids of the tool calls of an assistant reply left on disk, when its line told them. */
+	toolCallIds: readonly string[] | undefined;
 }
 
-/** Where one entry's line sits in a source file. */
+/** Where one entry's line sits in a source file, and what proves the line is still there. */
 interface LineRef {
 	file: SourceFile;
 	offset: number;
 	length: number;
+	/** {@link lineDigest} of the line's bytes with `seed`. */
+	digest: string;
+	seed: number;
 }
 
 interface ColdRef extends LineRef {
@@ -153,10 +161,10 @@ interface ColdRef extends LineRef {
 	/** {@link skeletonFingerprint} of the entry as the line holds it. */
 	warm: string;
 	/**
-	 * Set for an entry loaded as its skeleton (see {@link ColdHistory.fromSkeletons}): read back, it is an entry of
-	 * that load, paired with its line in the history's file.
+	 * An entry loaded as its skeleton that a full load would have held in memory (see {@link ColdHistory.holdLoaded}):
+	 * read back, it goes cold again at its line once proven unchanged, whatever its reader.
 	 */
-	loaded?: { history: ColdHistory; entry: SessionEntry };
+	loaded?: boolean;
 }
 
 const coldRefs = new WeakMap<object, ColdRef>();
@@ -168,12 +176,50 @@ interface WarmedLine {
 	file: WeakRef<SourceFile>;
 	offset: number;
 	length: number;
+	digest: string;
+	seed: number;
+	/** Read back from a skeleton a full load would have held in memory ({@link ColdRef.loaded}). */
+	loaded: boolean;
 }
 const warmedLines = new WeakMap<object, WarmedLine>();
+/** The tool call ids of assistant replies left on disk, kept so finding a call without its result reads no reply. */
+const keptToolCallIds = new WeakMap<object, readonly string[]>();
+
+function toolCallIdsIn(content: readonly { type: string; id?: string }[]): string[] {
+	const ids: string[] = [];
+	for (const block of content) if (block.type === "toolCall" && block.id !== undefined) ids.push(block.id);
+	return ids;
+}
+
+/**
+ * The ids of `message`'s tool calls. A reply left on disk answers from what was kept of it, or from a detached
+ * copy of its line: reading them never brings its payload back into memory.
+ */
+export function toolCallIdsOf(
+	message: Extract<SessionMessageEntry["message"], { role: "assistant" }>,
+): readonly string[] {
+	if (!coldRefs.has(message)) return toolCallIdsIn(message.content);
+	const kept = keptToolCallIds.get(message);
+	if (kept) return kept;
+	const detached = detachedMessage(message);
+	return detached.role === "assistant" ? toolCallIdsIn(detached.content) : [];
+}
+
+/** A digest of a line's bytes: recorded when an entry's line is found, checked whenever it is read again. */
+export function lineDigest(bytes: Uint8Array, seed: number): string {
+	return Bun.hash(bytes, seed).toString(36);
+}
+
+/** The bytes of the line `ref` places, when they are still the line it recorded; undefined when they changed. */
+function provenBytes(ref: LineRef): Buffer | undefined {
+	const bytes = ref.file.read(ref.offset, ref.length);
+	return lineDigest(bytes, ref.seed) === ref.digest ? bytes : undefined;
+}
 
 /** The entry as its line holds it, with blob refs resolved the way a load resolves them. */
 function readEntry(ref: ColdRef): SessionEntry {
-	const parsed: SessionEntry = JSON.parse(ref.file.read(ref.offset, ref.length).toString("utf8"));
+	const bytes = provenBytes(ref);
+	const parsed: SessionEntry | undefined = bytes && JSON.parse(bytes.toString("utf8"));
 	if (parsed?.id !== ref.id) {
 		throw new Error(`Session file ${ref.file.path} no longer holds entry ${ref.id} where it was recorded`);
 	}
@@ -189,7 +235,7 @@ function withColdAsNull(value: object, cold: readonly string[]): Record<string, 
 }
 
 /** The fingerprint of an entry's skeleton, its JSON with each cold payload value written as `null`. */
-export function fingerprintOf(skeleton: string): string {
+export function fingerprintOf(skeleton: string | Uint8Array): string {
 	return Bun.hash(skeleton).toString(36);
 }
 
@@ -213,10 +259,9 @@ export function persistedLine(entry: SessionEntry): { text: string; bytes: numbe
 	const fields = coldFieldsOf(entry);
 	const ref = fields && coldRefs.get(fields.holder);
 	if (!fields || !ref || skeletonFingerprint(entry, fields.holder, ref.keys) !== ref.warm) return undefined;
-	const line = ref.file.read(ref.offset, ref.length).toString("utf8");
-	// As the pairing that recorded the position matched it.
-	if (!line.includes(`"id":"${ref.id}"`)) return undefined;
-	return { text: `${line}\n`, bytes: ref.length + 1 };
+	// A line another writer changed where it stands is not copied: the entry is written from what it is.
+	const bytes = provenBytes(ref);
+	return bytes && { text: `${bytes.toString("utf8")}\n`, bytes: ref.length + 1 };
 }
 
 /** Turn a cold holder back into a plain object holding its own fields. */
@@ -226,8 +271,14 @@ function hydrate(holder: object): void {
 	const parsed = readEntry(ref);
 	const source = parsed.type === "message" ? parsed.message : parsed;
 	coldRefs.delete(holder);
-	if (ref.loaded) placeLoaded(ref.loaded.history, ref.loaded.entry, ref);
-	else warmedLines.set(holder, { file: new WeakRef(ref.file), offset: ref.offset, length: ref.length });
+	warmedLines.set(holder, {
+		file: new WeakRef(ref.file),
+		offset: ref.offset,
+		length: ref.length,
+		digest: ref.digest,
+		seed: ref.seed,
+		loaded: ref.loaded === true,
+	});
 	for (const key of ref.keys) {
 		const value = Reflect.get(source, key);
 		Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true });
@@ -352,9 +403,9 @@ class LinePairing {
 		this.#paired = paired.count > 0;
 	}
 
-	/** Record that `entry`'s line is `length` bytes at `offset`, as a scan of the file found it. */
-	place(entry: SessionEntry, offset: number, length: number): void {
-		this.#positions.set(entry, { file: this.file, offset, length });
+	/** Record that `entry`'s line is `length` bytes at `offset`, proven by `digest` with `seed`, as a scan found it. */
+	place(entry: SessionEntry, offset: number, length: number, digest: string, seed: number): void {
+		this.#positions.set(entry, { file: this.file, offset, length, digest, seed });
 	}
 
 	position(entry: SessionEntry): LineRef | undefined {
@@ -391,7 +442,13 @@ class LinePairing {
 		for (let index = this.#next; index < limit; index++) {
 			const entry = entries[index]!;
 			if (line.indexOf(`"id":"${entry.id}"`) === -1) continue;
-			this.#positions.set(entry, { file: this.file, offset, length: line.length });
+			this.#positions.set(entry, {
+				file: this.file,
+				offset,
+				length: line.length,
+				digest: lineDigest(line, 0),
+				seed: 0,
+			});
 			this.#next = index + 1;
 			this.#paired = true;
 			// A whole record opens and closes the line. One split over lines cannot pass this and the rule below: a
@@ -411,18 +468,9 @@ class LinePairing {
  * The cold side of one session manager: which file it reads, and which entries it has left there. Only a
  * file-backed session whose in-memory entries match its file may attach.
  */
-/** Pair a skeleton's entry, read back, with its line in `history`'s file, when that is still the line `ref` read. */
-let placeLoaded: (history: ColdHistory, entry: SessionEntry, ref: ColdRef) => void;
-
 export class ColdHistory {
 	#pairing: LinePairing;
 	readonly #blobs: BlobStore;
-
-	static {
-		placeLoaded = (history, entry, ref) => {
-			if (history.#pairing.file === ref.file) history.#pairing.place(entry, ref.offset, ref.length);
-		};
-	}
 
 	/**
 	 * Start reading `path`, whose lines after the title slot and header are the manager's entries in order. `scanned`:
@@ -435,8 +483,8 @@ export class ColdHistory {
 
 	/**
 	 * Cold history of entries a scan of `path`, open as `fd`, read as their skeletons (`history-index.ts`) up to byte
-	 * `end`. Each payload key a skeleton holds as `null` reads the entry's line on first touch, when it is asked for;
-	 * read back, or read whole, an entry is paired with its line, to go cold again as a loaded one does.
+	 * `end`. Each payload key a skeleton holds as `null` reads the entry's line on first touch, when it is asked for.
+	 * An entry read whole is paired with its line.
 	 */
 	static fromSkeletons(
 		path: string,
@@ -447,9 +495,9 @@ export class ColdHistory {
 	): ColdHistory {
 		const history = new ColdHistory(path, blobs, { fd, end, count: lines.length });
 		const file = history.#pairing.file;
-		for (const { entry, offset, length, cold, fingerprint } of lines) {
+		for (const { entry, offset, length, cold, fingerprint, digest, seed, toolCallIds } of lines) {
 			if (!cold) {
-				history.#pairing.place(entry, offset, length);
+				history.#pairing.place(entry, offset, length, digest, seed);
 				continue;
 			}
 			const holder = entry.type === "message" ? entry.message : entry;
@@ -457,16 +505,37 @@ export class ColdHistory {
 				file,
 				offset,
 				length,
+				digest,
+				seed,
 				id: entry.id,
 				keys: cold,
 				blobs,
 				warm: fingerprint,
-				loaded: { history, entry },
 			});
+			if (toolCallIds) keptToolCallIds.set(holder, toolCallIds);
 			// Each key holds `null` in its place among the others: defined there, it keeps its enumeration order.
 			for (const key of cold) Object.defineProperty(holder, key, accessorFor(key));
 		}
 		return history;
+	}
+
+	/**
+	 * Of a skeleton load's `entries`, those a full load would have held in memory are `hot`, what the model reads, and
+	 * those the load itself read back (marks it applied): each goes cold again at its line once proven unchanged, as
+	 * such an entry does after the next compaction.
+	 */
+	holdLoaded(hot: ReadonlySet<SessionEntry>, entries: readonly SessionEntry[]): void {
+		for (const entry of entries) {
+			const fields = coldFieldsOf(entry);
+			if (!fields) continue;
+			const ref = coldRefs.get(fields.holder);
+			if (ref) {
+				if (hot.has(entry)) ref.loaded = true;
+				continue;
+			}
+			const warmed = warmedLines.get(fields.holder);
+			if (warmed) warmed.loaded = true;
+		}
 	}
 
 	/** Re-point at a newly published file holding the same entries, e.g. after a full rewrite. */
@@ -496,9 +565,12 @@ export class ColdHistory {
 			const current = coldRefs.get(holder);
 			if (!current && isHot(entry)) continue;
 			let position = this.#pairing.position(entry);
-			const warmed = !position && recoolWarmed ? warmedLines.get(holder) : undefined;
+			let warmed = position ? undefined : warmedLines.get(holder);
+			if (warmed && !recoolWarmed && !warmed.loaded) warmed = undefined;
+			const loaded = warmed?.loaded;
 			if (warmed && warmed.file.deref() === this.#pairing.file) {
-				const line = { file: this.#pairing.file, offset: warmed.offset, length: warmed.length };
+				const { offset, length, digest, seed } = warmed;
+				const line = { file: this.#pairing.file, offset, length, digest, seed };
 				// Edited since the read warmed it, the entry is no longer its line: it stays warm, as any other does.
 				if (this.#holdsLine(entry, holder, fields.keys, line)) position = line;
 				else warmedLines.delete(holder);
@@ -514,7 +586,9 @@ export class ColdHistory {
 			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
 			if (keys.length === 0) continue;
 			const warm = skeletonFingerprint(entry, holder, keys);
-			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm });
+			if (entry.type === "message" && entry.message.role === "assistant")
+				keptToolCallIds.set(holder, toolCallIdsIn(entry.message.content));
+			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm, loaded });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
 			onCooled?.(entry);
@@ -522,7 +596,13 @@ export class ColdHistory {
 	}
 	/** Whether `holder`'s payload `keys` are still what `line` holds for `entry`. */
 	#holdsLine(entry: SessionEntry, holder: object, keys: readonly string[], line: LineRef): boolean {
-		const parsed = readEntry({ ...line, id: entry.id, keys, blobs: this.#blobs, warm: "" });
+		let parsed: SessionEntry;
+		try {
+			parsed = readEntry({ ...line, id: entry.id, keys, blobs: this.#blobs, warm: "" });
+		} catch {
+			// The line is not what was read from it: the entry stays warm.
+			return false;
+		}
 		const source = parsed.type === "message" ? parsed.message : parsed;
 		return keys.every(key => Bun.deepEquals(Reflect.get(source, key), Reflect.get(holder, key), true));
 	}
