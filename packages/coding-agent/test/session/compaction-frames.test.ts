@@ -1,10 +1,16 @@
-import { expect, it } from "bun:test";
+import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isColdEntry, materializeEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	type SessionStorageWriteOptions,
+	type SessionStorageWriter,
+	type WriteTextAtomicOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { getAgentDir, getBlobsDir, getCustomSessionFilesDir, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { useOwnAgentDir } from "../helpers/own-agent-dir";
@@ -93,8 +99,41 @@ it("lets the frames of a superseded compaction go from memory in a journal gc re
 	await manager.close();
 });
 
-/** Storage whose writer fails the append of a compaction line, as a full disk would; a full rewrite still lands. */
+/**
+ * Storage on a full disk: the append of a compaction line fails, and while `full` holds, so does every publication of
+ * the whole journal; other appends land.
+ */
 class FailingCompactionAppends extends FileSessionStorage {
+	full = false;
+
+	#refuseWhole(): void {
+		if (this.full) throw new Error("No space left on device");
+	}
+
+	override writeTextSync(fpath: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.#refuseWhole();
+		super.writeTextSync(fpath, content, options);
+	}
+
+	override writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
+		this.#refuseWhole();
+		super.writeLinesSync(fpath, lines, options);
+	}
+
+	override async writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		this.#refuseWhole();
+		await super.writeTextAtomic(fpath, content, options);
+	}
+
+	override async writeLinesAtomic(
+		fpath: string,
+		lines: readonly string[],
+		options?: WriteTextAtomicOptions,
+	): Promise<void> {
+		this.#refuseWhole();
+		await super.writeLinesAtomic(fpath, lines, options);
+	}
+
 	override openWriter(
 		fpath: string,
 		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
@@ -121,42 +160,57 @@ class FailingCompactionAppends extends FileSessionStorage {
 	}
 }
 
+/** The files of the blob holding `frame`'s bytes, aged past gc's write grace. */
+function ageBlobOf(frame: string): string {
+	const hash = new Bun.SHA256().update(Buffer.from(frame, "base64")).digest("hex");
+	const old = new Date(Date.now() - 86_400_000);
+	for (const name of fs.readdirSync(getBlobsDir())) {
+		if (name.startsWith(hash)) fs.utimesSync(path.join(getBlobsDir(), name), old, old);
+	}
+	return hash;
+}
+
 it("keeps the frames of a compaction superseded before its line lands, and its recovery writes them", async () => {
-	const manager = SessionManager.create(
-		getAgentDir(),
-		path.join(getSessionsDir(), "--frames-failed--"),
-		new FailingCompactionAppends(),
-	);
+	const storage = new FailingCompactionAppends();
+	const manager = SessionManager.create(getAgentDir(), path.join(getSessionsDir(), "--frames-failed--"), storage);
 	const users: string[] = [];
-	const answers: string[] = [];
 	const turns = (from: number, to: number) => {
 		for (let turn = from; turn < to; turn++) {
 			users.push(manager.appendMessage(userMsg(`turn ${turn}`)));
-			answers.push(manager.appendMessage(assistantMsg(`answer ${turn}`)));
+			manager.appendMessage(assistantMsg(`answer ${turn}`));
 		}
 	};
 	turns(0, 6);
 	await manager.flush();
 	const FIRST = frameOf(1);
 	const SECOND = frameOf(2);
-	// Both compaction appends fail. The second supersedes the first before the failure is known, and its sweep cools
-	// the history it left behind while no line on disk names the first's frame.
+	// The disk is full: both compactions fail to land, and so does every recovery that would publish the journal.
+	storage.full = true;
 	const first = manager.appendCompaction("first", undefined, users[4]!, 1000, {
 		method: "snapcompact",
 		preserveData: archive("first", FIRST),
 	});
 	turns(6, 12);
+	// The second supersedes the first while no line on disk names the first's frame: memory keeps it.
 	const second = manager.appendCompaction("second", undefined, users[10]!, 1000, {
 		method: "snapcompact",
 		preserveData: archive("second", SECOND),
 	});
-	expect(isColdEntry(manager.getEntry(answers[0]!)!)).toBe(true);
+	await manager.flush().catch(() => undefined);
 	expect(holdsFrame(manager.getEntry(first)!, FIRST)).toBe(true);
 	expect(holdsFrame(manager.getEntry(second)!, SECOND)).toBe(true);
-	await manager.flush().catch(() => undefined);
-	// gc, past its grace, takes every blob no journal names: both frames' blobs.
-	fs.rmSync(getBlobsDir(), { recursive: true, force: true });
-	// The next entry publishes the whole session, the frames from memory with it; the first then leaves memory.
+	// No journal names the first frame's blob; gc, past its grace, takes it.
+	const firstBlob = ageBlobOf(FIRST);
+	expect(fs.readFileSync(manager.getSessionFile()!, "utf8")).not.toContain(firstBlob);
+	const stdout = spyOn(process.stdout, "write").mockImplementation(() => true);
+	try {
+		await runGcCommand({ flags: { agentDir: getAgentDir(), blobs: true, apply: true } });
+	} finally {
+		stdout.mockRestore();
+	}
+	expect(fs.existsSync(path.join(getBlobsDir(), firstBlob))).toBe(false);
+	// Space again: the next entry publishes the whole session, the frames from memory with it; the first then leaves memory.
+	storage.full = false;
 	manager.appendMessage(userMsg("after both"));
 	await manager.flush();
 	expect(isColdEntry(manager.getEntry(first)!)).toBe(true);
