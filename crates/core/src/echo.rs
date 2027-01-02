@@ -9,7 +9,7 @@
 //! anything else there, as a word the program proposes, gives way.
 //!
 //! They show only where the program is known to show letters: two different ones stood there as they were typed, and
-//! since then nothing but letters was typed and nothing else moved the cursor. One letter is no proof, since a program
+//! since then nothing but letters was typed or taken back, and no picture showed anything else. One letter is no proof, since a program
 //! can take a single key and then ask for a password; nor is the same one twice, which can be what it shows for every
 //! letter of one; nor is a prompt that reads as one before, since the next question behind it can be for a password.
 
@@ -150,9 +150,9 @@ impl Place {
 		typed
 	}
 
-	/// Whether `next` is this line with `typed` in it, and the cursor behind it. It may stand elsewhere on the screen.
+	/// Whether `next` is this line with `typed` in it, and the cursor behind it.
 	fn becomes(&self, next: &Self, typed: &Typed) -> bool {
-		next.column == typed.cursor() && self.reads(next, typed.low) && typed.letters.iter().enumerate().all(|(index, letter)| next.at(typed.low + index).chars().eq([*letter]))
+		next.line == self.line && next.column == typed.cursor() && self.reads(next, typed.low) && typed.letters.iter().enumerate().all(|(index, letter)| next.at(typed.low + index).chars().eq([*letter]))
 	}
 }
 
@@ -222,16 +222,16 @@ impl Echo {
 			return self.arrive(None, next, 0);
 		};
 		let keys = || self.inputs.iter().take(count).map(|input| input.key);
+		let answered = count;
 		let own = self.own.clone().unwrap_or(place.column..place.column);
 		// What a key did that is not plain, this picture tells, and nothing known before it holds. Of letters, the most the
 		// line shows: a busy program may not have come to the last ones yet.
 		let is_plain = !keys().any(|key| key == Key::Other);
 		let shown = (0..=count).rev().filter(|_| is_plain).find_map(|count| {
 			let typed = place.typed(keys().take(count), &own);
-			// On another line it is the same text only if it took the letters along that were on their way: another field can
-			// read the same.
-			let is_here = next.line == place.line || !typed.letters.is_empty();
-			(typed.count == count && is_here && place.becomes(&next, &typed)).then_some(typed)
+			// While some are missing nothing else may have changed: the picture is complete, and could tell of another key.
+			let is_all = count == answered || next.cells[typed.cursor().min(next.cells.len())..].iter().eq(place.cells.iter().skip(place.column));
+			(typed.count == count && is_all && place.becomes(&next, &typed)).then_some(typed)
 		});
 		let Some(typed) = shown else {
 			// Something else came of it: another line, a prompt, a mark for each letter.
@@ -241,12 +241,7 @@ impl Echo {
 			self.inputs.drain(..count);
 			return self.arrive(Some(place), Some(next), behind);
 		};
-		let answered = self.inputs.drain(..typed.count).collect::<Vec<_>>();
-		// What showed before something was taken back counts no more.
-		if answered.iter().any(|input| input.key == Key::Erase) {
-			self.proof = None;
-		}
-		if let Some(first) = answered.first() {
+		if let Some(first) = self.inputs.drain(..typed.count).next() {
 			let took = now.saturating_sub(first.at);
 			self.round_trip = Some(self.round_trip.map_or(took, |known| if took < known { took } else { known + (took - known) / 8 }));
 			// What the user wrote behind the cursor moved with it, if it is there still.
@@ -264,12 +259,20 @@ impl Echo {
 		self.expire(now);
 	}
 
-	/// A picture came that may hold some of what is on its way.
+	/// A picture came that may hold some of what is on its way: as far as one of the keys, or the program did something
+	/// else, and only the next complete one tells where things are.
 	fn passed(&mut self, next: Option<Place>) {
-		let Some(place) = &self.place else { return };
-		let typed = place.typed(self.inputs.iter().map(|input| input.key), &self.own.clone().unwrap_or(place.column..place.column));
-		// Once it went elsewhere, only a complete picture tells where it is.
-		self.is_elsewhere |= next.is_none_or(|next| next.line != place.line || !(typed.low..=typed.high).contains(&next.column) || !place.reads(&next, typed.low));
+		let Some(place) = self.place.as_ref().filter(|_| !self.is_elsewhere) else { return };
+		let own = self.own.clone().unwrap_or(place.column..place.column);
+		let is_known = next.is_some_and(|next| {
+			(0..=self.inputs.len()).any(|count| {
+				let typed = place.typed(self.inputs.iter().take(count).map(|input| input.key), &own);
+				typed.count == count && place.becomes(&next, &typed)
+			})
+		});
+		if !is_known {
+			(self.is_elsewhere, self.is_trusted, self.proof) = (true, false, None);
+		}
 	}
 
 	/// The cursor went from `before` to somewhere else, behind `letters` typed there: what the program does with letters
@@ -629,8 +632,10 @@ mod tests {
 		}
 		far.wait(2_000);
 		assert_eq!(far.shown(), "> go on with it|");
+		// Where it stands now it is asked anew.
+		assert!(far.late_of("so", 700) <= 2);
 		far.press('!');
-		assert_eq!(far.shown(), "> go on with it!|", "the letters went along: it is the same text");
+		assert_eq!(far.shown(), "> go on with itso!|");
 	}
 
 	#[test]
@@ -656,6 +661,33 @@ mod tests {
 		}
 		far.wait(252);
 		assert_eq!(far.echo.ahead(), None);
+		far.wait(600);
+		assert_eq!(far.shown(), "Key: abc|");
+		far.press('d');
+		assert_eq!(far.echo.ahead(), None, "the program was somewhere else meanwhile");
+	}
+
+	#[test]
+	fn the_first_picture_that_shows_something_else_ends_it() {
+		let mut far = Far::new(500, "> ");
+		far.late_of("ab", 700);
+		far.mask = Some('*');
+		far.press('c');
+		// The mark is here before the picture that is complete with the letter.
+		far.wait(501);
+		assert!(far.echo.is_waiting());
+		assert_eq!(far.shown(), "> ab*|");
+		far.press('d');
+		assert_eq!(far.shown(), "> ab*|");
+		// Another device moved the cursor as the letter came: nothing is typed on from where it was.
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		for (number, text, column, types) in [(0, "$ ", 2, "ab"), (1, "$ ab", 4, "c"), (2, "$ abc", 4, "d")] {
+			let line = cells(text);
+			echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &line }, Some(number), number * 400);
+			echo.typed(number + 1, types, number * 400);
+		}
+		assert_eq!(echo.ahead(), None);
 	}
 
 	#[test]
@@ -669,14 +701,6 @@ mod tests {
 			far.wait(10);
 			assert_eq!(far.shown(), "> ab|");
 		}
-		// Nor does one count with the next one: two in a row are the proof.
-		let mut far = Far::new(500, "> ");
-		far.late_of("a", 700);
-		far.press('\u{8}');
-		far.wait(700);
-		far.late_of("b", 700);
-		far.press('c');
-		assert_eq!(far.echo.ahead(), None);
 	}
 
 	#[test]
