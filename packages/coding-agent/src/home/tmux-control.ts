@@ -165,10 +165,12 @@ export class TmuxControl {
 	/**
 	 * A while for tmux to answer the first line that waits, from the last reply on, unless that line may take its time:
 	 * a client whose commands tmux leaves unanswered ends, for the replies after them could not be told apart any more.
+	 * The word it is asked for when all is still has no such time: nobody waits for it, and a terminal nobody types in
+	 * goes on once tmux does.
 	 */
 	#wait(): void {
 		clearTimeout(this.#waiting);
-		const first = this.#pending[0];
+		const first = this.#pending.find(pending => !pending.isNudge);
 		this.#waiting =
 			first && !first.patient
 				? setTimeout(() => {
