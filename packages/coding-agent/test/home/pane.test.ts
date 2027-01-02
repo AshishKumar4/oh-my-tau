@@ -524,9 +524,10 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 		TEST_MS,
 	);
 
-	windowsTest(
-		"comes back at once from a stopped server, puts the pane away within the time tmux has to answer, and goes in again once the server goes on",
-		async () => {
+	// Home asks tmux for a word once all is still: what is typed after that waits no longer for its answer.
+	windowsTest.each([0, 800])(
+		"comes back at once from a stopped server, puts the pane away within the time tmux has to answer, and goes in again once the server goes on: typed %i ms after it stopped",
+		async still => {
 			await using lab = new Lab();
 			await lab.tmux(["new-session", "-d", "-s", "work", "-n", "stopped", "--", ...LINES]);
 			const server = Number((await lab.tmux(["display-message", "-p", "#{pid}"])).trim());
@@ -537,6 +538,7 @@ describe.skipIf(!Bun.which("tmux"))("a terminal within Home", () => {
 			const clients = await clientsOf(home.child.pid);
 			process.kill(server, "SIGSTOP");
 			try {
+				await Bun.sleep(still);
 				pty.type("unanswered\r");
 				const back = Date.now();
 				await home.back();

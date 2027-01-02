@@ -1019,8 +1019,9 @@ export class TmuxWindow {
 		const state = this.#shown.peek().get(id);
 		const terminal = state?.terminal;
 		if (!state || !terminal) {
-			// A pane out of view: tmux would keep its output for Home; paused, it runs on unhindered.
-			if (!this.#again.has(id)) this.#pause(id);
+			// A pane out of view: tmux would keep its output for Home; paused, it runs on unhindered. One in view waits for
+			// its picture, which has all of this: paused now, it would stand still from that picture on.
+			if (!this.#wanted().has(id)) this.#pause(id);
 			return;
 		}
 		// What the pane writes while a picture of it is on its way is in the picture; the screen it takes the place of
@@ -1043,7 +1044,8 @@ export class TmuxWindow {
 			// Home fell behind: tmux dropped what it had not sent, and a new picture takes its place.
 			this.#paused.add(first);
 			if (this.#picturing) this.#pausedDuring.add(first);
-			if (this.#shown.peek().has(first)) {
+			// One in view that has no picture yet waits for its first: that lets it go on only if it asks again.
+			if (this.#wanted().has(first)) {
 				this.#again.add(first);
 				void this.#picture().catch(() => undefined);
 			}

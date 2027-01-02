@@ -129,6 +129,65 @@ describe.skipIf(process.platform === "win32" || !Bun.which("tmux"))("one stream 
 	);
 
 	keysTest(
+		"goes on with a program that writes as its window takes the size of the view",
+		async () => {
+			await using home = new Home();
+			const pane = await home.shell([
+				"sh",
+				"-c",
+				"i=0; while :; do i=$((i+1)); printf '\\r%s ' $i; sleep 0.002; done",
+			]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			await wire.next(frame => frame.t === "ready");
+			// What it writes before its first picture is there comes from a pane nobody shows yet.
+			const still: number[] = [];
+			for (let at = 0; at < 24; at++) {
+				const view = new ScreenClient(wire, at);
+				view.open(pane, 80 + at, 24 + (at % 3));
+				await view.until(() => /\d/.test(view.text()[0] ?? ""));
+				const shown = view.text()[0];
+				await view.until(() => view.text()[0] !== shown, 1_000).catch(() => still.push(at));
+				wire.send({ v: view.v, close: true });
+				await Bun.sleep(100);
+			}
+			expect(still).toEqual([]);
+		},
+		60_000,
+	);
+
+	keysTest(
+		"goes on with a program that writes while the computer is too busy to open its view",
+		async () => {
+			await using home = new Home();
+			// Much at a time, as a program that draws its whole screen: a second of it is more than the pipes between hold.
+			const draws = `p=$(printf '%02500d' 0); i=0; while :; do i=$((i+1)); printf '\\033[H\\033[2J%s\\n%s' $i $p; sleep 0.01; done`;
+			const pane = await home.shell(["sh", "-c", draws]);
+			await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
+			await wire.next(frame => frame.t === "ready");
+			// tmux pauses a pane for a client a second behind: also while that takes the first picture of it, wherever in its
+			// opening it stands still.
+			const still: number[] = [];
+			for (const [at, ms] of [2, 5, 8, 12, 16, 20, 25, 30, 40, 60].entries()) {
+				const view = new ScreenClient(wire, `view ${at}`);
+				view.open(pane, 100, 30, false);
+				await Bun.sleep(ms);
+				wire.child.kill("SIGSTOP");
+				await Bun.sleep(1_600);
+				wire.child.kill("SIGCONT");
+				await view.until(() => /\d/.test(view.text()[0] ?? ""));
+				await Bun.sleep(700);
+				const shown = view.text()[0];
+				await Bun.sleep(700);
+				if (view.text()[0] === shown) still.push(ms);
+				wire.send({ v: view.v, close: true });
+				await Bun.sleep(300);
+			}
+			expect(still).toEqual([]);
+		},
+		60_000,
+	);
+
+	keysTest(
 		"never shows what a program left as the one that took its pane over",
 		async () => {
 			await using home = new Home();
