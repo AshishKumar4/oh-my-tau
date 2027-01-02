@@ -9953,6 +9953,8 @@ type FollowCommand struct {
 	Early *bool `json:"early,omitempty"`
 	// As of `get_history_page`, for the page and every later one of this follow.
 	Tallies *bool `json:"tallies,omitempty"`
+	// Through `omp remote`: the client draws formulas. Texts and thoughts keep their TeX as written, in this follow and in every answer of this session to the client; without it they come as the terminal writes them, in Unicode.
+	Math *bool `json:"math,omitempty"`
 }
 
 // Follow sends "follow": Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has.

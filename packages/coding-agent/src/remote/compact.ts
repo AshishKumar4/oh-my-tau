@@ -82,8 +82,8 @@ function cutOutput(text: string, limits: Limits): { text: string; tail?: string;
 
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 
-/** Formulas as the terminal writes them, since a phone draws no LaTeX. Code stays as it is. */
-function withPlainMath(text: string): string {
+/** Formulas as the terminal writes them, for an app that draws none. Code stays as it is. */
+function plainMath(text: string): string {
 	if (mathStartIndex(text) === undefined) return text;
 	const prose = (part: string): string => {
 		let out = "";
@@ -105,6 +105,27 @@ function withPlainMath(text: string): string {
 		from = code.index + code[0].length;
 	}
 	return out + prose(text.slice(from));
+}
+
+/**
+ * `entry` as an app that draws no formulas gets it: those of the model's texts and of every thought as the terminal
+ * writes them, in Unicode. Entries keep their TeX as written; `OpenSession` alone turns them so, for a client that did
+ * not follow with `math`.
+ */
+export function withPlainMath(entry: unknown): unknown {
+	if (!isRecord(entry)) return entry;
+	const { message } = entry;
+	if (!isRecord(message) || !Array.isArray(message.content)) return entry;
+	const isModel = message.role === "assistant";
+	const content = (message.content as unknown[]).map(block => {
+		if (!isRecord(block)) return block;
+		if (block.type === "thinking" && typeof block.thinking === "string")
+			return { ...block, thinking: plainMath(block.thinking) };
+		if (isModel && block.type === "text" && typeof block.text === "string")
+			return { ...block, text: plainMath(block.text) };
+		return block;
+	});
+	return { ...entry, message: { ...message, content } };
 }
 
 const lineCount = (text: string): number => text.split("\n").length;
@@ -156,9 +177,8 @@ function compactToolCall({ id, name, arguments: args }: ToolCall, limits: Limits
 	return { type: "toolCall", id, name, arguments: Object.fromEntries(compact), lines };
 }
 
-type Source = "user" | "model" | "tool";
-
-function compactContent(content: string | readonly unknown[], limits: Limits, source: Source = "user"): Json[] {
+/** `isOutput`: what a tool or a command put out, of which the start and the end are kept. */
+function compactContent(content: string | readonly unknown[], limits: Limits, isOutput = false): Json[] {
 	const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
 	let left = limits.text;
 	return blocks.flatMap(block => {
@@ -166,13 +186,12 @@ function compactContent(content: string | readonly unknown[], limits: Limits, so
 		switch (block.type) {
 			case "text": {
 				const text = String((block as Partial<TextContent>).text ?? "");
-				const part =
-					source === "tool" ? cutOutput(text, limits) : cut(source === "model" ? withPlainMath(text) : text, left);
+				const part = isOutput ? cutOutput(text, limits) : cut(text, left);
 				left = Math.max(0, left - part.text.length);
 				return text ? [{ type: "text", ...part }] : [];
 			}
 			case "thinking": {
-				const { text, elided } = cut(withPlainMath(String(block.thinking ?? "")), limits.thought);
+				const { text, elided } = cut(String(block.thinking ?? ""), limits.thought);
 				return [{ type: "thinking", thinking: text, elided }];
 			}
 			case "toolCall":
@@ -380,7 +399,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				errorMessage,
 				cost,
 				tokens: usage?.output,
-				content: compactContent(body, limits, "model"),
+				content: compactContent(body, limits),
 			};
 		}
 		case "toolResult": {
@@ -390,7 +409,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				toolCallId,
 				toolName,
 				isError,
-				content: compactContent(body, limits, "tool"),
+				content: compactContent(body, limits, true),
 				details: compactDetails(source.details, limits),
 			};
 		}
@@ -403,7 +422,7 @@ function compactMessage(message: object, limits: Limits): Json {
 				code,
 				exitCode,
 				cancelled,
-				content: compactContent(String(source.output ?? ""), limits, "tool"),
+				content: compactContent(String(source.output ?? ""), limits, true),
 			};
 		}
 		case "fileMention": {

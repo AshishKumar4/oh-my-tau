@@ -1002,7 +1002,9 @@ impl Conversation {
 		// The session tells these again right after the answer, from the process it runs in now.
 		(self.agents_by_change, self.edits_allowed, self.removes_allowed, self.early) = (false, false, false, None);
 		let after = if self.known().0.is_empty() { None } else { self.leaf.clone() };
-		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true), tallies: self.gap.is_none().then_some(true) }));
+		// Every app of this core draws formulas (`math`): it wants their TeX as written, not the terminal's Unicode.
+		let tallies = self.gap.is_none().then_some(true);
+		self.call(Purpose::Follow, Command::Follow(FollowCommand { after, limit: None, early: Some(true), tallies, math: Some(true) }));
 	}
 
 	/// The computer would not follow it, or closed it right after: the next follow waits twice as long as the one before,

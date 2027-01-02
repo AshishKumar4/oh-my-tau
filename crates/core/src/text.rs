@@ -114,7 +114,8 @@ fn command_break(command: &str) -> Option<(usize, usize)> {
 	None
 }
 
-/// Without the few HTML tags models write into Markdown; code keeps them.
+/// Without the few HTML tags models write into Markdown; code and formulas keep them: `$0 < p < 1$ and $q > 0$` holds
+/// no tag.
 pub fn without_tags(text: &str) -> String {
 	if !text.contains('<') {
 		return text.to_owned();
@@ -130,24 +131,31 @@ const DROPPED_TAGS: [&str; 11] = ["details", "summary", "sub", "sup", "kbd", "di
 
 fn strip_tags(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
-	let mut rest = text;
-	while let Some(open) = rest.find('<') {
-		out.push_str(&rest[..open]);
-		let tag = &rest[open..];
-		match tag.find('>') {
-			Some(close) if is_dropped(&tag[1..close]) => {
-				if tag[1..close].trim_start_matches('/').to_ascii_lowercase().starts_with("br") {
-					out.push_str(" \u{2028}");
-				}
-				rest = &tag[close + 1..];
-			}
-			_ => {
-				out.push('<');
-				rest = &tag[1..];
-			}
+	let mut at = 0;
+	while at < text.len() {
+		let rest = &text[at..];
+		// A formula as a whole, or a mark escaped by its backslash.
+		let escaped = || rest.strip_prefix('\\').and_then(|after| after.chars().next()).map(|next| 1 + next.len_utf8());
+		let kept = crate::markdown::formula_at(rest).map(|(_, length)| length).or_else(escaped);
+		if let Some(length) = kept {
+			out.push_str(&rest[..length]);
+			at += length;
+			continue;
 		}
+		if rest.starts_with('<')
+			&& let Some(close) = rest.find('>')
+			&& is_dropped(&rest[1..close])
+		{
+			if rest[1..close].trim_start_matches('/').to_ascii_lowercase().starts_with("br") {
+				out.push_str(" \u{2028}");
+			}
+			at += close + 1;
+			continue;
+		}
+		let c = rest.chars().next().unwrap_or_default();
+		out.push(c);
+		at += c.len_utf8();
 	}
-	out.push_str(rest);
 	out
 }
 

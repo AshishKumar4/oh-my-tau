@@ -23,6 +23,7 @@ uniffi::setup_scaffolding!();
 mod any_text;
 mod files;
 mod look;
+mod math;
 mod notes;
 mod questions;
 mod reading;

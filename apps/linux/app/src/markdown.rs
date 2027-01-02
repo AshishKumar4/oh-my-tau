@@ -191,6 +191,8 @@ fn block_view(block: &MarkdownBlock, classes: &[&str]) -> gtk::Widget {
 			rule.set_margin_bottom(4);
 			rule.upcast()
 		}
+		// As written, as code, as a formula shows that is not drawn.
+		MarkdownBlock::Math { source, .. } => text_label(&format!("<tt>{}</tt>", escape(source)), &["formula-source"]).upcast(),
 	}
 }
 

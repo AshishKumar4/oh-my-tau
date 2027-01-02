@@ -1,5 +1,10 @@
 //! The Markdown a model writes: its blocks, and the styles within a line. A reply that is still being written must
 //! read as well as a whole one.
+//!
+//! Formulas in TeX are found by the rules omp's terminal and its web pages follow (`pi-utils/math-delimiters`): `$…$`
+//! and `\(…\)` in the line, `$$…$$` and `\[…\]` on lines of their own. What only looks like one stays text: money
+//! (`$5 and $10`), a variable of a shell (`$HOME`), code, and a formula not closed yet in a reply being written. What
+//! stands between the marks is kept as it is written: no emphasis, link, file name or escape is read in it.
 
 use crate::files::{Kind, Target, code_target, kind_of, link_target};
 use crate::text::without_tags;
@@ -17,6 +22,8 @@ pub enum MarkdownBlock {
 	/// A picture in a file of the computer, on a line of its own, and what it is said to show.
 	Picture { path: String, text: String },
 	Rule,
+	/// A formula on lines of its own: its TeX, and all of it as written, marks and all, which is what is copied of it.
+	Math { tex: String, source: String },
 }
 
 pub fn blocks(text: &str) -> Vec<MarkdownBlock> {
@@ -28,14 +35,17 @@ pub fn blocks(text: &str) -> Vec<MarkdownBlock> {
 	let mut indents: Vec<usize> = Vec::new();
 	fn flush(paragraph: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>) {
 		if !paragraph.is_empty() {
-			blocks.push(MarkdownBlock::Paragraph(paragraph.join("\n")));
+			set_apart(&paragraph.join("\n"), blocks);
 		}
 		paragraph.clear();
 	}
 	while let Some(line) = lines.pop_front() {
 		let trimmed = line.trim_start_matches([' ', '\t']);
 		let indent = line.chars().count() - trimmed.chars().count();
-		if let Some(fence) = ["```", "~~~"].into_iter().find(|fence| trimmed.starts_with(fence)) {
+		if let Some((tex, source)) = formula_lines(line, &mut lines) {
+			flush(&mut paragraph, &mut blocks);
+			blocks.push(MarkdownBlock::Math { tex, source });
+		} else if let Some(fence) = ["```", "~~~"].into_iter().find(|fence| trimmed.starts_with(fence)) {
 			flush(&mut paragraph, &mut blocks);
 			let mut code: Vec<&str> = Vec::new();
 			// A reply being written has no closing fence yet.
@@ -153,6 +163,158 @@ fn cells(line: &str) -> Vec<String> {
 	row.replace("\\|", "\u{1}").split('|').map(|cell| cell.replace('\u{1}', "|").trim().to_owned()).collect()
 }
 
+/// The lines of a formula that stands alone from `first` on (`$$` or `\[` alone on a line, up to its closing line):
+/// its TeX and all of it as written. None where it is not closed yet, or holds nothing; those lines stay where they
+/// are, as text.
+fn formula_lines(first: &str, lines: &mut std::collections::VecDeque<&str>) -> Option<(String, String)> {
+	let alone = |line: &str, mark: &str| {
+		let spaces = line.len() - line.trim_start_matches(' ').len();
+		spaces <= 3 && line.trim_end_matches([' ', '\t', '\r']).trim_start_matches(' ') == mark
+	};
+	let closer = if alone(first, "$$") { "$$" } else if alone(first, "\\[") { "\\]" } else { return None };
+	let end = lines.iter().position(|line| alone(line, closer))?;
+	let body: Vec<&str> = lines.range(..end).map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+	let tex = body.join("\n");
+	if tex.trim().is_empty() {
+		return None;
+	}
+	let last = lines[end];
+	let source = [first.trim_end(), &tex, last.trim_end()].join("\n");
+	lines.drain(..=end);
+	Some((tex, source))
+}
+
+/// A paragraph, with each formula written in it to stand on its own (`$$…$$`, `\[…\]`) set apart as a block of its
+/// own between the words before and after it.
+fn set_apart(paragraph: &str, blocks: &mut Vec<MarkdownBlock>) {
+	let mut from = 0;
+	for (at, formula, end) in formulas(paragraph) {
+		if !formula.display {
+			continue;
+		}
+		let before = paragraph[from..at].trim();
+		if !before.is_empty() {
+			blocks.push(MarkdownBlock::Paragraph(before.to_owned()));
+		}
+		blocks.push(MarkdownBlock::Math { tex: formula.tex, source: paragraph[at..end].to_owned() });
+		from = end;
+	}
+	let after = paragraph[from..].trim();
+	if !after.is_empty() {
+		blocks.push(MarkdownBlock::Paragraph(if from == 0 { paragraph.to_owned() } else { after.to_owned() }));
+	}
+}
+
+/// A formula in TeX, as a model writes it between `$…$`, `$$…$$`, `\(…\)` or `\[…\]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Formula {
+	/// What stands between the marks, as it is written.
+	pub tex: String,
+	/// Written to stand on a line of its own: `$$…$$` or `\[…\]`.
+	pub display: bool,
+}
+
+/// The formulas of a text in their order, each with where it starts and ends, as the line's own runs find them: code
+/// and escaped marks hold none.
+fn formulas(text: &str) -> Vec<(usize, Formula, usize)> {
+	let mut found = Vec::new();
+	let mut at = 0;
+	while at < text.len() {
+		let rest = &text[at..];
+		if let Some((formula, length)) = formula_at(rest) {
+			found.push((at, formula, at + length));
+			at += length;
+		} else if let Some(length) = escape_at(rest).or_else(|| code_at(rest)) {
+			at += length;
+		} else {
+			at += rest.chars().next().map_or(1, char::len_utf8);
+		}
+	}
+	found
+}
+
+/// `\` and the mark it stands for as itself at the start of `rest`: how long the two are.
+fn escape_at(rest: &str) -> Option<usize> {
+	let next = rest.strip_prefix('\\')?.chars().next().filter(char::is_ascii_punctuation)?;
+	Some(1 + next.len_utf8())
+}
+
+/// Code at the start of `rest`, between runs of as many backticks: how long it is with them.
+fn code_at(rest: &str) -> Option<usize> {
+	let ticks = rest.bytes().take_while(|byte| *byte == b'`').count();
+	if ticks == 0 {
+		return None;
+	}
+	rest[ticks..].find(&"`".repeat(ticks)).map(|end| ticks * 2 + end)
+}
+
+/// The formula that opens at the start of `rest`, whose escapes before it are read already, and how long it is with
+/// its marks. Of `$…$`, as a text of money or a shell's variable is not one: the opening `$` is followed by something
+/// other than a space, the closing one has none before it and no digit after it, and the two stand in one line. A
+/// `$$` opens as itself before a single `$`. What holds a backtick is prose that only looks like TeX.
+pub(crate) fn formula_at(rest: &str) -> Option<(Formula, usize)> {
+	let (mark, closer) = if rest.starts_with("$$") {
+		("$$", "$$")
+	} else if rest.starts_with('$') {
+		("$", "$")
+	} else if rest.starts_with("\\(") {
+		("\\(", "\\)")
+	} else if rest.starts_with("\\[") {
+		("\\[", "\\]")
+	} else {
+		return None;
+	};
+	let body = &rest[mark.len()..];
+	let end = if mark == "$" { dollar_closer(body)? } else { closer_in(body, closer)? };
+	let tex = &body[..end];
+	if tex.contains('`') || (mark.starts_with('$') && tex.trim().is_empty()) {
+		return None;
+	}
+	Some((Formula { tex: tex.to_owned(), display: mark.len() == 2 && mark != "\\(" }, mark.len() + end + closer.len()))
+}
+
+/// Where the `$` that closes a `$…$` stands in `body`, what follows the opening `$`.
+fn dollar_closer(body: &str) -> Option<usize> {
+	if body.is_empty() || body.starts_with([' ', '\t', '\n', '$']) {
+		return None;
+	}
+	let bytes = body.as_bytes();
+	let mut at = 0;
+	while at < bytes.len() {
+		match bytes[at] {
+			b'\\' => at += 1,
+			b'\n' => return None,
+			b'$' => {
+				if matches!(bytes[at - 1], b' ' | b'\t') {
+					return None;
+				}
+				// Money: `$20 and $30`.
+				if !bytes.get(at + 1).is_some_and(u8::is_ascii_digit) {
+					return Some(at);
+				}
+			}
+			_ => {}
+		}
+		at += 1;
+	}
+	None
+}
+
+/// Where `closer` first stands in `body` without a backslash escaping it: in `\(a \\) b\)` the `\\` is a break of a
+/// TeX row, and the span closes at the last `\)`.
+fn closer_in(body: &str, closer: &str) -> Option<usize> {
+	let mut from = 0;
+	while let Some(found) = body[from..].find(closer) {
+		let at = from + found;
+		let backslashes = body[..at].bytes().rev().take_while(|byte| *byte == b'\\').count();
+		if backslashes % 2 == 0 {
+			return Some(at);
+		}
+		from = at + 1;
+	}
+	None
+}
+
 /// How a run of text within a line is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Style {
@@ -164,6 +326,8 @@ pub struct Style {
 	pub link: Option<String>,
 	/// The file it names on the computer.
 	pub file: Option<Named>,
+	/// A formula: the run's text is all of it as written, marks and all.
+	pub math: Option<Formula>,
 }
 
 /// A file a text names, and where in it: a link names one for sure ([`link_target`]); code written as a file's name
@@ -180,13 +344,13 @@ pub struct Run {
 	pub style: Style,
 }
 
-/// The runs of one line of Markdown: emphasis, code, links and addresses written as they are.
+/// The runs of one line of Markdown: emphasis, code, links, addresses written as they are, and formulas.
 pub fn inline(text: &str) -> Vec<Run> {
 	let mut runs = Vec::new();
 	parse_inline(text, &Style::default(), &mut runs);
 	let mut linked = Vec::with_capacity(runs.len());
 	for run in runs {
-		if run.style.code || run.style.link.is_some() || !run.text.contains("://") {
+		if run.style.code || run.style.link.is_some() || run.style.math.is_some() || !run.text.contains("://") {
 			push(&mut linked, run.text, run.style);
 		} else {
 			bare_links(run, &mut linked);
@@ -200,7 +364,8 @@ fn push(runs: &mut Vec<Run>, text: String, style: Style) {
 		return;
 	}
 	match runs.last_mut() {
-		Some(last) if last.style == style => last.text.push_str(&text),
+		// Two formulas side by side stay two.
+		Some(last) if last.style == style && style.math.is_none() => last.text.push_str(&text),
 		_ => runs.push(Run { text, style }),
 	}
 }
@@ -211,6 +376,13 @@ fn parse_inline(text: &str, style: &Style, runs: &mut Vec<Run>) {
 	while at < text.len() {
 		let rest = &text[at..];
 		let c = rest.chars().next().unwrap_or_default();
+		if (c == '$' || c == '\\')
+			&& let Some((formula, length)) = formula_at(rest) {
+				push(runs, std::mem::take(&mut plain), style.clone());
+				push(runs, rest[..length].to_owned(), Style { math: Some(formula), ..style.clone() });
+				at += length;
+				continue;
+			}
 		if c == '\\'
 			&& let Some(next) = rest[1..].chars().next().filter(|next| next.is_ascii_punctuation()) {
 				plain.push(next);
@@ -293,7 +465,7 @@ fn delimiter<'a>(rest: &'a str, text: &str, at: usize) -> Option<(&'a str, Chang
 	None
 }
 
-/// Where the mark that closes `marker` stands in `rest`, skipping code.
+/// Where the mark that closes `marker` stands in `rest`, skipping code, formulas and escaped marks.
 fn closing(rest: &str, marker: &str) -> Option<usize> {
 	let mut at = 0;
 	while at < rest.len() {
@@ -301,6 +473,10 @@ fn closing(rest: &str, marker: &str) -> Option<usize> {
 		if tail.starts_with('`') {
 			let ticks = tail.chars().take_while(|c| *c == '`').count();
 			at += ticks * 2 + tail[ticks..].find(&"`".repeat(ticks))?;
+			continue;
+		}
+		if let Some(length) = formula_at(tail).map(|(_, length)| length).or_else(|| escape_at(tail)) {
+			at += length;
 			continue;
 		}
 		if let Some(after) = tail.strip_prefix(marker) {
@@ -425,9 +601,86 @@ mod tests {
 				if let Some(file) = &run.style.file {
 					marks.push_str(&format!("#{}{}", file.target.label(), if file.is_link { "" } else { "?" }));
 				}
+				if let Some(formula) = &run.style.math {
+					marks.push_str(&format!("{}[{}]", if formula.display { "M" } else { "m" }, formula.tex));
+				}
 				if marks.is_empty() { run.text.clone() } else { format!("{}={marks}", run.text) }
 			})
 			.collect()
+	}
+
+	/// What an agent wrote of a gate in a model (the formulas of a real reply, with neutral names).
+	const GATE: &str = r"$$\gamma_k = \sigma\!\left(\frac{\mathrm{RMSNorm}(z_{\text{in}})^\top w_{\text{in}}(\tau_k) + \dots}{\sqrt{d}} + b(\tau_k)\right), \qquad z_{\text{new}} = z_{\text{in}} + \gamma_k\,\Delta$$";
+
+	#[test]
+	fn a_reply_keeps_its_formulas_as_they_are_written() {
+		let reply = format!("For each $k \\ge 2$ the step is $\\Delta = z_{{\\text{{cand}}}} - z_{{\\text{{in}}}}$, and the gate\n{GATE}\nmixes it in.");
+		let found = blocks(&reply);
+		let tex = &GATE[2..GATE.len() - 2];
+		assert_eq!(
+			found,
+			vec![
+				Paragraph("For each $k \\ge 2$ the step is $\\Delta = z_{\\text{cand}} - z_{\\text{in}}$, and the gate".into()),
+				Math { tex: tex.into(), source: GATE.into() },
+				Paragraph("mixes it in.".into()),
+			]
+		);
+		// The backslashes before marks (`\!`, `\,`) are TeX there, not escapes of Markdown.
+		assert!(tex.contains(r"\sigma\!\left(") && tex.contains(r"\gamma_k\,\Delta"));
+		let Paragraph(first) = &found[0] else { unreachable!() };
+		assert_eq!(
+			shown(&inline(first)),
+			vec![
+				"For each ",
+				r"$k \ge 2$=m[k \ge 2]",
+				" the step is ",
+				r"$\Delta = z_{\text{cand}} - z_{\text{in}}$=m[\Delta = z_{\text{cand}} - z_{\text{in}}]",
+				", and the gate"
+			]
+		);
+		// On lines of its own, a blank line and all; `\[…\]` as well.
+		assert_eq!(blocks("Two rows:\n\n  $$\na & b \\\\\n\nc & d\n  $$\nafter"), vec![
+			Paragraph("Two rows:".into()),
+			Math { tex: "a & b \\\\\n\nc & d".into(), source: "  $$\na & b \\\\\n\nc & d\n  $$".into() },
+			Paragraph("after".into()),
+		]);
+		assert_eq!(blocks("\\[\nx^2\n\\]"), vec![Math { tex: "x^2".into(), source: "\\[\nx^2\n\\]".into() }]);
+		// In a list, a quote and a table, in the line.
+		assert_eq!(shown(&inline("each \\(x_i\\) and \\[y\\]")), vec!["each ", "\\(x_i\\)=m[x_i]", " and ", "\\[y\\]=M[y]"]);
+		let Table { rows, .. } = &blocks("| a | b |\n|---|---|\n| $x^2$ | $0 < p < 1$ and $q > 0$ |")[0] else { unreachable!() };
+		assert_eq!(shown(&inline(&rows[1][1])), vec!["$0 < p < 1$=m[0 < p < 1]", " and ", "$q > 0$=m[q > 0]"]);
+	}
+
+	#[test]
+	fn what_only_looks_like_a_formula_stays_text() {
+		// Money, a shell's variable, an escaped mark, code.
+		assert_eq!(shown(&inline("It costs $5 and $10, or $20 and $30 total")), vec!["It costs $5 and $10, or $20 and $30 total"]);
+		assert_eq!(shown(&inline("echo $HOME and $PATH")), vec!["echo $HOME and $PATH"]);
+		assert_eq!(shown(&inline("\\$x$ and \\\\(y\\)")), vec!["$x$ and \\(y)"]);
+		assert_eq!(shown(&inline("run `echo $a$` and $ x$")), vec!["run ", "echo $a$=c", " and $ x$"]);
+		assert_eq!(shown(&inline("$x `y` z$")), vec!["$x ", "y=c", " z$"]);
+		// A reply being written: what is not closed yet is text, and becomes a formula once it is.
+		assert_eq!(shown(&inline("so $E = mc^")), vec!["so $E = mc^"]);
+		assert_eq!(blocks("The gate:\n$$\n\\gamma_k = \\sigma"), vec![Paragraph("The gate:\n$$\n\\gamma_k = \\sigma".into())]);
+		assert_eq!(blocks("The gate:\n$$\n\\gamma_k = \\sigma\n$$"), vec![Paragraph("The gate:".into()), Math { tex: "\\gamma_k = \\sigma".into(), source: "$$\n\\gamma_k = \\sigma\n$$".into() }]);
+	}
+
+	#[test]
+	fn a_formula_is_never_read_for_emphasis_links_or_files() {
+		assert_eq!(shown(&inline("*where $a*b$ holds*")), vec!["where =i", "$a*b$=im[a*b]", " holds=i"]);
+		assert_eq!(shown(&inline("$a_1$ and $b_2$, $[x](y)$ at $\\text{https://x.org/src/a.rs}$")), vec![
+			"$a_1$=m[a_1]",
+			" and ",
+			"$b_2$=m[b_2]",
+			", ",
+			"$[x](y)$=m[[x](y)]",
+			" at ",
+			"$\\text{https://x.org/src/a.rs}$=m[\\text{https://x.org/src/a.rs}]",
+		]);
+		// Two side by side are two.
+		assert_eq!(shown(&inline("$a$$a$")), vec!["$a$=m[a]", "$a$=m[a]"]);
+		// An escaped mark closes no emphasis.
+		assert_eq!(shown(&inline("*a \\* b*")), vec!["a * b=i"]);
 	}
 
 	#[test]

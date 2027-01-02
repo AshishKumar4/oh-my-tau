@@ -13,6 +13,14 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 # The length of a text as the apps count it, in characters a reader sees: which texts of a turn stay is decided by it.
 unicode-segmentation = "1.13"
+# Formulas in TeX laid out as KaTeX lays them out (`math.rs`), with the KaTeX fonts built in: their glyphs' outlines are
+# read from them by ttf-parser. Without chemistry (`\ce`, mhchem), which brings two engines of regular expressions.
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
+ttf-parser = "0.25"
 
 # The workspace's clippy policy is not applied yet: the crate came with the style of the app it was written for.
 [lints]

@@ -255,6 +255,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 				"Through `omp remote`: answer at once from the session's file, with `status.asking`, while the session itself is asked; what it does now follows as a `snapshot`.",
 			),
 			"tallies?": doc("boolean", "As of `get_history_page`, for the page and every later one of this follow."),
+			"math?": doc(
+				"boolean",
+				"Through `omp remote`: the client draws formulas. Texts and thoughts keep their TeX as written, in this follow and in every answer of this session to the client; without it they come as the terminal writes them, in Unicode.",
+			),
 		},
 		result: "FollowSnapshot",
 	},
