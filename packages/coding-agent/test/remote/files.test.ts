@@ -258,6 +258,24 @@ describe("the files of a computer", () => {
 				bytes,
 			);
 			expect(grown.at(-1)).toMatchObject({ end: true });
+
+			// Broken off, a read goes on where it was while the file is that one, and begins again once it is another.
+			const all = crypto.getRandomValues(new Uint8Array(PIECE_BYTES * 2 + 5));
+			fs.writeFileSync(file, all);
+			const { size, mtimeMs: mtime } = fs.statSync(file);
+			const rest = async (id: string, part: object): Promise<[unknown, Buffer]> => {
+				const own = () => sent.filter(frame => frame.id === id);
+				files.receive({ id, op: "read", path: file, part });
+				await until(() => {
+					next?.();
+					return own().at(-1)?.end === true;
+				}, "the rest");
+				return [own()[0]!.at, Buffer.concat(own().map(frame => Buffer.from(String(frame.data ?? ""), "base64")))];
+			};
+			const at = PIECE_BYTES + 3;
+			expect(await rest("goes on", { size, mtime, at })).toEqual([at, Buffer.from(all.subarray(at))]);
+			expect(await rest("another", { size, mtime: mtime - 1, at })).toEqual([undefined, Buffer.from(all)]);
+			expect(await rest("past its end", { size, mtime, at: size })).toEqual([undefined, Buffer.from(all)]);
 		} finally {
 			files.close();
 		}

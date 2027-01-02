@@ -6,10 +6,13 @@
  *
  *   client {id, op:"list", path, base?}        hub {t:"list", id, path, entries, more?}, in pieces, the last without
  *                                              `more`; an entry is {name, kind, size, mtime, link?}
- *   client {id, op:"read", path, base?, have?} hub {t:"read", id, path, kind, size, mtime, same?, end?}, then the bytes
- *                                              as {t:"read", id, at, data, end?}, base64, in order; `have` is the
+ *   client {id, op:"read", path, base?, have?, part?}
+ *                                              hub {t:"read", id, path, kind, size, mtime, same?, at?, end?}, then the
+ *                                              bytes as {t:"read", id, at, data, end?}, base64, in order; `have` is the
  *                                              {size, mtime} a client keeps, and `same` says they still hold: no bytes
- *                                              follow. A folder is answered {t:"read", id, path, kind:"folder", end}.
+ *                                              follow. `part` is {size, mtime, at}, the first `at` bytes of a read that
+ *                                              broke off: while they hold, the head says `at` too, and the bytes go on
+ *                                              there. A folder is answered {t:"read", id, path, kind:"folder", end}.
  *   client {id, op:"read", most, path, base? | pid, entry, index}   a picture, in a file or of an entry, as WebP with
  *                                              its longer side at most `most` pixels, answered as a file is
  *   client {id, op:"stop", read}               gives up the list or read of that id
@@ -30,6 +33,7 @@ import * as path from "node:path";
 import { expandTilde, isEacces, isEnoent, isEnotdir, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { PIECE } from "./outbox";
 import { drawPicture, pictureAt, pictureIn } from "./picture";
+import { isCount } from "./view";
 
 type Json = Record<string, unknown>;
 
@@ -310,22 +314,25 @@ export class Files {
 			const { size, mtime } = factsOf(await handle.stat());
 			const have = isRecord(request.have) ? request.have : undefined;
 			const same = have?.size === size && have?.mtime === mtime;
-			const head = { t: "read", id, path: where, kind: "file", size, mtime };
+			const part = isRecord(request.part) ? request.part : undefined;
+			const holds = part?.size === size && part?.mtime === mtime && isCount(part?.at) && part.at < size;
+			const from = holds ? Number(part.at) : 0;
+			const head = { t: "read", id, path: where, kind: "file", size, mtime, ...(from > 0 ? { at: from } : {}) };
 			if (same || size === 0) return this.#piece({ ...head, ...(same ? { same } : {}), end: true }, signal);
 			await this.#piece(head, signal);
 			const buffer = Buffer.alloc(Math.min(PIECE_BYTES, size));
 			const sent = new Bun.CryptoHasher("sha256");
 			// Up to the size the head told: what is added meanwhile, as to a log, a watch tells of. What was there may not
 			// change under it: the client would keep bytes of two files as one.
-			for (let at = 0; at < size;) {
+			for (let at = from; at < size;) {
 				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at);
 				const end = at + bytesRead >= size;
 				if (bytesRead === 0) throw new Changed();
 				sent.update(buffer.subarray(0, bytesRead));
 				// Changed meanwhile: a log that only grew still begins with what went out; what was written anew does not,
-				// however long it is.
+				// however long it is. Of a read that went on, the first bytes went out in another.
 				if (end && factsOf(await handle.stat()).mtime !== mtime) {
-					if ((await beginning(handle, size, signal)) !== sent.digest("hex")) throw new Changed();
+					if (from > 0 || (await beginning(handle, size, signal)) !== sent.digest("hex")) throw new Changed();
 				}
 				const data = buffer.toString("base64", 0, bytesRead);
 				await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, signal);

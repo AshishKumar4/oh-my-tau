@@ -68,7 +68,7 @@ describe("a phone's outbox", () => {
 	/**
 	 * A line of `perMs` bytes a millisecond, `oneWay` ms long, that stands still for `still` ms of each `every`: a film
 	 * crosses it, and from 6 s on the user types, a letter each 400 ms. `ahead`: the
-	 * film goes ahead of need, until then or always. Tells how long the letters took, the first ones by themselves, and how much of
+	 * film goes ahead of need, until then or always. `draws`: a terminal draws by itself all the time. Tells how long the letters took, the first ones by themselves, and how much of
 	 * the line the film used before.
 	 */
 	async function filmOver({
@@ -77,12 +77,14 @@ describe("a phone's outbox", () => {
 		every = 1,
 		still = 0,
 		ahead,
+		draws = false,
 	}: {
 		perMs: number;
 		oneWay: number;
 		every?: number;
 		still?: number;
 		ahead?: "until typing" | "always";
+		draws?: boolean;
 	}) {
 		let [now, freeAt, lastDown, lastUp, arrived, used] = [0, 0, 0, 0, 0, 0];
 		const due: { at: number; go: () => void }[] = [];
@@ -131,6 +133,9 @@ describe("a phone's outbox", () => {
 			() => now,
 		);
 		outbox.later("film", ahead !== undefined);
+		if (draws)
+			for (let time = 0; time < 6_000; time += 200)
+				at(time, () => outbox.send("".padEnd(300), "view", { urgent: true }));
 		fill();
 		at(6_000, () => {
 			used = arrived / (perMs * (6_000 - oneWay));
@@ -139,7 +144,10 @@ describe("a phone's outbox", () => {
 		// Each key takes its way to the PC first. All of them are waited for: the slowest are those that count.
 		const typed = Array.from({ length: 75 }, (_, n) => 6_000 + n * 400);
 		for (const time of typed)
-			at(over(time + oneWay), () => outbox.send(`key ${time} `.padEnd(300), "view", { urgent: true }));
+			at(over(time + oneWay), () => {
+				outbox.typed();
+				outbox.send(`key ${time} `.padEnd(300), "view", { urgent: true });
+			});
 		for (let next = due.shift(); next && letters.length < typed.length; next = due.shift()) {
 			now = next.at;
 			next.go();
@@ -163,6 +171,8 @@ describe("a phone's outbox", () => {
 			["over the ocean", { perMs: 92, oneWay: 160 }, 0.9, 1_500, 700, 1_000],
 			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 0.6, 1_800, 800, 2_000],
 			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 0.9, 600, 350, 450],
+			// A spinner or a clock in a terminal is not the user's typing: the file goes on as fast.
+			["beside a spinner", { perMs: 262, oneWay: 80, every: 400, still: 50, draws: true }, 0.85, 600, 350, 450],
 			// It holds far more than what goes at first.
 			["wide and far", { perMs: 2_500, oneWay: 100 }, 0.8, 600, 350, 450],
 			// A session warmed, which the user opens as they go into a terminal.
