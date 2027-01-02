@@ -268,7 +268,9 @@ impl Echo {
 			self.gives_way = false;
 		}
 		if self.was_there && !typed.letters.is_empty() && place.is_proposing(&own) {
-			self.writes_over |= (next.column..next.columns).all(|column| next.at(column) == place.at(column));
+			// Where letters go into a text it moves along, and a hint for an empty line is gone: all else writes over it.
+			let is_gone = (next.column..next.columns).all(|column| next.at(column) == " ");
+			self.writes_over |= !is_gone && !place.is_same_behind(&next);
 		}
 		if !typed.letters.is_empty() && place.is_proposing(&own) {
 			// It gave way, or was proposed for these letters and goes on with them. Where the rest is left as it was, each is
@@ -815,7 +817,7 @@ mod tests {
 		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
 		// Vim's `R`: each letter takes the place of one, also where it is the same, and a blank; what it takes back, it puts
 		// there again.
-		for (text, types) in [("abcdefgh", "xyzw"), ("abcdefgh", "cdzw"), ("abcd efgh", "xyzq"), ("abcd", "xy\u{8}")] {
+		for (text, types) in [("ab\u{4f60}\u{597d}cdef", "xyz"), ("abcdefgh", "xyzw"), ("abcdefgh", "cdzw"), ("abcd efgh", "xyzq"), ("abcd", "xy\u{8}")] {
 			let (mut echo, mut line, mut column) = (Echo::default(), cells(text), 2);
 			for (number, key) in types.chars().enumerate() {
 				let at = number as u64 * 400;
