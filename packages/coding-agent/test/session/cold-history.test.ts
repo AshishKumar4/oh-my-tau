@@ -362,3 +362,87 @@ it.skipIf(process.platform !== "linux")(
 		await reader.close();
 	},
 );
+
+/** Descriptors this process holds open on `sessionFile` after it was replaced, each keeping a deleted journal. */
+function deletedJournalsHeld(sessionFile: string): number {
+	let held = 0;
+	for (const fd of fs.readdirSync("/proc/self/fd")) {
+		try {
+			if (fs.readlinkSync(`/proc/self/fd/${fd}`) === `${sessionFile} (deleted)`) held++;
+		} catch {
+			// Closed while listed.
+		}
+	}
+	return held;
+}
+
+it.skipIf(process.platform !== "linux")(
+	"moves every cold entry onto the file a rewrite publishes, or reads it back: no rewrite keeps the old file",
+	async () => {
+		await using root = await TempDir.create("@pi-cold-rewrite-files-");
+		const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+		const sessionFile = writer.getSessionFile()!;
+		const users: string[] = [];
+		const replies: string[] = [];
+		for (let turn = 0; turn < 20; turn++) {
+			users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+			replies.push(writer.appendMessage(assistantMsg(`answer ${turn} ${"a".repeat(2000)}`)));
+		}
+		writer.appendCompaction("summary", undefined, users[18]!, 1000);
+		await writer.flush();
+		const read = (id: string) => JSON.stringify(materializeEntry(writer.getEntry(id)!));
+		expect(replies.slice(0, 4).every(id => isColdEntry(writer.getEntry(id)!))).toBe(true);
+		const expected = replies.map(read);
+
+		// Each rewrite writes a new line for one cold reply, whose model changed in memory.
+		for (let rewrite = 0; rewrite < 4; rewrite++) {
+			const entry = writer.getEntry(replies[rewrite]!);
+			if (entry?.type !== "message" || entry.message.role !== "assistant") throw new Error("expected a reply");
+			entry.message.model = `model ${rewrite}`;
+			expected[rewrite] = read(replies[rewrite]!);
+			await writer.rewriteEntries();
+		}
+		Bun.gc(true);
+		await Bun.sleep(20);
+		Bun.gc(true);
+		expect(deletedJournalsHeld(sessionFile)).toBeLessThanOrEqual(1);
+		expect(replies.map(read)).toEqual(expected);
+		await writer.close();
+	},
+);
+
+it("leaves on disk what a line holds as the entry does, and keeps in memory what persistence takes out of it", async () => {
+	await using root = await TempDir.create("@pi-cold-projected-");
+	const writer = SessionManager.create(root.path(), path.join(root.path(), "sessions"));
+	const users: string[] = [];
+	users.push(writer.appendMessage(userMsg("call the tool")));
+	writer.appendMessage(assistantMsg("calling"));
+	// A spilled MCP result: its file line leaves out the structured copy, which the live entry keeps for eval.
+	const spilled = writer.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-mcp",
+		toolName: "mcp_search",
+		content: [{ type: "text", text: `result ${"r".repeat(20_000)}` }],
+		details: {
+			serverName: "search",
+			mcpToolName: "query",
+			structuredContent: { hits: [1, 2, 3] },
+			meta: { truncation: { artifactId: "artifact-1" } },
+		},
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const live = JSON.stringify(writer.getEntry(spilled));
+	for (let turn = 0; turn < 6; turn++) {
+		users.push(writer.appendMessage(userMsg(`turn ${turn}`)));
+		writer.appendMessage(assistantMsg(`answer ${turn}`));
+	}
+	writer.appendCompaction("summary", undefined, users[5]!, 1000);
+	await writer.flush();
+
+	const entry = writer.getEntry(spilled)!;
+	expect(isColdEntry(entry)).toBe(true);
+	expect(JSON.stringify(entry)).toBe(live);
+	expect(fs.readFileSync(writer.getSessionFile()!, "utf8")).not.toContain('"structuredContent"');
+	await writer.close();
+});
