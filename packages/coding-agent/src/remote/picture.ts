@@ -9,12 +9,6 @@ import { BlobStore } from "../session/blob-store";
 
 type Json = Record<string, unknown>;
 
-/** What a client gets: WebP, base64. */
-export interface Picture {
-	mimeType: "image/webp";
-	data: string;
-}
-
 /** A picture's longer side, in pixels: a stamp at least, and no more than a large screen has. */
 const LEAST = 64;
 const MOST = 4096;
@@ -30,14 +24,14 @@ let turn: Promise<unknown> = Promise.resolve();
  * One after the other, whoever asks: the computer has other work, and each can take much memory. `bytes` finds and reads
  * the picture in its turn too, so that those that wait hold nothing.
  */
-export function drawPicture(bytes: () => Promise<Uint8Array>, most: number): Promise<Picture> {
+export function drawPicture(bytes: () => Promise<Uint8Array>, most: number): Promise<Uint8Array> {
 	const made = turn.then(async () => smaller(await bytes(), most));
 	turn = made.catch(() => undefined);
 	return made;
 }
 
-/** `bytes`, a picture, with its longer side at most `most` pixels, and never larger than it is. */
-async function smaller(bytes: Uint8Array, most: number): Promise<Picture> {
+/** `bytes`, a picture, as WebP with its longer side at most `most` pixels, and never larger than it is. */
+async function smaller(bytes: Uint8Array, most: number): Promise<Uint8Array> {
 	const no = (error: { code?: string }) => {
 		throw new Error(error.code === "ERR_IMAGE_TOO_MANY_PIXELS" ? TOO_LARGE : "It is not a picture");
 	};
@@ -47,7 +41,7 @@ async function smaller(bytes: Uint8Array, most: number): Promise<Picture> {
 	const scale = Math.min(1, Math.min(MOST, Math.max(LEAST, most)) / Math.max(width, height));
 	const size = [width, height].map(side => Math.max(1, Math.round(side * scale))) as [number, number];
 	const picture = new Bun.Image(bytes, { maxPixels: MOST_PIXELS }).resize(...size).webp({ quality: QUALITY });
-	return { mimeType: "image/webp", data: (await picture.bytes().catch(no)).toBase64() };
+	return picture.bytes().catch(no);
 }
 
 /** The bytes of the `index`th picture of a whole entry, as its transcript has it. */
@@ -57,8 +51,9 @@ export async function pictureIn(entry: Json, index: number): Promise<Uint8Array>
 	const data = blocks.filter(({ type }) => type === "image")[index]?.data;
 	if (typeof data !== "string") throw new Error("There is no such picture");
 	const hash = parseBlobRef(data);
-	if (!hash) return Buffer.from(data, "base64");
-	const bytes = await new BlobStore(getBlobsDir()).get(hash);
+	const store = new BlobStore(getBlobsDir());
+	if ((hash ? (store.sizeSync(hash) ?? 0) : (data.length * 3) / 4) > MOST_BYTES) throw new Error(TOO_LARGE);
+	const bytes = hash ? await store.get(hash) : Buffer.from(data, "base64");
 	if (!bytes) throw new Error("It is not on this computer any more");
 	return bytes;
 }

@@ -8,7 +8,8 @@ import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { BlobStore } from "../../src/session/blob-store";
 import type { MeshPeer } from "../../src/irc/mesh-protocol";
 import { OpenSession } from "../../src/remote/open-session";
-import { drawPicture, type Picture, pictureIn } from "../../src/remote/picture";
+import { PIECE } from "../../src/remote/outbox";
+import { drawPicture, pictureIn } from "../../src/remote/picture";
 import { until } from "../home/lab";
 import { CLI, type Frame, Home, Wire } from "./wire";
 
@@ -31,9 +32,9 @@ async function screenshot(width: number, height: number): Promise<Uint8Array> {
 }
 
 /** What a client sees of a picture: its format, and its size. */
-async function seen(picture: Frame | Picture): Promise<(string | number)[]> {
-	const { format, width, height } = await new Bun.Image(Buffer.from(String(picture.data), "base64")).metadata();
-	return [String(picture.mimeType), format, width, height];
+async function seen(picture: Uint8Array): Promise<(string | number)[]> {
+	const { format, width, height } = await new Bun.Image(picture).metadata();
+	return [format, width, height];
 }
 
 describe("pictures", () => {
@@ -82,10 +83,10 @@ describe("pictures", () => {
 		const whole = await open.whole("r1");
 		if (!whole) throw new Error("No entry");
 		const draw = (index: number, most: number) => drawPicture(() => pictureIn(whole, index), most);
-		expect(await seen(await draw(0, 480))).toEqual(["image/webp", "webp", 480, 300]);
+		expect(await seen(await draw(0, 480))).toEqual(["webp", 480, 300]);
 		// Never larger than it is, and its longer side counts.
-		expect(await seen(await draw(1, 480))).toEqual(["image/webp", "webp", 160, 480]);
-		expect(await seen(await draw(1, 4_000))).toEqual(["image/webp", "webp", 300, 900]);
+		expect(await seen(await draw(1, 480))).toEqual(["webp", 160, 480]);
+		expect(await seen(await draw(1, 4_000))).toEqual(["webp", 300, 900]);
 		await expect(draw(2, 480)).rejects.toThrow("It is not on this computer any more");
 		await expect(draw(3, 480)).rejects.toThrow("There is no such picture");
 		// One that fails keeps none of those behind it, and only one is in memory at a time.
@@ -119,23 +120,36 @@ describe("pictures", () => {
 		await using wire = new Wire([process.execPath, CLI, "remote", "stdio"], home.env);
 		const ready = await wire.next(frame => frame.t === "ready");
 		expect(ready.features).toContain("pictures");
-		const ask = (path: string, most: number) => wire.ask("picture", { path, base: home.path("work"), most });
-		expect(await seen((await ask("chart.png", 300)).data as Frame)).toEqual(["image/webp", "webp", 300, 200]);
-		expect(await seen((await ask("~/work/chart.png", 2_000)).data as Frame)).toEqual([
-			"image/webp",
-			"webp",
-			900,
-			600,
-		]);
+		/** The picture as a client puts it together from its pieces, or why there is none. */
+		const ask = async (request: Frame): Promise<Uint8Array | string> => {
+			const id = crypto.randomUUID();
+			const frames: Frame[] = [];
+			const done = Promise.withResolvers<void>();
+			wire.on(
+				frame => frame.t === "read" && frame.id === id,
+				frame => {
+					frames.push(frame);
+					if (frame.end || frame.error) done.resolve();
+				},
+			);
+			wire.send({ id, op: "read", base: home.path("work"), ...request });
+			await done.promise;
+			const error = frames.at(-1)!.error;
+			const bytes = Buffer.concat(frames.slice(1).map(({ data }) => Buffer.from(String(data), "base64")));
+			if (!error) expect([frames[0]!.kind, frames[0]!.size]).toEqual(["file", bytes.length]);
+			for (const frame of frames) expect(JSON.stringify(frame).length).toBeLessThan(PIECE + 256);
+			return error ? String(error) : bytes;
+		};
+		const size = async (request: Frame) => seen((await ask(request)) as Uint8Array);
+		expect(await size({ path: "chart.png", most: 300 })).toEqual(["webp", 300, 200]);
+		expect(await size({ path: "~/work/chart.png", most: 2_000 })).toEqual(["webp", 900, 600]);
 		for (const [path, error] of [
 			["notes.md", "It is not a picture"],
 			["claim.png", "It is too large to show"],
 			["~/work", "It is not a file"],
 			["gone.png", "Nothing is at this path"],
 		] as const)
-			expect((await ask(path, 300)).error).toBe(error);
-		expect((await wire.ask("picture", { pid: 1, entry: "r1", index: 0, most: 300 })).error).toBe(
-			"This entry cannot be read now",
-		);
+			expect(await ask({ path, most: 300 })).toBe(error);
+		expect(await ask({ pid: 1, entry: "r1", index: 0, most: 300 })).toBe("This entry cannot be read now");
 	}, 30_000);
 });

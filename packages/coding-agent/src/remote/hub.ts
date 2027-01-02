@@ -79,14 +79,13 @@ import type { AgyAccounts } from "./agy";
 import { pcName } from "./identity";
 import { type LinkListener, RunningReply, type SessionLink, type Told } from "./link";
 import { cut } from "./compact";
-import { Files, plain, resolvePath } from "./files";
+import { Files } from "./files";
 import { OpenSession, runningReply } from "./open-session";
 import { type How, mergeChanges } from "./outbox";
 import { ReadMarks } from "./read-marks";
 import { agentSessionEndpoint, agentSessions, type AgentSessionState, isAgentSessionRunning } from "./agent-sessions";
 import { sessionEndpoint, sessionEndpointPids } from "./session-endpoint";
 import { paneNamed, Terminals } from "./terminals";
-import { drawPicture, pictureAt, pictureIn } from "./picture";
 import { Transcript } from "./transcript";
 import { bytesOf, isCount, PaneView, STEP_MS, TOO_MUCH, typedOf, type ViewName, WAITING_INPUT } from "./view";
 
@@ -298,6 +297,7 @@ export class HubClient {
 		this.#files = new Files({
 			send: (frame, sent) => (sent ? this.step(frame, sent) : this.send(frame)),
 			flowing: () => this.#flowing,
+			entry: async (pid, id) => (await this.#open.get(pid)?.whole(id)) || undefined,
 		});
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),
@@ -416,7 +416,6 @@ export class HubClient {
 		else if (request.op === "ping") this.send({ t: "result", id: request.id, data: {} });
 		else if (request.op === "pong") this.#ahead?.pong(Number(request.n));
 		else if (request.op === "lines") this.#readLines(request);
-		else if (request.op === "picture") void this.#showPicture(request);
 		else if (request.op === "terminal" && request.do === "command") this.#command(request);
 		else if (request.op === undefined && isViewName(request.v)) this.#views.get(request.v)?.receive(request);
 		else if (request.op === "open") this.#openSession(pid, request.later === true);
@@ -509,24 +508,6 @@ export class HubClient {
 		if (this.#flowing && this.#lines.length === 0) answer();
 		else if (this.#lines.length < LINES_WAITING) this.#lines.push(answer);
 		else this.send({ t: "result", id, error: `At most ${LINES_WAITING} answers of lines wait at once` });
-	}
-
-	/**
-	 * A picture of an entry of a session the client has open, or in a file, as small as it shows. Each answer is a stream
-	 * of its own, and none is made in a session's turn: nothing else waits for one.
-	 */
-	async #showPicture({ id, pid, entry, index, path, base, most }: Record<string, unknown>): Promise<void> {
-		const bytes = async () => {
-			if (path !== undefined) return pictureAt(await resolvePath(path, base));
-			const whole = await this.#open.get(Number(pid))?.whole(String(entry));
-			if (!whole) throw new Error("This entry cannot be read now");
-			return pictureIn(whole, Number(index) || 0);
-		};
-		const answer = await drawPicture(bytes, Number(most) || 0).then(
-			data => ({ data }),
-			error => ({ error: plain(error) }),
-		);
-		this.#sendText(JSON.stringify({ t: "result", id, ...answer }), `p:${String(id)}`);
 	}
 
 	/** The phone wants no more of it. It hears nothing back: `closed` is for a session that ended by itself. */
