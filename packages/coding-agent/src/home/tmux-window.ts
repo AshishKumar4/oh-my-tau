@@ -563,10 +563,13 @@ export class TmuxWindow {
 			},
 		);
 		this.#runners.add(runner);
-		void runner.ended.finally(() => {
-			this.#runners.delete(runner);
-			this.#free = this.#free.filter(each => each !== runner);
-		});
+		// Who waits for one of its commands hears why it ended.
+		void runner.ended
+			.catch(() => undefined)
+			.finally(() => {
+				this.#runners.delete(runner);
+				this.#free = this.#free.filter(each => each !== runner);
+			});
 		return runner;
 	}
 
@@ -722,7 +725,7 @@ export class TmuxWindow {
 				this.#session,
 			],
 			{ ...Bun.env, TMUX: undefined, TMUX_PANE: undefined },
-			{ output: (pane, data) => this.#output(pane, data), notice: line => this.#notice(line) },
+			{ output: (pane, data) => this.#output(pane, data), notice: line => this.#notice(line), follows: true },
 		);
 		this.#control = control;
 		this.#clientReady.resolve();
@@ -1047,7 +1050,8 @@ export class TmuxWindow {
 			// One in view that has no picture yet waits for its first: that lets it go on only if it asks again.
 			if (this.#wanted().has(first)) {
 				this.#again.add(first);
-				void this.#picture().catch(() => undefined);
+				// The first picture waits for the window's size, and takes this one along.
+				if (this.#isPictured) void this.#picture().catch(() => undefined);
 			}
 		} else if (kind === "%layout-change" && first === window) {
 			// %layout-change <window> <layout> <visible layout> <flags>: the panes come with the next picture.

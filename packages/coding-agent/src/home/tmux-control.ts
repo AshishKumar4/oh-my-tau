@@ -19,6 +19,8 @@ export interface ControlHandlers {
 	output(pane: string, data: Uint8Array): void;
 	/** A notification other than output, such as `%layout-change @1 …`, without its line end. */
 	notice(line: string): void;
+	/** It reads what panes write, and tmux pauses one for it once it fell behind: it is not to miss that. */
+	readonly follows?: boolean;
 }
 
 /** Which of the replies after one line of commands belong to it: asked with those so far, true while more do. */
@@ -144,6 +146,7 @@ export class TmuxControl {
 
 	/** tmux said something, other than the word it was asked for: once it says no more, it is asked for one. */
 	#stir(): void {
+		if (!this.#handlers.follows) return;
 		this.#stirredAt = performance.now();
 		this.#still ??= setTimeout(() => this.#isStill(), STILL_MS);
 	}
