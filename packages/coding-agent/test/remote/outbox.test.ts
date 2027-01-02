@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { LARGE_FRAME, mergeChanges, Outbox } from "../../src/remote/outbox";
+import { LARGE_FRAME, mergeChanges, Outbox, PIECE } from "../../src/remote/outbox";
 
 /** A phone's socket as the outbox sees it: what went out, in order, and the pings among it. */
 function phone() {
@@ -65,19 +65,82 @@ describe("a phone's outbox", () => {
 		).toEqual(Array.from({ length: 20 }, (_, n) => n));
 	});
 
-	it("keeps on its way twice what the line delivers in a round trip, and never more", () => {
-		const { outbox, out, pong } = phone();
-		for (let n = 0; n < 400; n++) outbox.send(page(n), "s:7");
-		const first = outbox.window;
-		const sentAt = (from: number) => (out.length - from) * page(0).length;
-		// The line takes all that went each round trip: its pace is what it was given, and more goes each time.
-		let from = out.length;
-		for (let round = 0; round < 4; round++) {
-			pong(700);
-			expect(sentAt(from)).toBeLessThanOrEqual(outbox.window + page(0).length);
-			from = out.length;
+	/**
+	 * A line of `perMs` bytes a millisecond, `oneWay` ms long, that stands still for `still` ms of each `every`: a film
+	 * crosses it, and from 6 s on the user types, a letter each 400 ms. Tells how long the letters took, and how much of the
+	 * line the film used before.
+	 */
+	function filmOver({
+		perMs,
+		oneWay,
+		every = 1,
+		still = 0,
+	}: Record<"perMs" | "oneWay", number> & Partial<Record<"every" | "still", number>>) {
+		let [now, freeAt, lastDown, lastUp, arrived, used] = [0, 0, 0, 0, 0, 0];
+		const due: { at: number; go: () => void }[] = [];
+		const at = (time: number, go: () => void) => {
+			const before = due.findIndex(each => each.at > time);
+			due.splice(before < 0 ? due.length : before, 0, { at: time, go });
+		};
+		const over = (time: number) => (time % every < still ? time - (time % every) + still : time);
+		const letters: number[] = [];
+		const down = (bytes: number, go: () => void) => {
+			freeAt = Math.max(freeAt, now) + bytes / perMs;
+			lastDown = Math.max(lastDown, over(freeAt + oneWay));
+			at(lastDown, go);
+		};
+		const film = "f".repeat(PIECE);
+		const fill = () => {
+			while (outbox.flowing) outbox.send(film, "film");
+		};
+		const outbox: Outbox = new Outbox(
+			{
+				send: text => {
+					const typed = /^key (\d+)/.exec(text);
+					down(text.length, () => {
+						arrived += text.length;
+						if (typed) letters.push(now - Number(typed[1]));
+					});
+					return text.length;
+				},
+				ping: mark =>
+					down(10, () => {
+						lastUp = Math.max(lastUp, over(now + oneWay));
+						at(lastUp, () => outbox.pong(mark));
+					}),
+				end: () => {},
+			},
+			fill,
+			() => now,
+		);
+		fill();
+		at(6_000, () => (used = arrived / (perMs * (6_000 - oneWay))));
+		for (let time = 6_000; time < 36_000; time += 400)
+			at(time, () => outbox.send(`key ${time} `.padEnd(300), "view", { urgent: true }));
+		for (let next = due.shift(); next && next.at < 38_000; next = due.shift()) {
+			now = next.at;
+			next.go();
+			fill();
 		}
-		expect(outbox.window).toBeGreaterThan(first);
+		letters.sort((a, b) => a - b);
+		return { used, middle: letters[letters.length >> 1]!, late: letters[Math.floor(letters.length * 0.95)]! };
+	}
+
+	it("shows a letter soon while a film crosses a far line, and uses the line while nobody types", () => {
+		for (const [name, line, middle, late] of [
+			["over the ocean", { perMs: 92, oneWay: 160 }, 800, 1_300],
+			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 900, 2_200],
+			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 450, 700],
+		] as const) {
+			const film = filmOver(line);
+			expect([name, film.middle < middle, film.late < late, film.used > 0.6, film]).toEqual([
+				name,
+				true,
+				true,
+				true,
+				film,
+			]);
+		}
 	});
 
 	it("sends everything to a phone that answers no ping, once its patience is over", async () => {
