@@ -270,7 +270,7 @@ impl Echo {
 		if self.was_there && !typed.letters.is_empty() && place.is_proposing(&own) {
 			// Where letters go into a text it moves along, and a hint for an empty line is gone with the first: all else writes
 			// over it, also over the last one of a text.
-			let is_gone = (next.column..next.columns).all(|column| next.at(column) == " ") && (place.column + 1..place.columns).any(|column| place.at(column) != " ");
+			let is_gone = (next.column..next.columns).all(|column| next.at(column) == " ") && (next.column..place.columns).any(|column| place.at(column) != " ");
 			self.writes_over |= !is_gone && !place.is_same_behind(&next);
 		}
 		if !typed.letters.is_empty() && place.is_proposing(&own) {
@@ -842,6 +842,24 @@ mod tests {
 			echo.typed(number as u64 + 1, types, number as u64 * 400);
 			assert_eq!(echo.ahead(), None, "{text}");
 		}
+	}
+
+	#[test]
+	fn letters_written_over_in_one_picture_stay_over() {
+		// Two letters typed at once onto the last two of a text, which one picture shows: what takes one back puts the other
+		// there again, so nothing is shown of it ahead.
+		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		let seen = |echo: &mut Echo, text: &str, column, done, at| echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &cells(text) }, Some(done), at);
+		seen(&mut echo, "abcd", 2, 0, 0);
+		echo.typed(1, "x", 0);
+		echo.typed(2, "y", 10);
+		seen(&mut echo, "abxy", 4, 2, 400);
+		echo.erased(3, 800);
+		assert_eq!(echo.ahead(), None);
+		seen(&mut echo, "abxd", 3, 3, 1_200);
+		echo.typed(4, "z", 1_200);
+		assert_eq!(echo.ahead(), None);
 	}
 
 	#[test]
