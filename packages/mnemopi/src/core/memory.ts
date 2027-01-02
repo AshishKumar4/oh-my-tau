@@ -574,6 +574,19 @@ export class Mnemopi {
 		return this.#withRuntimeOptions("mnemopi.consolidate", () => this.beam.sleep(dryRun));
 	}
 
+	/**
+	 * {@link sleep} a step at a time: each `next()` does a bounded part of it (claim the rows, read a memory or a
+	 * piece of one, write a summary, degrade old episodes); the last returns the result.
+	 */
+	sleepSteps(dryRun = false): IterableIterator<void, SleepResult> {
+		const steps = this.beam.sleepSteps(dryRun);
+		const iterator: IterableIterator<void, SleepResult> = {
+			next: () => this.#withRuntimeOptions("mnemopi.consolidate", () => steps.next()),
+			[Symbol.iterator]: () => iterator,
+		};
+		return iterator;
+	}
+
 	sleepAllSessions(dryRun = false): SleepResult {
 		return this.#withRuntimeOptions("mnemopi.consolidate", () => this.beam.sleepAllSessions(dryRun));
 	}

@@ -19,6 +19,7 @@ import {
 	memoriaRetrieve,
 	sleep,
 	sleepAllSessions,
+	sleepSteps,
 } from "./consolidate";
 import { factRecall, formatContext, recall, recallEnhanced } from "./recall";
 import { initBeam } from "./schema";
@@ -337,6 +338,11 @@ export class BeamMemory implements BeamMemoryState {
 
 	sleep(dryRun = false): SleepResult {
 		return sleep(this, dryRun);
+	}
+
+	/** {@link sleep} in steps (see `sleepSteps`). */
+	sleepSteps(dryRun = false): Generator<void, SleepResult> {
+		return sleepSteps(this, dryRun);
 	}
 
 	sleepAllSessions(dryRun = false): SleepResult {

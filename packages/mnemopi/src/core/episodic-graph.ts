@@ -50,6 +50,11 @@ export interface IngestOptions {
 	readonly linkExisting?: boolean;
 	readonly minLinkScore?: number;
 	readonly extractEntities?: boolean;
+	/**
+	 * The content tokens of memories read by earlier ingests of one batch, by id: each memory is read and tokenized
+	 * once for the batch, not once per memory ingested. Kept only while no memory's content changes.
+	 */
+	readonly tokenSets?: Map<string, ReadonlySet<string>>;
 }
 
 export interface IngestResult {
@@ -277,7 +282,10 @@ const CONTENT_STOPWORDS = new Set([
 ]);
 
 function contentTokenSet(text: string): Set<string> {
-	const out = new Set<string>();
+	return addContentTokens(text, new Set<string>());
+}
+
+function addContentTokens(text: string, out: Set<string>): Set<string> {
 	for (const match of text.toLocaleLowerCase().matchAll(/[\p{L}\p{N}_-]+/gu)) {
 		const token = match[0] ?? "";
 		if (token.length < 3 || CONTENT_STOPWORDS.has(token)) continue;
@@ -286,7 +294,33 @@ function contentTokenSet(text: string): Set<string> {
 	return out;
 }
 
-function jaccard(left: Set<string>, right: Set<string>): number {
+/** Characters one step of {@link contentTokensInSteps} tokenizes. */
+const TOKENIZE_STEP_CHARS = 1 << 20;
+const TOKEN_CHAR = /[\p{L}\p{N}_-]/u;
+
+/**
+ * {@link contentTokenSet} of `text` a piece at a time, yielding between pieces. A piece ends where no token goes on
+ * (nor a surrogate pair), so the tokens are those of the whole text.
+ */
+function* contentTokensInSteps(text: string): Generator<void, Set<string>> {
+	const out = new Set<string>();
+	for (let start = 0; start < text.length;) {
+		let end = Math.min(text.length, start + TOKENIZE_STEP_CHARS);
+		while (end < text.length) {
+			const code = text.charCodeAt(end);
+			const continues =
+				(code >= 0xdc00 && code <= 0xdfff) || TOKEN_CHAR.test(String.fromCodePoint(text.codePointAt(end)!));
+			if (!continues) break;
+			end++;
+		}
+		addContentTokens(text.slice(start, end), out);
+		start = end;
+		if (start < text.length) yield;
+	}
+	return out;
+}
+
+function jaccard(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
 	if (left.size === 0 || right.size === 0) return 0;
 	let intersection = 0;
 	for (const item of left) {
@@ -548,9 +582,15 @@ export class EpisodicGraph {
 
 			if (linkExisting) {
 				const sourceTokens = contentTokenSet(content);
+				const tokenSets = options.tokenSets;
+				tokenSets?.set(memoryId, sourceTokens);
 				for (const otherId of previousMemoryIds) {
-					const otherContent = this.memoryContent(otherId, timestamp);
-					const lexicalScore = Math.round(jaccard(sourceTokens, contentTokenSet(otherContent)) * 1000) / 1000;
+					let otherTokens = tokenSets?.get(otherId);
+					if (!otherTokens) {
+						otherTokens = contentTokenSet(this.memoryContent(otherId, timestamp));
+						tokenSets?.set(otherId, otherTokens);
+					}
+					const lexicalScore = Math.round(jaccard(sourceTokens, otherTokens) * 1000) / 1000;
 					let wroteCtxEdge = false;
 					if (lexicalScore >= minLinkScore) {
 						const edge = {
@@ -668,6 +708,22 @@ export class EpisodicGraph {
 		const firstSentence = content.split(/[.!?]+/, 1)[0]?.trim() ?? "";
 		if (firstSentence.length > 10) return firstSentence.slice(0, 100);
 		return content.slice(0, 100).trim();
+	}
+
+	/**
+	 * Read and tokenize into `tokenSets` every memory an ingest links against that it lacks, yielding after each
+	 * memory and within a long one, so a batch of ingests sharing `tokenSets` reads none of them again.
+	 */
+	*fillTokenSets(tokenSets: Map<string, ReadonlySet<string>>): Generator<void, void> {
+		const now = nowIso();
+		const ids = this.knownMemoryIds("");
+		yield;
+		for (const id of ids) {
+			if (tokenSets.has(id)) continue;
+			const content = this.memoryContent(id, now);
+			yield;
+			tokenSets.set(id, yield* contentTokensInSteps(content));
+		}
 	}
 
 	private knownMemoryIds(exclude: string): string[] {

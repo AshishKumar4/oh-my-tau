@@ -29,6 +29,8 @@ type ConsolidateOptions = {
 	validUntil?: string | null;
 	scope?: string;
 	veracity?: string | null;
+	/** Content tokens shared by the consolidations of one batch (see {@link IngestOptions.tokenSets}). */
+	tokenSets?: Map<string, ReadonlySet<string>>;
 };
 
 const CONTAMINATED_VERACITY: Record<string, true> = {
@@ -500,16 +502,24 @@ function timelineDate(description: string): string | null {
  * — consolidation is the explicit "settle and compress" step where the graph
  * is supposed to gain edges.
  */
-function ingestIntoEpisodicGraph(beam: BeamMemoryState, memoryId: string, summary: string): void {
+function episodicGraphOf(beam: BeamMemoryState): EpisodicGraph {
+	return beam.episodicGraph instanceof EpisodicGraph
+		? beam.episodicGraph
+		: new EpisodicGraph({ db: beam.db, dbPath: beam.dbPath });
+}
+
+function ingestIntoEpisodicGraph(
+	beam: BeamMemoryState,
+	memoryId: string,
+	summary: string,
+	tokenSets: Map<string, ReadonlySet<string>> | undefined,
+): void {
 	try {
-		const graph =
-			beam.episodicGraph instanceof EpisodicGraph
-				? beam.episodicGraph
-				: new EpisodicGraph({ db: beam.db, dbPath: beam.dbPath });
-		graph.ingestMemory(summary, memoryId, {
+		episodicGraphOf(beam).ingestMemory(summary, memoryId, {
 			sessionId: sourceSession(beam),
 			linkExisting: true,
 			extractEntities: true,
+			tokenSets,
 		});
 	} catch {
 		// Graph enrichment is best-effort and never blocks consolidation.
@@ -554,7 +564,7 @@ export function consolidateToEpisodic(
 		],
 	);
 	extractAndStoreFacts(beam, summary, 0, memoryId);
-	ingestIntoEpisodicGraph(beam, memoryId, summary);
+	ingestIntoEpisodicGraph(beam, memoryId, summary, options.tokenSets);
 	scheduleEmbedding(beam, [{ memoryId, content: summary }]);
 	emitEvent(beam, "MEMORY_CONSOLIDATED", memoryId, summary, source, importance, {
 		summary_of: [...sourceWmIds],
@@ -1079,12 +1089,15 @@ export function health(
 function eligibleWorkingRows(beam: BeamMemoryState, sessionId: string): Row[] {
 	const ttl = beam.config?.workingMemoryTtlHours ?? 24;
 	const cutoff = cutoffIso(Math.floor(ttl / 2), 60 * 60 * 1000);
+	// `session_id = ?` (and `IS NULL` for the default session, which a row without one belongs to) is what the
+	// partial index of open rows answers: a scan would read every row up to its session, long contents included.
+	const sessionMatch = sessionId === "default" ? "(session_id = ? OR session_id IS NULL)" : "session_id = ?";
 	return asRows(
 		beam.db
 			.query(
 				`SELECT id, COALESCE(embed_text, content) AS content, source, memory_type, scope, valid_until, veracity
 		 FROM working_memory
-		 WHERE COALESCE(session_id, 'default') = ? AND timestamp < ? AND consolidated_at IS NULL
+		 WHERE ${sessionMatch} AND timestamp < ? AND consolidated_at IS NULL
 		 ORDER BY timestamp ASC LIMIT ?`,
 			)
 			.all(sessionId, cutoff, SLEEP_BATCH_SIZE),
@@ -1092,6 +1105,18 @@ function eligibleWorkingRows(beam: BeamMemoryState, sessionId: string): Row[] {
 }
 
 export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
+	const steps = sleepSteps(beam, dryRun);
+	for (;;) {
+		const step = steps.next();
+		if (step.done) return step.value;
+	}
+}
+
+/**
+ * {@link sleep} a summary at a time: the rows are claimed at the first step, each step after writes one summary,
+ * the last degrades old episodes and returns the result. A caller may run other work between steps.
+ */
+export function* sleepSteps(beam: BeamMemoryState, dryRun = false): Generator<void, SleepResult> {
 	let rows = eligibleWorkingRows(beam, sourceSession(beam));
 	if (rows.length === 0)
 		return { dry_run: dryRun, status: "no_op", message: "No old working memories to consolidate" };
@@ -1130,8 +1155,19 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 	const consolidatedIds: string[] = [];
 	let summariesCreated = 0;
 	let encodedItems = 0;
+	// The memories each summary is linked against are read and tokenized once for the whole sleep, in steps.
+	const tokenSets = new Map<string, ReadonlySet<string>>();
+	if (!dryRun) {
+		yield;
+		try {
+			yield* episodicGraphOf(beam).fillTokenSets(tokenSets);
+		} catch {
+			// Graph enrichment is best-effort: the ingests read what they still lack.
+		}
+	}
 	for (const [source, items] of grouped) {
 		for (const chunk of splitSleepItems(beam, source, items)) {
+			yield;
 			const ids = chunk.items.map(item => rowValue(item, "id")).filter((id): id is string => id !== null);
 			let scope = "session";
 			let validUntil: string | null = null;
@@ -1151,6 +1187,7 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 			const summary = sleepSummary.summary;
 			if (!dryRun) {
 				consolidateToEpisodic(beam, summary, ids, "sleep_consolidation", 0.6, {
+					tokenSets,
 					scope,
 					validUntil,
 					veracity: aggregateEpisodicVeracity(chunk.items.map(item => rowValue(item, "veracity") ?? "unknown")),
@@ -1173,6 +1210,7 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 			],
 		);
 	}
+	yield;
 	const degradation = degradeEpisodic(beam, dryRun);
 	return {
 		dry_run: dryRun,
