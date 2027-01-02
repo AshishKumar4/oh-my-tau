@@ -146,6 +146,7 @@ import {
 	hasPositiveMovedProjectEvidence,
 	isReadByGc,
 	readTerminalBreadcrumbEntry,
+	recordCustomSessionFile,
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
@@ -1410,10 +1411,11 @@ export class SessionManager {
 
 	#rememberBreadcrumb(cwd: string, sessionFile: string, fresh = false): void {
 		this.#breadcrumbFresh = fresh;
-		if (this.#suppressBreadcrumb || this.#origin) return;
-		writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
-			remoteStorage: !(this.#storage instanceof FileSessionStorage),
-		});
+		const scope = { remoteStorage: !(this.#storage instanceof FileSessionStorage) };
+		// A journal outside the managed roots is read by gc only through its record: one left out of the terminal's
+		// breadcrumb (a subagent's own journal, a session with an origin) is recorded all the same.
+		if (this.#suppressBreadcrumb || this.#origin) recordCustomSessionFile(cwd, sessionFile, scope);
+		else writeTerminalBreadcrumb(cwd, sessionFile, fresh, scope);
 	}
 
 	/**

@@ -5,7 +5,7 @@ import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getBlobsDir, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getBlobsDir, getCustomSessionFilesDir, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { useOwnAgentDir } from "../helpers/own-agent-dir";
 import { assistantMsg, userMsg } from "../utilities";
@@ -144,20 +144,27 @@ it("keeps a compaction's frames while no line on disk names them, and its recove
 
 it("keeps in memory what names a blob in a journal gc does not read", async () => {
 	await using outside = await TempDir.create("@pi-compaction-frames-outside-");
-	// No breadcrumb records it (as for a subagent's own journal), and it lies outside the managed root.
-	const manager = await SessionManager.open(
-		path.join(outside.path(), "sessions", "own.jsonl"),
-		path.join(outside.path(), "sessions"),
-		undefined,
-		{ suppressBreadcrumb: true },
-	);
-	const [first] = twoCompactions(manager);
-	await manager.flush();
-	// The superseded compaction names its frame's blob: gc would not keep it, so memory does.
-	expect(holdsFrame(manager.getEntry(first)!)).toBe(true);
-	// History that names no blob still leaves memory there.
-	expect(manager.getEntries().some(isColdEntry)).toBe(true);
-	await manager.close();
+	// Outside the managed root, and no record of it can be written for gc: a file stands where the records go.
+	const records = getCustomSessionFilesDir();
+	fs.rmSync(records, { recursive: true, force: true });
+	fs.writeFileSync(records, "");
+	try {
+		const manager = await SessionManager.open(
+			path.join(outside.path(), "sessions", "own.jsonl"),
+			path.join(outside.path(), "sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		const [first] = twoCompactions(manager);
+		await manager.flush();
+		// The superseded compaction names its frame's blob: gc would not keep it, so memory does.
+		expect(holdsFrame(manager.getEntry(first)!)).toBe(true);
+		// History that names no blob still leaves memory there.
+		expect(manager.getEntries().some(isColdEntry)).toBe(true);
+		await manager.close();
+	} finally {
+		fs.rmSync(records, { force: true });
+	}
 });
 
 it("takes a compaction whose frames the blob store cannot keep, and reports the failed write as any other", async () => {
