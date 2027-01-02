@@ -32,9 +32,10 @@ const LEAST_WINDOW = 16 * 1024;
 const MOST_WINDOW = 4 * 1024 * 1024;
 /**
  * What may queue on the line, in its round trips, and at least: little while the user is in a terminal, whose letters wait
- * behind it, and more else, which keeps an uneven line full for what is loaded.
+ * behind it, and while only streams ahead of need go, which what the user asks next waits behind; more else, which keeps
+ * an uneven line full for what is loaded.
  */
-const QUEUE_TYPING = 1 / 4;
+const QUEUE_LITTLE = 1 / 4;
 const QUEUE_LOADING = 2;
 const QUEUE_MS = 40;
 /** The user is in a terminal for this long after its last screen. */
@@ -99,8 +100,8 @@ interface Mark {
 	at: number;
 	/** Bytes that were on their way with it. */
 	flight: number;
-	/** More waited behind it than the window let go. */
-	full?: boolean;
+	/** What waited behind it that the window did not let go, if anything did: what the user asked for, or only streams ahead. */
+	waits?: "asked" | "ahead";
 }
 
 export class Outbox {
@@ -250,14 +251,14 @@ export class Outbox {
 		// What is on its way now was sent under another window: it tells nothing of this one.
 		if (confirmed.mark <= this.#changedAt) return;
 		const shortest = trips[0]!.ms;
-		const part = now - this.#urgentAt < TYPING_MS ? QUEUE_TYPING : QUEUE_LOADING;
-		const allowed = shortest + Math.max(QUEUE_MS, shortest * part);
+		const little = now - this.#urgentAt < TYPING_MS || confirmed.waits === "ahead";
+		const allowed = shortest + Math.max(QUEUE_MS, shortest * (little ? QUEUE_LITTLE : QUEUE_LOADING));
 		const before = this.#window;
 		// As much as would be there just in time. One trip alone may be a dropout's: it halves the window at most.
 		const fits =
 			ms > allowed
 				? Math.max(before / 2, Math.min(before, (confirmed.flight * allowed) / ms))
-				: confirmed.full
+				: confirmed.waits
 					? before * Math.min(2, allowed / ms)
 					: before;
 		this.#window = Math.round(Math.min(MOST_WINDOW, Math.max(LEAST_WINDOW, fits)));
@@ -292,19 +293,12 @@ export class Outbox {
 	}
 
 	#pump(): void {
-		let full = false;
+		let waits: Mark["waits"];
 		while (!this.#held && this.#queue.length > 0) {
-			const paced = this.#paced();
-			if (paced && this.#inFlight >= this.window) {
-				this.#awaitPong();
-				full = true;
-				break;
-			}
 			const at = this.#next();
-			// What is followed ahead of need fills half the window at most: what the user asks next waits less.
-			if (paced && this.#queue[at]!.later && this.#inFlight >= this.window / 2) {
+			if (this.#paced() && this.#inFlight >= this.window) {
 				this.#awaitPong();
-				full = true;
+				waits = this.#queue[at]!.later ? "ahead" : "asked";
 				break;
 			}
 			const [waiting] = this.#queue.splice(at, 1);
@@ -319,7 +313,7 @@ export class Outbox {
 		this.#mark();
 		// Told once something waits, not as the mark goes: a file makes its next piece only when the one before went.
 		const newest = this.#marks.at(-1);
-		if (full && newest) newest.full = true;
+		if (waits && newest) newest.waits = waits;
 		// After the sender heard that it takes nothing more, and only then: it hears so once its own send returned.
 		if (this.#stuck && this.flowing) {
 			this.#stuck = false;

@@ -67,15 +67,23 @@ describe("a phone's outbox", () => {
 
 	/**
 	 * A line of `perMs` bytes a millisecond, `oneWay` ms long, that stands still for `still` ms of each `every`: a film
-	 * crosses it, and from 6 s on the user types, a letter each 400 ms. Tells how long the letters took,
-	 * the first ones by themselves, and how much of the line the film used before.
+	 * crosses it, and from 6 s on the user types, a letter each 400 ms. `ahead`: the
+	 * film goes ahead of need until then. Tells how long the letters took, the first ones by themselves, and how much of
+	 * the line the film used before.
 	 */
 	async function filmOver({
 		perMs,
 		oneWay,
 		every = 1,
 		still = 0,
-	}: Record<"perMs" | "oneWay", number> & Partial<Record<"every" | "still", number>>) {
+		ahead = false,
+	}: {
+		perMs: number;
+		oneWay: number;
+		every?: number;
+		still?: number;
+		ahead?: boolean;
+	}) {
 		let [now, freeAt, lastDown, lastUp, arrived, used] = [0, 0, 0, 0, 0, 0];
 		const due: { at: number; go: () => void }[] = [];
 		const at = (time: number, go: () => void) => {
@@ -122,8 +130,12 @@ describe("a phone's outbox", () => {
 			fill,
 			() => now,
 		);
+		outbox.later("film", ahead);
 		fill();
-		at(6_000, () => (used = arrived / (perMs * (6_000 - oneWay))));
+		at(6_000, () => {
+			used = arrived / (perMs * (6_000 - oneWay));
+			outbox.later("film", false);
+		});
 		for (let time = 6_000; time < 36_000; time += 400)
 			at(time, () => outbox.send(`key ${time} `.padEnd(300), "view", { urgent: true }));
 		for (let next = due.shift(); next && next.at < 38_000; next = due.shift()) {
@@ -144,19 +156,22 @@ describe("a phone's outbox", () => {
 	}
 
 	it("shows a letter soon while a film crosses a far line, and uses the line while nobody types", async () => {
-		for (const [name, line, first, middle, late] of [
-			["over the ocean", { perMs: 92, oneWay: 160 }, 1_500, 600, 1_000],
-			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 1_700, 800, 1_700],
-			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 600, 300, 450],
+		for (const [name, line, used, first, middle, late] of [
+			["over the ocean", { perMs: 92, oneWay: 160 }, 0.9, 1_500, 600, 1_000],
+			["with dropouts", { perMs: 92, oneWay: 160, every: 5_000, still: 1_200 }, 0.6, 1_700, 800, 1_700],
+			["in short pushes", { perMs: 262, oneWay: 80, every: 400, still: 50 }, 0.9, 600, 300, 450],
 			// It holds far more than what goes at first.
-			["wide and far", { perMs: 2_500, oneWay: 100 }, 1_000, 250, 400],
+			["wide and far", { perMs: 2_500, oneWay: 100 }, 0.8, 1_000, 250, 400],
+			// A session warmed, which the user opens as they go into a terminal.
+			["ahead of need", { perMs: 92, oneWay: 160, ahead: true }, 0.75, 1_000, 600, 1_000],
+			["ahead, wide and far", { perMs: 2_500, oneWay: 100, ahead: true }, 0.3, 500, 250, 400],
 		] as const) {
 			const film = await filmOver(line);
 			expect({
 				name,
 				...film,
 				isSoon: film.first < first && film.middle < middle && film.late < late,
-				isUsed: film.used > 0.6,
+				isUsed: film.used > used,
 			}).toMatchObject({ name, isSoon: true, isUsed: true });
 		}
 	});
