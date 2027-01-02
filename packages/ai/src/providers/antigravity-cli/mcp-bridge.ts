@@ -33,8 +33,19 @@ interface Connection {
 	buffer: string;
 	decoder: TextDecoder;
 	closed: boolean;
-	ended: PromiseWithResolvers<void>;
+	/**
+	 * The calls still waiting on their result, each told when the connection ends. A call leaves once answered, so
+	 * nothing of a call outlives it: a reaction on one promise that lasts the connection would keep every result.
+	 */
+	waiting: Set<() => void>;
 	requests: Set<string | number>;
+}
+
+/** The connection ended: every call still waiting gives up its reply. */
+function endCalls(connection: Connection): void {
+	connection.closed = true;
+	for (const end of connection.waiting) end();
+	connection.waiting.clear();
 }
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -60,7 +71,7 @@ export class McpBridge {
 						buffer: "",
 						decoder: new TextDecoder(),
 						closed: false,
-						ended: Promise.withResolvers<void>(),
+						waiting: new Set(),
 						requests: new Set(),
 					};
 					if (this.#closed || this.#sockets.size > 0) {
@@ -87,8 +98,7 @@ export class McpBridge {
 					}
 				},
 				close: socket => {
-					socket.data.closed = true;
-					socket.data.ended.resolve();
+					endCalls(socket.data);
 					const owned = this.#sockets.delete(socket);
 					if (owned && !this.#closed) onDisconnect?.();
 				},
@@ -105,8 +115,7 @@ export class McpBridge {
 		if (this.#closed) return;
 		this.#closed = true;
 		for (const socket of this.#sockets) {
-			socket.data.closed = true;
-			socket.data.ended.resolve();
+			endCalls(socket.data);
 			socket.terminate();
 		}
 		this.#sockets.clear();
@@ -176,17 +185,20 @@ function handleLine(
 				return;
 			}
 			socket.data.requests.add(id);
-			void Promise.race([
-				Promise.resolve().then(() => onCall(tool.name, args, conversationId)),
-				socket.data.ended.promise.then(() => undefined),
-			])
+			const ended = Promise.withResolvers<undefined>();
+			const end = () => ended.resolve(undefined);
+			socket.data.waiting.add(end);
+			void Promise.race([Promise.resolve().then(() => onCall(tool.name, args, conversationId)), ended.promise])
 				.then(
 					output => {
 						if (output) reply({ result: output });
 					},
 					() => reply({ result: { content: [{ type: "text", text: "Tool transport failed" }], isError: true } }),
 				)
-				.finally(() => socket.data.requests.delete(id));
+				.finally(() => {
+					socket.data.requests.delete(id);
+					socket.data.waiting.delete(end);
+				});
 			return;
 		}
 		default:

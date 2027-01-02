@@ -177,4 +177,26 @@ describe("McpBridge", () => {
 		result.resolve({ content: [{ type: "text", text: "late" }] });
 		bridge.close();
 	});
+
+	it("keeps nothing of an answered call while the connection stays open", async () => {
+		// Each result is a fresh object; once answered, only a leak could still hold it.
+		const answered: WeakRef<McpToolOutput>[] = [];
+		const bridge = new McpBridge(tools, async () => {
+			const output: McpToolOutput = { content: [{ type: "text", text: `output ${"x".repeat(50_000)}` }] };
+			answered.push(new WeakRef(output));
+			return output;
+		});
+		cleanups.push(() => bridge.close());
+		const peer = await client(bridge.port);
+		for (let call = 0; call < 20; call++) {
+			const reply = await peer.request("tools/call", { name: "read", arguments: { path: `${call}.txt` } });
+			expect(reply.result).toBeDefined();
+		}
+		await Bun.sleep(10);
+		Bun.gc(true);
+		await Bun.sleep(10);
+		Bun.gc(true);
+		// The connection is open: a reply left waiting on it would keep its result. A conservative scan may keep a few.
+		expect(answered.filter(ref => ref.deref() !== undefined).length).toBeLessThan(5);
+	});
 });
