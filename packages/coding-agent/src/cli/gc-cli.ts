@@ -39,7 +39,7 @@ import {
 	tableExists,
 	tableHasColumn,
 } from "../session/session-db-purge";
-import { isHistoryIndexFile, removeHistoryIndexes } from "../session/history-index";
+import { isHistoryIndexPath, removeHistoryIndexes } from "../session/history-index";
 import { readSessionHeaderId } from "../session/session-loader";
 import { FileSessionStorage, SESSION_STAGING_RE, tryAcquireSessionLease } from "../session/session-storage";
 import {
@@ -1911,7 +1911,7 @@ async function collectSessionFiles(transcript: string): Promise<string[]> {
 	try {
 		for await (const name of ANY_FILE_GLOB.scan({ cwd: artifactsDir, dot: true, onlyFiles: true })) {
 			// A history index is a cache of the transcript it sits beside, not a file of the session.
-			if (isCompressScratchPath(name) || isHistoryIndexFile(path.basename(name))) continue;
+			if (isCompressScratchPath(name) || isHistoryIndexPath(path.join(artifactsDir, name))) continue;
 			files.push(path.join(artifactsDir, name));
 		}
 	} catch (error) {

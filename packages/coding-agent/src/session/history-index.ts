@@ -19,7 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEexist, isEisdir, isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { coldKeysFor, fingerprintOf, type SkeletonEntry } from "./cold-history";
+import { coldKeysFor, fingerprintOf, lineDigest, type SkeletonEntry } from "./cold-history";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import { CURRENT_SESSION_VERSION, type SessionEntry, type SessionHeader } from "./session-entries";
 import { applyTitleSlot } from "./session-loader";
@@ -480,16 +480,61 @@ function skeletonText(source: Buffer, start: number, end: number, cold: ColdCuts
 	return parts.join("");
 }
 
+/** The seed of a record's digest: FNV-1a over its numbers, so the digest proves the record along with the line. */
+function recordSeed(length: number, cold: ColdCuts | undefined): number {
+	let seed = Math.imul(0x811c9dc5 ^ length, 0x01000193);
+	for (const [key, cutStart, cutEnd] of cold ?? []) {
+		seed = Math.imul(seed ^ COLD_KEY_CODES[key]!, 0x01000193);
+		seed = Math.imul(seed ^ cutStart, 0x01000193);
+		seed = Math.imul(seed ^ cutEnd, 0x01000193);
+	}
+	return seed >>> 0;
+}
+
 /** A digest of the line `source[start, end)` and of the record of it that places `cold` in it. */
 function recordDigest(source: Buffer, start: number, end: number, cold: ColdCuts | undefined): string {
-	// FNV-1a over the record's numbers seeds the hash of the line's bytes.
-	let shape = Math.imul(0x811c9dc5 ^ (end - start), 0x01000193);
-	for (const [key, cutStart, cutEnd] of cold ?? []) {
-		shape = Math.imul(shape ^ COLD_KEY_CODES[key]!, 0x01000193);
-		shape = Math.imul(shape ^ cutStart, 0x01000193);
-		shape = Math.imul(shape ^ cutEnd, 0x01000193);
+	return lineDigest(source.subarray(start, end), recordSeed(end - start, cold));
+}
+
+const TOOL_CALL = Buffer.from('"toolCall"');
+const TOOL_CALL_BLOCK = Buffer.from('{"type":"toolCall","id":');
+
+/**
+ * The ids of the tool calls in the content `source[start, end)` of an assistant reply, when every `"toolCall"` in it
+ * opens a block as a writer of this program writes one; undefined otherwise, when only parsing it tells.
+ */
+function toolCallIdsAt(source: Buffer, start: number, end: number): string[] | undefined {
+	const ids: string[] = [];
+	let mentions = 0;
+	for (let at = source.indexOf(TOOL_CALL, start); at !== -1 && at < end; at = source.indexOf(TOOL_CALL, at + 1))
+		mentions++;
+	for (
+		let at = source.indexOf(TOOL_CALL_BLOCK, start);
+		at !== -1 && at < end;
+		at = source.indexOf(TOOL_CALL_BLOCK, at + 1)
+	) {
+		const open = at + TOOL_CALL_BLOCK.length;
+		const close = source[open] === QUOTE ? stringEnd(source, open, end) : -1;
+		if (close === -1) return undefined;
+		try {
+			ids.push(JSON.parse(source.toString("utf8", open, close + 1)));
+		} catch {
+			return undefined;
+		}
 	}
-	return Bun.hash(source.subarray(start, end), shape >>> 0).toString(36);
+	return ids.length === mentions ? ids : undefined;
+}
+
+/** The tool call ids of the line `source[start, end)` as `cold` leaves its content on disk, for an assistant reply. */
+function coldToolCallIds(
+	source: Buffer,
+	start: number,
+	entry: SessionEntry,
+	cold: ColdCuts | undefined,
+): string[] | undefined {
+	if (entry.type !== "message" || entry.message.role !== "assistant") return undefined;
+	const content = cold?.find(([key]) => key === "content");
+	return content && toolCallIdsAt(source, start + content[1], start + content[2]);
 }
 
 /** The parts of the skeleton bytes of the line `source[start, end)`: each payload `cold` places in it as `null`. */
@@ -579,11 +624,14 @@ export function historyIndexPath(sessionFile: string): string | undefined {
 }
 
 /**
- * Whether the file named `name` in a session's artifacts is a history index, or a write of one: a cache of the
- * session file it sits beside, which no copy of the artifacts (a fork, a pack) takes along.
+ * Whether `file` is a history index, or a write of one: so named at the root of a transcript's artifacts, a session's
+ * or a subagent's, beside the transcript (or its archive) that directory is named for. A cache of that transcript, it
+ * goes with no copy of the artifacts; a file of that name anywhere else is a user's own.
  */
-export function isHistoryIndexFile(name: string): boolean {
-	return INDEX_FILE_PATTERN.test(name);
+export function isHistoryIndexPath(file: string): boolean {
+	if (!INDEX_FILE_PATTERN.test(path.basename(file))) return false;
+	const transcript = `${path.dirname(file)}.jsonl`;
+	return fs.existsSync(transcript) || fs.existsSync(`${transcript}.gz`);
 }
 
 /** Remove every history index, and write of one, from the artifacts tree `directory`. */
@@ -596,7 +644,8 @@ export async function removeHistoryIndexes(directory: string): Promise<void> {
 		throw error;
 	}
 	for (const name of names) {
-		if (isHistoryIndexFile(path.basename(name))) await fs.promises.rm(path.join(directory, name), { force: true });
+		const file = path.join(directory, name);
+		if (isHistoryIndexPath(file)) await fs.promises.rm(file, { force: true });
 	}
 }
 
@@ -715,7 +764,7 @@ export class HistoryIndexWrite {
 /** Remove from `directory` the indexes of other versions, and writes of one that their writers left long ago. */
 async function removeLeftovers(directory: string): Promise<void> {
 	for (const name of await fs.promises.readdir(directory)) {
-		if (!isHistoryIndexFile(name) || name === INDEX_FILE) continue;
+		if (!INDEX_FILE_PATTERN.test(name) || name === INDEX_FILE) continue;
 		const file = path.join(directory, name);
 		if (TEMPORARY_PATTERN.test(name)) {
 			const stat = await fs.promises.stat(file).catch(() => undefined);
@@ -736,6 +785,8 @@ interface LinesRead {
 interface ChunkLine {
 	offset: number;
 	length: number;
+	/** Where the line starts in the chunk's bytes. */
+	at: number;
 	record: IndexRecord;
 	walked?: { entry: SessionEntry; fingerprint: string };
 }
@@ -777,7 +828,7 @@ function readLinesProven(fd: number, from: number, to: number, indexed: readonly
 					recordDigest(bytes, lineStart, end, record.cold) === record.digest
 				) {
 					skeletonParts(bytes, lineStart, end, record.cold, skeletons);
-					chunk.push({ offset, length: record.length, record });
+					chunk.push({ offset, length: record.length, at: lineStart, record });
 					lineStart = end + 1;
 					continue;
 				}
@@ -790,12 +841,13 @@ function readLinesProven(fd: number, from: number, to: number, indexed: readonly
 			chunk.push({
 				offset,
 				length: lineEnd - lineStart,
+				at: lineStart,
 				record: line.record,
 				walked: { entry: line.entry, fingerprint: fingerprintOf(line.text) },
 			});
 			lineStart = lineEnd + 1;
 		}
-		if (!takeChunk(chunk, Buffer.concat(skeletons), read)) return undefined;
+		if (!takeChunk(bytes, chunk, Buffer.concat(skeletons), read)) return undefined;
 		carry = Buffer.from(bytes.subarray(lineStart));
 	}
 	return carry.length === 0 ? read : undefined;
@@ -807,10 +859,11 @@ function isEntryObject(value: unknown): value is SessionEntry {
 }
 
 /**
- * Add the lines of a chunk to `read`, the proven ones with the skeletons `skeletons` holds for them, one per line in
- * order; false when those do not parse to as many objects, or an entry has no id (the migrations index those first).
+ * Add the lines of a chunk, read into `bytes`, to `read`: the proven ones with the skeletons `skeletons` holds for them,
+ * one per line in order; false when those do not parse to as many objects, or an entry has no id (the migrations index
+ * those first).
  */
-function takeChunk(chunk: readonly ChunkLine[], skeletons: Buffer, read: LinesRead): boolean {
+function takeChunk(bytes: Buffer, chunk: readonly ChunkLine[], skeletons: Buffer, read: LinesRead): boolean {
 	let parsed: unknown[] = [];
 	if (skeletons.length > 0) {
 		try {
@@ -832,12 +885,16 @@ function takeChunk(chunk: readonly ChunkLine[], skeletons: Buffer, read: LinesRe
 		}
 		if (typeof taken.entry.id !== "string" || taken.entry.id.length === 0) return false;
 		read.records.push(line.record);
+		const { cold, digest } = line.record;
 		read.lines.push({
 			entry: taken.entry,
 			offset: line.offset,
 			length: line.length,
-			cold: line.record.cold?.map(([key]) => key),
+			cold: cold?.map(([key]) => key),
 			fingerprint: taken.fingerprint,
+			digest,
+			seed: recordSeed(line.length, cold),
+			toolCallIds: coldToolCallIds(bytes, line.at, taken.entry, cold),
 		});
 	}
 	return next === parsed.length;
