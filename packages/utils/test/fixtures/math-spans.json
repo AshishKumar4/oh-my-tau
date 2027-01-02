@@ -244,5 +244,31 @@
 				"\\sigma\\!\\left(x\\right), \\gamma_k\\,\\Delta"
 			]
 		]
+	},
+	{
+		"source": "Open $HOME/${USER}/config",
+		"spans": []
+	},
+	{
+		"source": "$PWD:${HOME}",
+		"spans": []
+	},
+	{
+		"source": "$x${y}$",
+		"spans": [
+			[
+				"$",
+				"x"
+			]
+		]
+	},
+	{
+		"source": "$a+b${c}$",
+		"spans": [
+			[
+				"$",
+				"a+b"
+			]
+		]
 	}
 ]

@@ -349,11 +349,14 @@ pub(crate) struct Spans<'a> {
 	dollar: Option<(usize, usize, Option<usize>, usize)>,
 	/// For `$$`, `\(` and `\[`: the start of the body the last search ran from, and the closer it found.
 	searched: [Option<(usize, Option<usize>)>; 3],
+	/// Where the text's backticks stand, once asked for: whether a body holds one is looked up, not read again for each
+	/// opener that meets the same closer.
+	ticks: Option<Vec<usize>>,
 }
 
 impl<'a> Spans<'a> {
 	pub(crate) fn new(text: &'a str) -> Spans<'a> {
-		Spans { text, dollar: None, searched: [None; 3] }
+		Spans { text, dollar: None, searched: [None; 3], ticks: None }
 	}
 
 	/// The span whose mark opens at `at` and closes by `end`: its mark, its body, and where it ends. What holds nothing
@@ -376,7 +379,10 @@ impl<'a> Spans<'a> {
 	/// looks like TeX, as the web pages of omp read it.
 	pub(crate) fn at(&mut self, at: usize, end: usize) -> Option<(Formula, usize)> {
 		let (mark, body, stop) = self.span(at, end)?;
-		(!body.contains('`')).then(|| (Formula { tex: body.to_owned(), display: matches!(mark, Mark::Dollars | Mark::Bracket) }, stop))
+		let from = at + mark.opener().len();
+		let ticks = self.ticks.get_or_insert_with(|| self.text.match_indices('`').map(|(at, _)| at).collect());
+		let ticked = ticks.get(ticks.partition_point(|tick| *tick < from)).is_some_and(|tick| *tick < from + body.len());
+		(!ticked).then(|| (Formula { tex: body.to_owned(), display: matches!(mark, Mark::Dollars | Mark::Bracket) }, stop))
 	}
 
 	/// The `$` that closes the `$` at `open`, as money and a shell's variables do not: it is followed by something other
@@ -429,8 +435,8 @@ fn dollar_opens(text: &str, open: usize) -> bool {
 
 /// The `$` that closes a span opened at `open`, and where the scan stopped: at that `$`, or where it ruled a closer
 /// out. Pandoc's rules against money: no white after the opener or before the closer, no digit after the closer, one
-/// line; `\$` is a dollar. And against a shell's variables (`$HOME/$USER`, `$PATH:$HOME`): a `$` before a letter or `_`
-/// closes only after a letter, a digit or a closing bracket, as `$n$th` does.
+/// line; `\$` is a dollar. And against a shell's variables (`$HOME/$USER`, `$PATH:$HOME`, `$HOME/${USER}`): a `$`
+/// before a letter, `_` or `{` closes only after a letter, a digit or a closing bracket, as `$n$th` does.
 fn scan_dollar(text: &str, open: usize) -> (Option<usize>, usize) {
 	if !dollar_opens(text, open) {
 		return (None, open + 1);
@@ -446,7 +452,7 @@ fn scan_dollar(text: &str, open: usize) -> (Option<usize>, usize) {
 				if matches!(before, b' ' | b'\t') {
 					return (None, at);
 				}
-				let names = after.is_some_and(|after| after.is_ascii_alphabetic() || after == b'_');
+				let names = after.is_some_and(|after| after.is_ascii_alphabetic() || after == b'_' || after == b'{');
 				let ends = text[..at].chars().next_back().is_some_and(|before| before.is_alphanumeric() || matches!(before, ')' | ']' | '}'));
 				if !after.is_some_and(|after| after.is_ascii_digit()) && (!names || ends) {
 					let solid = !text[open + 1..at].trim().is_empty();
@@ -553,7 +559,7 @@ fn parse_inline(text: &str, style: &Style, runs: &mut Vec<Run>) {
 		if c == '['
 			&& let Some((label, url, length)) = link_at(rest) {
 				push(runs, std::mem::take(&mut plain), style.clone());
-				let opens = url.starts_with("http") || url.starts_with("mailto:");
+				let opens = is_web(&url);
 				let file = if opens { None } else { link_target(&url).map(|target| Named { target, is_link: true }) };
 				let inner = Style { link: opens.then_some(url), file: file.or_else(|| style.file.clone()), ..style.clone() };
 				parse_inline(label, &inner, runs);
@@ -659,6 +665,11 @@ fn closing(rest: &str, marker: &str) -> Option<usize> {
 		at += tail.chars().next().map_or(1, char::len_utf8);
 	}
 	None
+}
+
+/// Whether a link's destination is of the web or of mail, by its scheme (`http.rs` is a file).
+fn is_web(url: &str) -> bool {
+	["http://", "https://", "mailto:"].iter().any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
 }
 
 /// `[label](destination "title")` at the start of `text`, as CommonMark reads it: the label, the destination with its
@@ -941,6 +952,8 @@ mod tests {
 			" now"
 		]);
 		assert_eq!(shown(&inline("[Report](</tmp/My Report.pdf>), [a](src/a.rs \"the file\")")), vec!["Report=#/tmp/My Report.pdf", ", ", "a=#src/a.rs"]);
+		// A website by its scheme: `http.rs` is a file.
+		assert_eq!(shown(&inline("[source](http.rs) and [mail](MAILTO:a@b.org)")), vec!["source=#http.rs", " and ", "mail=@MAILTO:a@b.org"]);
 		assert_eq!(shown(&inline("[docs](https://x.org/a 'The docs') and [b](<https://x.org/b> (B))")), vec!["docs=@https://x.org/a", " and ", "b=@https://x.org/b"]);
 		assert_eq!(shown(&inline("[a \\] b](https://x.org/(c)) and [not](a link")), vec!["a ] b=@https://x.org/(c)", " and [not](a link"]);
 		// A formula in a link's words leads where they lead.
@@ -956,6 +969,7 @@ mod tests {
 	fn a_shell_a_fence_and_a_table_keep_their_dollars_and_bars() {
 		// A shell's variables and paths.
 		assert_eq!(shown(&inline("Open $HOME/$USER/config, or $PATH:$HOME and $OUT/result_$N.csv")), vec!["Open $HOME/$USER/config, or $PATH:$HOME and $OUT/result_$N.csv"]);
+		assert_eq!(shown(&inline("Open $HOME/${USER}/config")), vec!["Open $HOME/${USER}/config"]);
 		assert_eq!(shown(&inline("the $n$th and $x_i$s")), vec!["the ", "$n$=m[n]", "th and ", "$x_i$=m[x_i]", "s"]);
 		// A `$$` left open in a reply being written does not reach into a fence, where `$$` is a shell's own number.
 		assert_eq!(blocks("$$\nnot closed yet\n```sh\necho $$\n```"), vec![
@@ -965,11 +979,13 @@ mod tests {
 		// A bar in a formula is TeX; `\|` elsewhere is a bar in a cell.
 		let Table { rows, .. } = &blocks("| a | b | c |\n|---|---|---|\n| $P(A|B)$ | $\\|x\\|$ | a \\| b |")[0] else { unreachable!() };
 		assert_eq!(rows[1], vec!["$P(A|B)$", "$\\|x\\|$", "a | b"]);
-		// A line of prices is read once, not once for each of its dollars.
+		// A line of prices is read once, not once for each of its dollars, also where it ends in code whose dollar looks
+		// like a closer.
 		let prices = "$5,".repeat(100_000);
 		let start = std::time::Instant::now();
 		assert_eq!(shown(&inline(&prices)), vec![prices.clone()]);
 		assert_eq!(blocks(&format!("<br>{prices}")).len(), 1);
+		assert_eq!(shown(&inline(&format!("{prices} `a$b`"))), vec![format!("{prices} "), "a$b=c".to_owned()]);
 		assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
 	}
 

@@ -337,7 +337,7 @@ function dollarOpens(source: string, open: number): boolean {
 	return !(after === undefined || after === " " || after === "\t" || after === "\n" || after === "$");
 }
 
-/** What may end a formula right before a `$` that a letter or `_` follows: a letter, a digit, a closing bracket. */
+/** What may end a formula right before a `$` that a letter, `_` or `{` follows: a letter, a digit, a closing bracket. */
 const FORMULA_END = /[\p{L}\p{N})\]}]/u;
 
 /**
@@ -346,9 +346,9 @@ const FORMULA_END = /[\p{L}\p{N})\]}]/u;
  * anti-currency heuristics: the opener must not be followed by whitespace, the
  * closer must not be preceded by whitespace nor followed by a digit, `\$` is a
  * literal dollar, and the span may not cross a newline — so "$5 and $10" is
- * prose, not math. A shell's variables are prose as well: a `$` that a letter or
- * `_` follows closes only after a letter, a digit or a closing bracket, as in
- * `$n$th`, so "$HOME/$USER" and "$PATH:$HOME" are not math. The decision depends
+ * prose, not math. A shell's variables are prose as well: a `$` that a letter,
+ * `_` or `{` follows closes only after a letter, a digit or a closing bracket, as
+ * in `$n$th`, so "$HOME/$USER", "$PATH:$HOME" and "$HOME/${USER}" are not math. The decision depends
  * only on the characters around the `$`, whichever opener the scan came from, as
  * `MathSpans` needs. `crates/core/src/markdown.rs` follows the same rules, and
  * `test/fixtures/math-spans.json` holds the cases both run over.
@@ -367,7 +367,7 @@ function scanDollar(source: string, open: number): { close: number; stop: number
 		if (before === " " || before === "\t") return { close: -1, stop: at };
 		const next = source[at + 1];
 		if (next !== undefined && next >= "0" && next <= "9") continue; // currency: keep scanning
-		if (next !== undefined && /[A-Za-z_]/.test(next) && !FORMULA_END.test(before!)) continue; // a shell's variable
+		if (next !== undefined && /[A-Za-z_{]/.test(next) && !FORMULA_END.test(before!)) continue; // a shell's variable
 		return { close: source.slice(open + 1, at).trim().length > 0 ? at : -1, stop: at };
 	}
 	return { close: -1, stop: source.length };
