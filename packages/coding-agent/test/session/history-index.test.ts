@@ -1,6 +1,7 @@
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { holdsCheckpointState } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-history";
 import { historyIndexPath } from "@oh-my-pi/pi-coding-agent/session/history-index";
@@ -8,6 +9,7 @@ import { copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-
 import { packSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMsg, userMsg } from "../utilities";
 
@@ -597,4 +599,58 @@ it("leaves a user's own file named like an index where a copy or a pack finds it
 	const pack = path.join(root.path(), "session.tar");
 	await packSession(sessionFile, pack);
 	expect(fs.readFileSync(pack, "latin1")).toContain("a user's notes");
+});
+
+it("knows the tool calls of a reply left on disk as the parse does, not by how they are spelled", async () => {
+	await using root = await TempDir.create("@pi-history-index-calls-");
+	const { sessionFile, writer } = writeLongSession(root.path());
+	// Before the last compaction: a call whose arguments look like a call of their own, and a call spelled with an
+	// escape that has no result.
+	const calls = toolCallReply(100);
+	const lookalike: AssistantMessage = {
+		...calls,
+		content: [
+			...calls.content,
+			{ type: "toolCall", id: "call-100b", name: "task", arguments: { plan: [{ type: "toolCall", id: "ghost" }] } },
+		],
+	};
+	const escaped: AssistantMessage = {
+		...calls,
+		content: [...calls.content.slice(0, -1), { type: "toolCall", id: "escaped", name: "bash", arguments: {} }],
+	};
+	writer.branch(writer.getBranch().find(entry => entry.type === "compaction")!.id);
+	writer.appendMessage(userMsg("turn 100"));
+	writer.appendMessage(lookalike);
+	writer.appendMessage(toolResult(100));
+	writer.appendMessage({ ...toolResult(100), toolCallId: "call-100b" });
+	writer.appendMessage(escaped);
+	writer.appendMessage(toolResult(101));
+	writer.appendCompaction("summary of the calls", undefined, writer.appendMessage(userMsg("after the calls")), 3000);
+	writer.appendMessage(assistantMsg("the newest reply"));
+	await writer.close();
+	const text = fs.readFileSync(sessionFile, "utf8");
+	fs.writeFileSync(
+		sessionFile,
+		text.replace('{"type":"toolCall","id":"escaped"', '{"type":"tool\\u0043all","id":"escaped"'),
+	);
+
+	const storage = new MemorySessionStorage();
+	storage.writeTextSync("/memory/session.jsonl", fs.readFileSync(sessionFile, "utf8"));
+	const full = await SessionManager.open("/memory/session.jsonl", "/memory", storage);
+	const transcript = (manager: SessionManager) => JSON.stringify(manager.buildSessionContext({ transcript: true }));
+	const expected = transcript(full);
+	// The call spelled with an escape is one the transcript marks as dropped; the one in arguments is none.
+	expect(expected).toContain('"strippedToolCalls":1');
+	expect(expected.match(/"strippedToolCalls"/g)).toHaveLength(1);
+	await full.close();
+
+	const walked = await SessionManager.open(sessionFile);
+	expect(coldCount(walked)).toBeGreaterThan(100);
+	expect(transcript(walked)).toBe(expected);
+	await walked.writeHistoryIndex();
+	await walked.close();
+	const indexed = await SessionManager.open(sessionFile);
+	expect(coldCount(indexed)).toBeGreaterThan(100);
+	expect(transcript(indexed)).toBe(expected);
+	await indexed.close();
 });
