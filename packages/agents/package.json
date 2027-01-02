@@ -1,7 +1,8 @@
 {
   "type": "module",
+  "private": true,
   "name": "@oh-my-pi/agents",
-  "version": "19.4.5",
+  "version": "0.0.1",
   "description": "Other coding agents (Codex, Claude Code, pi, omp, ACP agents) as Omoi sessions",
   "homepage": "https://omp.sh",
   "author": {
@@ -39,9 +40,6 @@
       "import": "./src/*.ts"
     }
   },
-  "files": [
-    "src"
-  ],
   "engines": {
     "bun": ">=1.4.4"
   }
