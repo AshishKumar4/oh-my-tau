@@ -5,9 +5,11 @@ use gtk::prelude::*;
 use omoi_core::entry::Change;
 use omoi_core::highlight::{Ink, Language, Span, output_spans, spans};
 use omoi_core::markdown::{MarkdownBlock, blocks, inline};
+use omoi_core::math::drawing;
 use omoi_core::text::last_lines;
 use omoi_core::theme::Tint;
 
+use crate::formula::{self, Placed, Words};
 use crate::look::color;
 
 pub fn escape(text: &str) -> String {
@@ -65,10 +67,26 @@ pub fn output_markup(text: &str) -> String {
 /// (`files.find`).
 const FILE_LINK: &str = "omoi-file:";
 
-/// Emphasis, code and links of one line of Markdown.
+/// Emphasis, code and links of one line of Markdown; formulas as written, as code.
 pub fn inline_markup(text: &str) -> String {
-	let mut out = String::new();
+	inline_words(text, false).0
+}
+
+/// The markup of one line of Markdown, and where its formulas stand in its text with their drawings, where `draws`:
+/// each is there as written, to keep the room of its drawing (`formula::Words`). One the core cannot lay out, or all
+/// where it does not draw, shows as written, as code.
+fn inline_words(text: &str, draws: bool) -> (String, Vec<Placed>) {
+	let (mut out, mut formulas, mut length) = (String::new(), Vec::new(), 0);
 	for run in inline(text) {
+		let drawing = run.style.math.as_ref().filter(|_| draws).and_then(|formula| drawing(&formula.tex, false));
+		let at = length;
+		length += run.text.len();
+		if let Some(drawing) = drawing {
+			let (Ok(at), Ok(length)) = (u32::try_from(at), u32::try_from(run.text.len())) else { continue };
+			formulas.push(Placed { at, length, drawing });
+			out.push_str(&escape(&run.text));
+			continue;
+		}
 		let mut open = String::new();
 		let mut close = String::new();
 		let style = &run.style;
@@ -81,7 +99,7 @@ pub fn inline_markup(text: &str) -> String {
 			open.push_str(&format!("<a href=\"{}\">", escape(&format!("{FILE_LINK}{how}:{first}:{last}:{}", file.target.path))));
 			close.insert_str(0, "</a>");
 		}
-		if style.code {
+		if style.code || style.math.is_some() {
 			open.push_str(&format!("<span font_family=\"monospace\" size=\"92%\" foreground=\"{}\">", color(Tint::Green)));
 			close.insert_str(0, "</span>");
 		} else if style.strong || style.emphasis {
@@ -98,7 +116,13 @@ pub fn inline_markup(text: &str) -> String {
 		out.push_str(&escape(&run.text));
 		out.push_str(&close);
 	}
-	out
+	(out, formulas)
+}
+
+/// One line of Markdown as a label that wraps, can be selected and opens its links, with its formulas drawn in it.
+pub fn words(text: &str, classes: &[&str]) -> gtk::Widget {
+	let (markup, formulas) = inline_words(text, true);
+	Words::around(text_label(&markup, classes), formulas)
 }
 
 /// A label that wraps, can be selected, and opens its links.
@@ -149,11 +173,10 @@ pub fn view(text: &str, classes: &[&str]) -> gtk::Box {
 
 fn block_view(block: &MarkdownBlock, classes: &[&str]) -> gtk::Widget {
 	match block {
-		MarkdownBlock::Paragraph(text) => text_label(&inline_markup(text), classes).upcast(),
+		MarkdownBlock::Paragraph(text) => words(text, classes),
 		MarkdownBlock::Heading(level, text) => {
 			let class = format!("heading-{}", (*level).min(3));
-			let label = text_label(&inline_markup(text), &[class.as_str()]);
-			label.upcast()
+			words(text, &[class.as_str()])
 		}
 		MarkdownBlock::Item { depth, marker, text } => {
 			let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -166,12 +189,12 @@ fn block_view(block: &MarkdownBlock, classes: &[&str]) -> gtk::Widget {
 				mark.set_opacity(0.6);
 			}
 			row.append(&mark);
-			let text = text_label(&inline_markup(text), classes);
+			let text = words(text, classes);
 			text.set_valign(gtk::Align::BaselineFill);
 			row.append(&text);
 			row.upcast()
 		}
-		MarkdownBlock::Quote(text) => text_label(&inline_markup(text), &["quote"]).upcast(),
+		MarkdownBlock::Quote(text) => words(text, &["quote"]),
 		MarkdownBlock::Code { language, code, is_nested } => {
 			let block = code_block(language, code);
 			if *is_nested {
@@ -186,8 +209,11 @@ fn block_view(block: &MarkdownBlock, classes: &[&str]) -> gtk::Widget {
 			rule.set_margin_bottom(4);
 			rule.upcast()
 		}
-		// As written, as code, as a formula shows that is not drawn.
-		MarkdownBlock::Math { source, .. } => text_label(&format!("<tt>{}</tt>", escape(source)), &["formula-source"]).upcast(),
+		MarkdownBlock::Math { tex, source } => match drawing(tex, true) {
+			Some(drawing) => formula::block(source, drawing, classes),
+			// As written, as code, as a formula in a line shows that cannot be drawn.
+			None => text_label(&format!("<span font_family=\"monospace\" size=\"92%\" foreground=\"{}\">{}</span>", color(Tint::Green), escape(source)), classes).upcast(),
+		},
 	}
 }
 
@@ -261,11 +287,12 @@ fn table(rows: &[Vec<String>], trailing: &[usize]) -> gtk::Widget {
 				.selectable(true)
 				.build();
 			label.set_focus_on_click(false);
-			label.set_markup(&inline_markup(&cell.replace('\u{2028}', "\n")));
+			let (markup, formulas) = inline_words(&cell.replace('\u{2028}', "\n"), true);
+			label.set_markup(&markup);
 			if y == 0 {
 				label.add_css_class("head");
 			}
-			grid.attach(&label, x as i32, y as i32, 1, 1);
+			grid.attach(&Words::around(label, formulas), x as i32, y as i32, 1, 1);
 		}
 	}
 	// Cells wrap within the reading width; a table needs no scroll bar of its own.
