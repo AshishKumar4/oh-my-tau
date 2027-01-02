@@ -268,8 +268,9 @@ impl Echo {
 			self.gives_way = false;
 		}
 		if self.was_there && !typed.letters.is_empty() && place.is_proposing(&own) {
-			// Where letters go into a text it moves along, and a hint for an empty line is gone: all else writes over it.
-			let is_gone = (next.column..next.columns).all(|column| next.at(column) == " ");
+			// Where letters go into a text it moves along, and a hint for an empty line is gone with the first: all else writes
+			// over it, also over the last one of a text.
+			let is_gone = (next.column..next.columns).all(|column| next.at(column) == " ") && (place.column + 1..place.columns).any(|column| place.at(column) != " ");
 			self.writes_over |= !is_gone && !place.is_same_behind(&next);
 		}
 		if !typed.letters.is_empty() && place.is_proposing(&own) {
@@ -817,7 +818,7 @@ mod tests {
 		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
 		// Vim's `R`: each letter takes the place of one, also where it is the same, and a blank; what it takes back, it puts
 		// there again.
-		for (text, types) in [("ab\u{4f60}\u{597d}cdef", "xyz"), ("abcdefgh", "xyzw"), ("abcdefgh", "cdzw"), ("abcd efgh", "xyzq"), ("abcd", "xy\u{8}")] {
+		for (text, types) in [("abcdefgh", "xyzw"), ("abcdefgh", "cdzw"), ("abcd efgh", "xyzq"), ("abcd", "xy\u{8}"), ("abc", "xy\u{8}\u{8}")] {
 			let (mut echo, mut line, mut column) = (Echo::default(), cells(text), 2);
 			for (number, key) in types.chars().enumerate() {
 				let at = number as u64 * 400;
@@ -828,6 +829,18 @@ mod tests {
 				column += 1;
 				line.resize(line.len().max(column + 1), " ".into());
 			}
+		}
+	}
+
+	#[test]
+	fn wide_text_written_over_stays() {
+		// One letter of one column in the place of a character of two: all behind it moves by one.
+		let wide = |text: &str| text.chars().flat_map(|text| if text > '\u{2e80}' { vec![text.to_string(), String::new()] } else { vec![text.to_string()] }).collect::<Vec<_>>();
+		let mut echo = Echo::default();
+		for (number, text, types) in [(0, "ab\u{4f60}\u{597d}cdef", "x"), (1, "abx\u{597d}cdef", "y"), (2, "abxycdef", "z"), (3, "abxyzdef", "w")] {
+			echo.stepped(Seen { line: 0, column: 2 + number, is_visible: true, columns: 40, cells: &wide(text) }, Some(number as u64), number as u64 * 400);
+			echo.typed(number as u64 + 1, types, number as u64 * 400);
+			assert_eq!(echo.ahead(), None, "{text}");
 		}
 	}
 
