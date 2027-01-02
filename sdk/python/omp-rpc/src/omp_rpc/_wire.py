@@ -4637,7 +4637,7 @@ class WireClient:
         params["entryId"] = entry_id
         return required(expect_object(self._command("get_entry", params), "get_entry"), "entry", decode_json_object, "get_entry")
 
-    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None, tallies: bool | None = None) -> FollowSnapshot:
+    def follow(self, *, after: str | None = None, limit: int | None = None, early: bool | None = None, tallies: bool | None = None, math: bool | None = None) -> FollowSnapshot:
         """Open a live terminal session: where it stands, then `snapshot`, `entry`, `status`, `live` and `tool` frames in place of session events. After a reconnect, `after` names the last entry the client has."""
         params: dict[str, object] = {}
         if after is not None:
@@ -4648,6 +4648,8 @@ class WireClient:
             params["early"] = early
         if tallies is not None:
             params["tallies"] = tallies
+        if math is not None:
+            params["math"] = math
         return parse_follow_snapshot(self._command("follow", params), "follow")
 
     def get_tree(self) -> SessionTree:

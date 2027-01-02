@@ -75,6 +75,7 @@ fn shown(block: &MarkdownBlock) -> String {
 			format!("T|{}|{trailing:?}", rows.iter().map(|row| row.join("¦")).collect::<Vec<_>>().join("⏎"))
 		}
 		MarkdownBlock::Rule => "R".to_owned(),
+		MarkdownBlock::Math { tex, .. } => format!("M|{tex}"),
 	}
 }
 

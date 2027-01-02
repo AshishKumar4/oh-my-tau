@@ -144,7 +144,7 @@ export type RpcCommand =
 			to?: string;
 	  }
 	| { id?: string; type: "get_entry"; entryId: string }
-	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean; tallies?: boolean }
+	| { id?: string; type: "follow"; after?: string; limit?: number; early?: boolean; tallies?: boolean; math?: boolean }
 	| { id?: string; type: "get_tree" }
 	| { id?: string; type: "set_todos"; phases: TodoPhase[] }
 	| { id?: string; type: "set_host_tools"; tools: RpcHostToolDefinition[] }

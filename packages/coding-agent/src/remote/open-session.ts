@@ -7,6 +7,7 @@ import { assertPromptSession } from "../modes/rpc/rpc-prompt-session";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { MESH_ENDED_AGENTS, type MeshPeer, subagentTranscriptPath } from "../irc/mesh-protocol";
 import type { RpcFollowSnapshot, RpcFollowStatus } from "../modes/rpc/rpc-types";
+import { withPlainMath } from "./compact";
 import type { LinkListener, SessionLink, Told } from "./link";
 import { Transcript, type TranscriptPage } from "./transcript";
 
@@ -65,6 +66,29 @@ const pageAnswer = ({ entries, hasMore, leaf }: TranscriptPage) => ({ entries, h
 function entriesAfter(entries: Json[], after: string | undefined): { entries: Json[]; metAfter: boolean } {
 	const at = after === undefined ? -1 : entries.findIndex(entry => entry.id === after);
 	return at < 0 ? { entries, metAfter: false } : { entries: entries.slice(at + 1), metAfter: true };
+}
+
+/**
+ * `frame` with the entries it carries as an app that draws no formulas gets them: an entry, a page, a snapshot or the
+ * answer to a follow, a page or an entry. What is being written (`live`, a snapshot's `reply`) comes as it is.
+ */
+function plainFormulas(frame: object): object {
+	if (!isRecord(frame)) return frame;
+	const entries = (whole: unknown) =>
+		isRecord(whole) && Array.isArray(whole.entries) ? { ...whole, entries: whole.entries.map(withPlainMath) } : whole;
+	switch (frame.type) {
+		case "entry":
+			return { ...frame, entry: withPlainMath(frame.entry) };
+		case "snapshot":
+			return { ...frame, snapshot: entries(frame.snapshot) };
+		case "response": {
+			const { data } = frame;
+			if (!isRecord(data)) return frame;
+			return { ...frame, data: "entry" in data ? { ...data, entry: withPlainMath(data.entry) } : entries(data) };
+		}
+		default:
+			return frame;
+	}
 }
 
 /** Those that run, and the last that ended. */
@@ -126,6 +150,8 @@ export class OpenSession {
 	#agentsShown: ReadonlyMap<string, string> | undefined;
 	/** The phone followed with `tallies`: long stretches of steps come as what they add up to. */
 	#tallies = false;
+	/** The phone followed with `math`: it draws formulas, and gets them as written. Else as the terminal writes them. */
+	#math = false;
 	/** Frames leave in the order their causes came. */
 	#turn: Promise<void> = Promise.resolve();
 	#isClosed = false;
@@ -268,7 +294,8 @@ export class OpenSession {
 	}
 
 	#emit(frame: object): void {
-		const sent = this.#agentsShown ? this.#lighter(frame, this.#agentsShown) : frame;
+		const lighter = this.#agentsShown ? this.#lighter(frame, this.#agentsShown) : frame;
+		const sent = lighter && !this.#math ? plainFormulas(lighter) : lighter;
 		if (sent && !this.#isClosed) this.#send(JSON.stringify(sent));
 	}
 
@@ -416,6 +443,7 @@ export class OpenSession {
 		const isEarly = frame.early === true;
 		this.#agentsShown = isEarly ? new Map() : undefined;
 		this.#tallies = frame.tallies === true;
+		this.#math = frame.math === true;
 		const link = this.#listen();
 		if (link?.isLive) return this.#followLink(frame, after, told ?? link.told());
 		if (link?.isConnected) {

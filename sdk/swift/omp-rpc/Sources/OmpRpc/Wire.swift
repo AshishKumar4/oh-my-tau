@@ -9436,12 +9436,15 @@ extension Wire {
 			public var early: Bool?
 			/// As of `get_history_page`, for the page and every later one of this follow.
 			public var tallies: Bool?
+			/// Through `omp remote`: the client draws formulas. Texts and thoughts keep their TeX as written, in this follow and in every answer of this session to the client; without it they come as the terminal writes them, in Unicode.
+			public var math: Bool?
 
-			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil, tallies: Bool? = nil) {
+			public init(after: String? = nil, limit: Int? = nil, early: Bool? = nil, tallies: Bool? = nil, math: Bool? = nil) {
 				self.after = after
 				self.limit = limit
 				self.early = early
 				self.tallies = tallies
+				self.math = math
 			}
 
 			public func encode(to encoder: any Encoder) throws {
@@ -9451,6 +9454,7 @@ extension Wire {
 				try object.encodeIfPresent(limit, forKey: "limit")
 				try object.encodeIfPresent(early, forKey: "early")
 				try object.encodeIfPresent(tallies, forKey: "tallies")
+				try object.encodeIfPresent(math, forKey: "math")
 			}
 		}
 

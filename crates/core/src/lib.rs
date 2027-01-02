@@ -16,6 +16,7 @@ pub mod keys;
 pub mod layout;
 pub mod list;
 pub mod markdown;
+pub mod math;
 pub mod note;
 pub mod question;
 pub mod reach;

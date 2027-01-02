@@ -6265,6 +6265,9 @@ pub struct FollowParams {
 	/// As of `get_history_page`, for the page and every later one of this follow.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tallies: Option<bool>,
+	/// Through `omp remote`: the client draws formulas. Texts and thoughts keep their TeX as written, in this follow and in every answer of this session to the client; without it they come as the terminal writes them, in Unicode.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub math: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7868,6 +7871,9 @@ pub struct FollowCommand {
 	/// As of `get_history_page`, for the page and every later one of this follow.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub tallies: Option<bool>,
+	/// Through `omp remote`: the client draws formulas. Texts and thoughts keep their TeX as written, in this follow and in every answer of this session to the client; without it they come as the terminal writes them, in Unicode.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub math: Option<bool>,
 }
 
 impl Command for FollowCommand {

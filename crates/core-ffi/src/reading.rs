@@ -14,6 +14,8 @@ pub enum TextBlock {
 	/// The first row is the head; `trailing` are the columns set to the right.
 	Table { rows: Vec<Vec<String>>, trailing: Vec<u32> },
 	Rule,
+	/// A formula on lines of its own: its TeX, and all of it as written, which is what is copied of it.
+	Math { tex: String, source: String },
 }
 
 fn small(count: usize) -> u32 {
@@ -30,6 +32,7 @@ impl From<MarkdownBlock> for TextBlock {
 			MarkdownBlock::Quote(text) => Self::Quote { text },
 			MarkdownBlock::Table { rows, trailing } => Self::Table { rows, trailing: trailing.into_iter().map(small).collect() },
 			MarkdownBlock::Rule => Self::Rule,
+			MarkdownBlock::Math { tex, source } => Self::Math { tex, source },
 		}
 	}
 }
@@ -38,6 +41,51 @@ impl From<MarkdownBlock> for TextBlock {
 #[uniffi::export]
 pub fn text_blocks(text: String) -> Vec<TextBlock> {
 	markdown::blocks(&text).into_iter().map(TextBlock::from).collect()
+}
+
+/// A run of a line of Markdown, set as one.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InlineRun {
+	/// What is shown; of a formula, all of it as written, marks and all.
+	pub text: String,
+	pub strong: bool,
+	pub emphasis: bool,
+	pub code: bool,
+	pub strike: bool,
+	/// Where it leads: a web or mail address.
+	pub link: Option<String>,
+	/// The file it names on the computer: for sure where a link names it, else code written as a file's name, which
+	/// may name none.
+	pub file: Option<crate::files::FileTarget>,
+	pub file_is_link: bool,
+	/// A formula's TeX, as written between its marks.
+	pub tex: Option<String>,
+	/// A formula written to stand on a line of its own, which stands in a line here: in a list, a quote or a table.
+	pub is_display: bool,
+}
+
+/// The runs of one line of Markdown, as every app sets them: emphasis, code, links, addresses written as they are,
+/// and formulas, which keep what is written between their marks.
+#[uniffi::export]
+pub fn inline_runs(text: String) -> Vec<InlineRun> {
+	markdown::inline(&text)
+		.into_iter()
+		.map(|run| {
+			let style = run.style;
+			InlineRun {
+				text: run.text,
+				strong: style.strong,
+				emphasis: style.emphasis,
+				code: style.code,
+				strike: style.strike,
+				link: style.link,
+				file_is_link: style.file.as_ref().is_some_and(|file| file.is_link),
+				file: style.file.map(|file| file.target.into()),
+				is_display: style.math.as_ref().is_some_and(|formula| formula.display),
+				tex: style.math.map(|formula| formula.tex),
+			}
+		})
+		.collect()
 }
 
 /// A color of code, commands and their output.
