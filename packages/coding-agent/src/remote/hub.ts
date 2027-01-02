@@ -100,6 +100,7 @@ const FEATURES: readonly string[] = [
 	"agents",
 	"files",
 	"pins",
+	"pictures",
 ];
 
 /** More folders than these are not looked through on a small screen: typing on narrows them. */
@@ -296,6 +297,7 @@ export class HubClient {
 		this.#files = new Files({
 			send: (frame, sent) => (sent ? this.step(frame, sent) : this.send(frame)),
 			flowing: () => this.#flowing,
+			entry: async (pid, id) => (await this.#open.get(pid)?.whole(id)) || undefined,
 		});
 		this.#stream = new InputStream<PaneView>(
 			pane => hub.workspace.port(pane),

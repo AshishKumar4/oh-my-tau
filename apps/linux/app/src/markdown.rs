@@ -203,6 +203,11 @@ fn block_view(block: &MarkdownBlock, classes: &[&str]) -> gtk::Widget {
 			block.upcast()
 		}
 		MarkdownBlock::Table { rows, trailing } => table(rows, trailing).upcast(),
+		// A link to it, until this app shows pictures too.
+		MarkdownBlock::Picture { path, text } => {
+			let words = if text.is_empty() { path } else { text };
+			text_label(&format!("<a href=\"{}\">{}</a>", escape(&format!("{FILE_LINK}open:0:0:{path}")), escape(words)), classes).upcast()
+		}
 		MarkdownBlock::Rule => {
 			let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
 			rule.set_margin_top(4);

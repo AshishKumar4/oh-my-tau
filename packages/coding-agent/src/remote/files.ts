@@ -10,6 +10,8 @@
  *                                              as {t:"read", id, at, data, end?}, base64, in order; `have` is the
  *                                              {size, mtime} a client keeps, and `same` says they still hold: no bytes
  *                                              follow. A folder is answered {t:"read", id, path, kind:"folder", end}.
+ *   client {id, op:"read", most, path, base? | pid, entry, index}   a picture, in a file or of an entry, as WebP with
+ *                                              its longer side at most `most` pixels, answered as a file is
  *   client {id, op:"stop", read}               gives up the list or read of that id
  *   client {id, op:"stat", paths, base?}       {files: [{path, kind, size, mtime} | null]}, null where nothing is
  *   client {id, op:"watch", path, base?}       {path, kind, size, mtime}; then {t:"changed", path, kind?, size?,
@@ -27,6 +29,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { expandTilde, isEacces, isEnoent, isEnotdir, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { PIECE } from "./outbox";
+import { drawPicture, pictureAt, pictureIn } from "./picture";
 
 type Json = Record<string, unknown>;
 
@@ -59,6 +62,8 @@ export interface FilesLink {
 	send(frame: Json, sent?: () => void): void;
 	/** Whether the transport takes more now. */
 	flowing(): boolean;
+	/** A whole entry of a session the client has open, whose pictures it reads. */
+	entry(pid: number, id: string): Promise<Json | undefined>;
 }
 
 function factsOf(stat: Stats): Facts {
@@ -190,7 +195,9 @@ export class Files {
 				void this.#job(request, (id, signal) => this.#list(id, request, signal));
 				return true;
 			case "read":
-				void this.#job(request, (id, signal) => this.#read(id, request, signal));
+				void this.#job(request, (id, signal) =>
+					request.most === undefined ? this.#read(id, request, signal) : this.#picture(id, request, signal),
+				);
 				return true;
 			case "stop":
 				this.#jobs.get(String(request.read))?.abort();
@@ -327,6 +334,24 @@ export class Files {
 			}
 		} finally {
 			await handle.close();
+		}
+	}
+
+	/** A picture as small as the client shows it, of an entry or in a file, as the bytes of a file of its own. */
+	async #picture(id: unknown, request: Json, signal: AbortSignal): Promise<void> {
+		const found = async () => {
+			signal.throwIfAborted();
+			if (request.entry === undefined) return pictureAt(await resolvePath(request.path, request.base));
+			const entry = await this.#link.entry(Number(request.pid), String(request.entry));
+			if (!entry) throw new Error("This entry cannot be read now");
+			return pictureIn(entry, Number(request.index) || 0);
+		};
+		const bytes = Buffer.from((await drawPicture(found, Number(request.most) || 0)).buffer);
+		await this.#piece({ t: "read", id, path: "picture.webp", kind: "file", size: bytes.length, mtime: 0 }, signal);
+		for (let at = 0; at < bytes.length; at += PIECE_BYTES) {
+			const data = bytes.toString("base64", at, Math.min(at + PIECE_BYTES, bytes.length));
+			const end = at + PIECE_BYTES >= bytes.length;
+			await this.#piece({ t: "read", id, at, data, ...(end ? { end } : {}) }, signal);
 		}
 	}
 

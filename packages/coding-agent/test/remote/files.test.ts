@@ -216,6 +216,7 @@ describe("the files of a computer", () => {
 				if (went) next = went;
 			},
 			flowing: () => true,
+			entry: async () => undefined,
 		});
 		const readWhile = async (id: string, change: () => void): Promise<Frame[]> => {
 			const own = () => sent.filter(frame => frame.id === id);
@@ -275,6 +276,7 @@ describe("the files of a computer", () => {
 					went?.();
 				},
 				flowing: () => true,
+				entry: async () => undefined,
 			});
 		const [away, left, stays] = [client(), client(), client()];
 		away.receive({ id: "w1", op: "watch", path: file });
