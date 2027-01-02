@@ -192,6 +192,8 @@ pub struct Echo {
 	gives_way: bool,
 	/// Something stood at the cursor before a letter was typed there: it is no word proposed for one.
 	was_there: bool,
+	/// The letters are written over that one by one, as Vim's `R` does: what the key that takes back does there is not plain.
+	writes_over: bool,
 	/// From a letter's key to the picture complete with it, the shortest of late.
 	round_trip: Option<u64>,
 }
@@ -265,6 +267,9 @@ impl Echo {
 		if is_changed {
 			self.gives_way = false;
 		}
+		if self.was_there && !typed.letters.is_empty() && place.is_proposing(&own) {
+			self.writes_over |= (next.column..next.columns).all(|column| next.at(column) == place.at(column));
+		}
 		if !typed.letters.is_empty() && place.is_proposing(&own) {
 			// It gave way, or was proposed for these letters and goes on with them. Where the rest is left as it was, each is
 			// written over one of a text, as Vim's `R` does.
@@ -282,7 +287,7 @@ impl Echo {
 		}
 		// Only what stands there counts, not what was taken back: a program that hides letters shows nothing of either. A
 		// mark or a blank can stand for any letter of a password.
-		for letter in typed.letters.into_iter().filter(|letter| letter.is_alphanumeric()) {
+		for letter in typed.letters.into_iter().filter(|letter| letter.is_alphanumeric() && !self.writes_over) {
 			self.is_trusted |= self.proof.is_some_and(|other| other != letter);
 			self.proof.get_or_insert(letter);
 		}
@@ -334,6 +339,7 @@ impl Echo {
 				None => (letters > 0).then(|| place.column - letters..place.column),
 			}
 		});
+		self.writes_over = false;
 		self.was_there = place.as_ref().is_some_and(|place| place.is_proposing(&self.own.clone().unwrap_or(place.column..place.column)));
 		self.place = place;
 	}
@@ -807,15 +813,18 @@ mod tests {
 	#[test]
 	fn text_written_over_letter_by_letter_stays() {
 		let cells = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
-		// Vim's `R`: each letter takes the place of one, also where it is the same.
-		for types in ["xyzw", "cdzw"] {
-			let mut echo = Echo::default();
-			let mut text = cells("abcdefgh");
-			for (number, letter) in types.chars().enumerate() {
-				echo.stepped(Seen { line: 0, column: 2 + number, is_visible: true, columns: 40, cells: &text }, Some(number as u64), number as u64 * 400);
-				echo.typed(number as u64 + 1, &letter.to_string(), number as u64 * 400);
-				assert_eq!(echo.ahead(), None, "{text:?}");
-				text[2 + number] = letter.to_string();
+		// Vim's `R`: each letter takes the place of one, also where it is the same, and a blank; what it takes back, it puts
+		// there again.
+		for (text, types) in [("abcdefgh", "xyzw"), ("abcdefgh", "cdzw"), ("abcd efgh", "xyzq"), ("abcd", "xy\u{8}")] {
+			let (mut echo, mut line, mut column) = (Echo::default(), cells(text), 2);
+			for (number, key) in types.chars().enumerate() {
+				let at = number as u64 * 400;
+				echo.stepped(Seen { line: 0, column, is_visible: true, columns: 40, cells: &line }, Some(number as u64), at);
+				if key == '\u{8}' { echo.erased(number as u64 + 1, at) } else { echo.typed(number as u64 + 1, &key.to_string(), at) }
+				assert_eq!(echo.ahead(), None, "{line:?}");
+				line[column] = key.to_string();
+				column += 1;
+				line.resize(line.len().max(column + 1), " ".into());
 			}
 		}
 	}
