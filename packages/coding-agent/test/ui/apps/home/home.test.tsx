@@ -30,6 +30,8 @@ import { paintAppRows, paintStyledRows } from "../harness";
 
 const env = staticEnvironment(loadThemeSync("dark"));
 
+/** In the list by their number: the time of each is its own, and no clock that ticks between two changes their order. */
+const STARTED = Date.now();
 function session(pid: number, name: string, status: HubSession["status"], more: Partial<HubSession> = {}): HubSession {
 	return {
 		pid,
@@ -40,7 +42,7 @@ function session(pid: number, name: string, status: HubSession["status"], more: 
 		cwd: `/work/${name}`,
 		tty: `/dev/pts/${pid}`,
 		status,
-		since: Date.now(),
+		since: STARTED - pid,
 		runningAgents: 0,
 		controllable: true,
 		...more,
