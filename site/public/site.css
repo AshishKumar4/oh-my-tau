@@ -83,6 +83,9 @@ footer { display:flex; flex-wrap:wrap; gap:6px 28px; width:min(100% - 48px,1320p
 .part { position:relative; flex:1 1 0; min-width:0; display:flex; flex-direction:column; transition:flex-grow .5s cubic-bezier(.3,.8,.2,1) }
 .part + .part { border-left:1px solid var(--a-line) } .part .cap { display:none; align-items:center; gap:.6em; padding:.42em .8em; background:var(--a-side); color:var(--a-quiet); font-size:.95em } .part .cap .tile { font-size:.75em } .part .cap .i { margin-left:auto }
 .parts.many .cap { display:flex }
+.link { text-decoration:underline; text-underline-offset:.2em } .path { padding:.5em .9em; color:var(--a-quiet); font-size:.9em; border-bottom:1px solid var(--a-line) } .path b { color:var(--a-ink) }
+.desk-of { flex:1; min-height:0; overflow:hidden; padding:1em 1.1em 0; background:color-mix(in srgb,var(--a-ink) 9%,var(--a-chat)) } .paper { padding:2em 2em 2.4em; margin-bottom:.9em; background:#fff; color:#222; font-size:.86em; line-height:1.5 } .paper b { font-size:1.35em } .paper p { margin:.7em 0 } .paper table { border-collapse:collapse } .paper td { padding:.15em 1.6em .15em 0 }
+.folder { padding:.5em; } .folder div { display:flex; align-items:center; gap:.6em; padding:.38em .7em; border-radius:.5em } .folder em { margin-left:auto; font-style:normal; color:var(--a-quiet) } .folder .dir .i { color:var(--a-accent) } .folder .on { background:color-mix(in srgb,var(--a-accent) 22%,transparent) }
 .stack { flex:1 1 0; min-width:0; display:flex; flex-direction:column; border-left:1px solid var(--a-line) } .stack .part { border:0 } .stack .part + .part { border-top:1px solid var(--a-line) }
 .zone { position:absolute; inset:.6em; left:auto; width:46%; border-radius:.8em; border:.16em dashed var(--a-accent); background:color-mix(in srgb,var(--a-accent) 14%,transparent); opacity:0; transition:opacity .25s,inset .25s,width .25s } .zone.show { opacity:1 }
 

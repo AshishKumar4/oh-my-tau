@@ -467,6 +467,33 @@ const TOUR = [
 		}
 		await clock.wait(900);
 	}],
+	["Files", "A file the agent names opens beside the conversation: a PDF, code, a table or a picture. The folder it is in is one click further.", async (clock, mac) => {
+		mac.reset();
+		earlier(mac.chat);
+		mac.pills({ edits: false });
+		await clock.wait(500);
+		await mac.send(clock, "Write the numbers up as a PDF.");
+		const step = mac.chat.step("file", "Writing timings.pdf");
+		await clock.wait(1100);
+		step.done("", "Wrote timings.pdf");
+		const { element: said } = mac.chat.said("Done: `timings.pdf` has every suite, before and after.");
+		const name = $("code", said);
+		name.classList.add("link");
+		await clock.wait(900);
+		await mac.click(clock, name);
+		mac.parts.classList.add("many");
+		const head = (file, icons) => `<div class="cap"><span class="tile" style="--hue:${HUES.red}">${file[0].toUpperCase()}</span><b>${file}</b>${icon("x")}</div><div class="path"><span>~/media/</span><b>${icons}</b></div>`;
+		const part = make(`<div class="part"></div>`);
+		mac.parts.append(part);
+		const suites = [["Suite", "Before", "After"], ["media", "9:02", "1:51"], ["upload", "4:00", "0:50"], ["leak", "0:40", "0:40"]];
+		const show = html => ((part.innerHTML = html), part.lastElementChild.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: still ? 0 : 260 }));
+		show(`${head("timings.pdf", "timings.pdf")}<div class="desk-of"><div class="paper"><b>Faster media tests</b><p>Every test file started its own worker pool.<br>One shared pool does the same work.</p><table>${suites.map(row => `<tr>${row.map(cell => `<td>${cell}</td>`).join("")}</tr>`).join("")}</table></div><div class="paper"><b>What is left</b><p>The upload suite still starts a browser for each file.</p></div></div>`);
+		await clock.wait(3000);
+		await mac.click(clock, $(".path span", part));
+		const files = [["docs", ""], ["packages", ""], ["pool.ts", "702 bytes"], ["README.md", "3.9 KB"], ["timings.csv", "96 bytes"], ["timings.pdf", "18 KB"]];
+		show(`${head("media", "")}<div class="folder">${files.map(([file, size]) => `<div class="${size ? "" : "dir"} ${file === "timings.pdf" ? "on" : ""}">${icon(size ? "file" : "folder")}<span>${file}</span><em>${size}</em></div>`).join("")}</div>`);
+		await clock.wait(3200);
+	}],
 	["Agents", "What the subagents do, the to-dos and what the session has cost so far, beside the conversation.", async (clock, mac) => {
 		mac.reset();
 		earlier(mac.chat);
