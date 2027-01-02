@@ -356,7 +356,7 @@ export function materializeEntry(entry: SessionEntry): SessionEntry {
 }
 
 /** JSON's whitespace: a record may carry it around its value, as a line ending in CRLF does. */
-function isJsonSpace(byte: number): boolean {
+export function isJsonSpace(byte: number | undefined): boolean {
 	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
 }
 
@@ -442,13 +442,14 @@ class LinePairing {
 		for (let index = this.#next; index < limit; index++) {
 			const entry = entries[index]!;
 			if (line.indexOf(`"id":"${entry.id}"`) === -1) continue;
-			this.#positions.set(entry, {
-				file: this.file,
-				offset,
-				length: line.length,
-				digest: lineDigest(line, 0),
-				seed: 0,
-			});
+			// The record without the whitespace that may end its line (a CRLF), as a rewrite writes it; hashed as the
+			// entry's cold line is, so a rewrite that copied that line is recognised as it.
+			let length = line.length;
+			while (length > 0 && isJsonSpace(line[length - 1])) length--;
+			const fields = coldFieldsOf(entry);
+			const seed = (fields && coldRefs.get(fields.holder)?.seed) ?? 0;
+			const digest = lineDigest(line.subarray(0, length), seed);
+			this.#positions.set(entry, { file: this.file, offset, length, digest, seed });
 			this.#next = index + 1;
 			this.#paired = true;
 			// A whole record opens and closes the line. One split over lines cannot pass this and the rule below: a
@@ -545,13 +546,17 @@ export class ColdHistory {
 
 	/**
 	 * Leave the payload of every warm entry `isHot` rejects on disk, and re-point cold entries still reading a
-	 * previous file. Entries a read warmed go cold again. Entries without a complete line in the file (still
-	 * buffered, or never written) stay warm, and so does everything while the file holds a record split over lines
-	 * (see {@link SourceFile.wholeRecords}). `isHot` only ever sees warm entries, so it may read any field.
+	 * previous file. Entries a read warmed go cold again at the line they were read from. One rule decides, however an
+	 * entry came to its line: it goes cold only while what a rewrite would write for it now (`lineOf`) is that line,
+	 * byte for byte by its digest, and reading the line back gives the entry as it is. Anything else stays warm, and
+	 * the pairing is dropped. Entries without a complete line in the file (still buffered, or never written) stay
+	 * warm, and so does everything while the file holds a record split over lines (see {@link SourceFile.wholeRecords}).
+	 * `isHot` only ever sees warm entries, so it may read any field.
 	 */
 	cool(
 		entries: readonly SessionEntry[],
 		isHot: (entry: SessionEntry) => boolean,
+		lineOf: (entry: SessionEntry) => string,
 		onCooled?: (entry: SessionEntry) => void,
 		/** Put back on disk what a read warmed, at the line it was read from. */
 		recoolWarmed = false,
@@ -563,47 +568,61 @@ export class ColdHistory {
 			if (!fields) continue;
 			const { holder } = fields;
 			const current = coldRefs.get(holder);
-			if (!current && isHot(entry)) continue;
-			let position = this.#pairing.position(entry);
-			let warmed = position ? undefined : warmedLines.get(holder);
-			if (warmed && !recoolWarmed && !warmed.loaded) warmed = undefined;
-			const loaded = warmed?.loaded;
-			if (warmed && warmed.file.deref() === this.#pairing.file) {
-				const { offset, length, digest, seed } = warmed;
-				const line = { file: this.#pairing.file, offset, length, digest, seed };
-				// Edited since the read warmed it, the entry is no longer its line: it stays warm, as any other does.
-				if (this.#holdsLine(entry, holder, fields.keys, line)) position = line;
-				else warmedLines.delete(holder);
-			}
-			if (!position) continue;
-			this.#pairing.forget(entry);
-			warmedLines.delete(holder);
 			if (current) {
-				// The new line was written from the entry as it is now.
-				Object.assign(current, position, { warm: skeletonFingerprint(entry, holder, current.keys) });
+				// A rewrite copied the cold line as it stood: the same bytes, now in the file published since.
+				const position = this.#pairing.position(entry);
+				if (!position) continue;
+				this.#pairing.forget(entry);
+				if (position.length === current.length && position.digest === current.digest)
+					Object.assign(current, { file: position.file, offset: position.offset });
 				continue;
 			}
+			if (isHot(entry)) continue;
+			let line = this.#pairing.position(entry);
+			let loaded = false;
+			if (!line) {
+				const warmed = warmedLines.get(holder);
+				if (!warmed || (!recoolWarmed && !warmed.loaded) || warmed.file.deref() !== this.#pairing.file) continue;
+				const { offset, length, digest, seed } = warmed;
+				line = { file: this.#pairing.file, offset, length, digest, seed };
+				loaded = warmed.loaded;
+			}
+			this.#pairing.forget(entry);
+			warmedLines.delete(holder);
+			if (!this.#isItsLine(entry, line, lineOf)) continue;
 			const keys = fields.keys.filter(key => Object.hasOwn(holder, key) && Reflect.get(holder, key) !== undefined);
 			if (keys.length === 0) continue;
 			const warm = skeletonFingerprint(entry, holder, keys);
 			if (entry.type === "message" && entry.message.role === "assistant")
 				keptToolCallIds.set(holder, toolCallIdsIn(entry.message.content));
-			coldRefs.set(holder, { ...position, id: entry.id, keys, blobs: this.#blobs, warm, loaded });
+			coldRefs.set(holder, { ...line, id: entry.id, keys, blobs: this.#blobs, warm, loaded });
 			// Redefining a key in place keeps its enumeration order, so serialization stays byte-for-byte the same.
 			for (const key of keys) Object.defineProperty(holder, key, accessorFor(key));
 			onCooled?.(entry);
 		}
 	}
-	/** Whether `holder`'s payload `keys` are still what `line` holds for `entry`. */
-	#holdsLine(entry: SessionEntry, holder: object, keys: readonly string[], line: LineRef): boolean {
-		let parsed: SessionEntry;
+
+	/**
+	 * Whether `entry` is `line`: what a rewrite would write for it now (`lineOf`) has the line's digest, so the file is
+	 * the same whether it stays warm or not, and the line reads back as the entry is, so nothing of it changes in
+	 * memory either.
+	 */
+	#isItsLine(entry: SessionEntry, line: LineRef, lineOf: (entry: SessionEntry) => string): boolean {
+		let written: Buffer;
 		try {
-			parsed = readEntry({ ...line, id: entry.id, keys, blobs: this.#blobs, warm: "" });
+			written = Buffer.from(lineOf(entry), "utf8");
 		} catch {
-			// The line is not what was read from it: the entry stays warm.
+			// An entry that cannot be written now is no line's: it stays warm, and the rewrite that meets it says why.
 			return false;
 		}
-		const source = parsed.type === "message" ? parsed.message : parsed;
-		return keys.every(key => Bun.deepEquals(Reflect.get(source, key), Reflect.get(holder, key), true));
+		if (written.length !== line.length || lineDigest(written, line.seed) !== line.digest) return false;
+		let read: SessionEntry;
+		try {
+			read = readEntry({ ...line, id: entry.id, keys: [], blobs: this.#blobs, warm: "" });
+		} catch {
+			// The file no longer holds the line as it was written (another writer changed it): the entry stays warm.
+			return false;
+		}
+		return stringifyJson(read) === stringifyJson(entry);
 	}
 }

@@ -19,7 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEexist, isEisdir, isEnoent, isEnotdir, logger } from "@oh-my-pi/pi-utils";
 import { holdsCheckpointState } from "./checkpoint-entries";
-import { coldKeysFor, fingerprintOf, lineDigest, type SkeletonEntry } from "./cold-history";
+import { coldKeysFor, fingerprintOf, isJsonSpace, lineDigest, type SkeletonEntry } from "./cold-history";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import { CURRENT_SESSION_VERSION, type SessionEntry, type SessionHeader } from "./session-entries";
 import { applyTitleSlot } from "./session-loader";
@@ -53,9 +53,9 @@ const COLD_LOAD_MIN_BYTES = 8 * 1024 * 1024;
 const INDEX_REFRESH_BYTES = 4 * 1024 * 1024;
 /**
  * The format of the index; a reader of another one leaves it to its own writer. 2: records without text, each
- * proven by the line it describes.
+ * proven by the line it describes. 3: the ids of a reply's tool calls kept on disk, in its record.
  */
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 const INDEX_FILE = `history.v${INDEX_VERSION}.idx`;
 /** An index, of any version, and a write of one in progress: `history.v2.idx`, `history.v2.idx.<writer>.tmp`. */
 const INDEX_FILE_PATTERN = /^history\.v\d+\.idx(?:\..+\.tmp)?$/;
@@ -79,6 +79,11 @@ interface IndexRecord {
 	digest: string;
 	/** Undefined for a line read whole. */
 	cold: ColdCuts | undefined;
+	/**
+	 * Of an assistant reply whose content stays on disk, the ids of the tool calls among its content blocks, or `"?"`
+	 * where their spelling leaves only a parse to tell; undefined for any other line.
+	 */
+	calls: string[] | "?" | undefined;
 }
 
 /** A line read as its skeleton, and the record of it an index keeps. */
@@ -168,12 +173,8 @@ class Members {
 	}
 }
 
-function isSpace(byte: number | undefined): boolean {
-	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
-}
-
 function skipSpace(source: Buffer, at: number, end: number): number {
-	while (at < end && isSpace(source[at])) at++;
+	while (at < end && isJsonSpace(source[at])) at++;
 	return at;
 }
 
@@ -199,7 +200,7 @@ function valueEnd(source: Buffer, at: number, end: number): number {
 	if (first !== OPEN_BRACE && first !== OPEN_BRACKET) {
 		while (at < end) {
 			const byte = source[at];
-			if (byte === COMMA || byte === CLOSE_BRACE || byte === CLOSE_BRACKET || isSpace(byte)) break;
+			if (byte === COMMA || byte === CLOSE_BRACE || byte === CLOSE_BRACKET || isJsonSpace(byte)) break;
 			at++;
 		}
 		return at;
@@ -410,7 +411,13 @@ function wholeLine(source: Buffer, start: number, end: number, offset: number): 
 	const type: string | undefined = entry?.type;
 	if (!entry || type === "session" || type === "title") return undefined;
 	return {
-		record: { offset, length: end - start, digest: recordDigest(source, start, end, undefined), cold: undefined },
+		record: {
+			offset,
+			length: end - start,
+			digest: recordDigest(source, start, end, undefined, undefined),
+			cold: undefined,
+			calls: undefined,
+		},
 		text,
 		entry,
 	};
@@ -461,8 +468,10 @@ function walkLine(source: Buffer, start: number, end: number, offset: number): R
 	const text = skeletonText(source, start, end, cold);
 	const entry = parseEntry(text);
 	if (!entry) return undefined;
+	const content = role === "assistant" ? cuts.find(cut => cut.key === "content") : undefined;
+	const calls = content && contentCalls(source, content.start, content.end);
 	return {
-		record: { offset, length: end - start, digest: recordDigest(source, start, end, cold), cold },
+		record: { offset, length: end - start, digest: recordDigest(source, start, end, cold, calls), cold, calls },
 		text,
 		entry,
 	};
@@ -480,61 +489,63 @@ function skeletonText(source: Buffer, start: number, end: number, cold: ColdCuts
 	return parts.join("");
 }
 
-/** The seed of a record's digest: FNV-1a over its numbers, so the digest proves the record along with the line. */
-function recordSeed(length: number, cold: ColdCuts | undefined): number {
+/** The seed of a record's digest: FNV-1a over its fields, so the digest proves the record along with the line. */
+function recordSeed(length: number, cold: ColdCuts | undefined, calls: IndexRecord["calls"]): number {
 	let seed = Math.imul(0x811c9dc5 ^ length, 0x01000193);
 	for (const [key, cutStart, cutEnd] of cold ?? []) {
 		seed = Math.imul(seed ^ COLD_KEY_CODES[key]!, 0x01000193);
 		seed = Math.imul(seed ^ cutStart, 0x01000193);
 		seed = Math.imul(seed ^ cutEnd, 0x01000193);
 	}
+	if (calls === "?") seed = Math.imul(seed ^ 0x3f, 0x01000193);
+	else for (const id of calls ?? []) seed = Math.imul(seed ^ Bun.hash.crc32(id), 0x01000193);
 	return seed >>> 0;
 }
 
-/** A digest of the line `source[start, end)` and of the record of it that places `cold` in it. */
-function recordDigest(source: Buffer, start: number, end: number, cold: ColdCuts | undefined): string {
-	return lineDigest(source.subarray(start, end), recordSeed(end - start, cold));
-}
-
-const TOOL_CALL = Buffer.from('"toolCall"');
-const TOOL_CALL_BLOCK = Buffer.from('{"type":"toolCall","id":');
-
-/**
- * The ids of the tool calls in the content `source[start, end)` of an assistant reply, when every `"toolCall"` in it
- * opens a block as a writer of this program writes one; undefined otherwise, when only parsing it tells.
- */
-function toolCallIdsAt(source: Buffer, start: number, end: number): string[] | undefined {
-	const ids: string[] = [];
-	let mentions = 0;
-	for (let at = source.indexOf(TOOL_CALL, start); at !== -1 && at < end; at = source.indexOf(TOOL_CALL, at + 1))
-		mentions++;
-	for (
-		let at = source.indexOf(TOOL_CALL_BLOCK, start);
-		at !== -1 && at < end;
-		at = source.indexOf(TOOL_CALL_BLOCK, at + 1)
-	) {
-		const open = at + TOOL_CALL_BLOCK.length;
-		const close = source[open] === QUOTE ? stringEnd(source, open, end) : -1;
-		if (close === -1) return undefined;
-		try {
-			ids.push(JSON.parse(source.toString("utf8", open, close + 1)));
-		} catch {
-			return undefined;
-		}
-	}
-	return ids.length === mentions ? ids : undefined;
-}
-
-/** The tool call ids of the line `source[start, end)` as `cold` leaves its content on disk, for an assistant reply. */
-function coldToolCallIds(
+/** A digest of the line `source[start, end)` and of the record of it that places `cold` and `calls` in it. */
+function recordDigest(
 	source: Buffer,
 	start: number,
-	entry: SessionEntry,
+	end: number,
 	cold: ColdCuts | undefined,
-): string[] | undefined {
-	if (entry.type !== "message" || entry.message.role !== "assistant") return undefined;
-	const content = cold?.find(([key]) => key === "content");
-	return content && toolCallIdsAt(source, start + content[1], start + content[2]);
+	calls: IndexRecord["calls"],
+): string {
+	return lineDigest(source.subarray(start, end), recordSeed(end - start, cold, calls));
+}
+
+const blockMembers = new Members();
+
+/**
+ * The ids of the tool calls among the content blocks `source[start, end)` of an assistant reply, the array's own
+ * elements and nothing nested in them; `"?"` when a block's keys are spelled with escapes or given twice, or an id is
+ * no string: only a parse tells those.
+ */
+function contentCalls(source: Buffer, start: number, end: number): string[] | "?" {
+	let at = skipSpace(source, start, end);
+	if (source[at] !== OPEN_BRACKET) return "?";
+	const ids: string[] = [];
+	at = skipSpace(source, at + 1, end);
+	if (source[at] === CLOSE_BRACKET) return ids;
+	for (;;) {
+		const elementEnd = valueEnd(source, at, end);
+		if (elementEnd === -1) return "?";
+		if (source[at] === OPEN_BRACE) {
+			if (!readObject(source, at, elementEnd, blockMembers, false) || !blockMembers.plainKeys(source)) return "?";
+			if (blockMembers.plainString(source, blockMembers.find(source, "type")) === "toolCall") {
+				// A call without an id has none to answer.
+				const id = blockMembers.find(source, "id");
+				if (id !== -1) {
+					const value = blockMembers.plainString(source, id);
+					if (value === undefined) return "?";
+					ids.push(value);
+				}
+			}
+		}
+		at = skipSpace(source, elementEnd, end);
+		if (source[at] === CLOSE_BRACKET) return ids;
+		if (source[at] !== COMMA) return "?";
+		at = skipSpace(source, at + 1, end);
+	}
 }
 
 /** The parts of the skeleton bytes of the line `source[start, end)`: each payload `cold` places in it as `null`. */
@@ -649,9 +660,9 @@ export async function removeHistoryIndexes(directory: string): Promise<void> {
 	}
 }
 
-/** A record as the index writes it: offset, length, digest, and the payload places or null. */
+/** A record as the index writes it: offset, length, digest, the payload places or null, the tool calls or null. */
 function recordLine(record: IndexRecord): string {
-	return `${JSON.stringify([record.offset, record.length, record.digest, record.cold ?? null])}\n`;
+	return `${JSON.stringify([record.offset, record.length, record.digest, record.cold ?? null, record.calls ?? null])}\n`;
 }
 
 function isCount(value: unknown): value is number {
@@ -660,10 +671,14 @@ function isCount(value: unknown): value is number {
 
 /** `value` as a record of a line, when it has a record's shape; undefined for anything else. */
 function recordOf(value: unknown): IndexRecord | undefined {
-	if (!Array.isArray(value) || value.length !== 4) return undefined;
-	const [offset, length, digest, cold] = value;
+	if (!Array.isArray(value) || value.length !== 5) return undefined;
+	const [offset, length, digest, cold, listed] = value;
 	if (!isCount(offset) || !isCount(length) || typeof digest !== "string") return undefined;
-	if (cold === null) return { offset, length, digest, cold: undefined };
+	let calls: IndexRecord["calls"];
+	if (listed === "?") calls = "?";
+	else if (Array.isArray(listed) && listed.every(id => typeof id === "string")) calls = listed;
+	else if (listed !== null) return undefined;
+	if (cold === null) return calls === undefined ? { offset, length, digest, cold: undefined, calls } : undefined;
 	if (!Array.isArray(cold) || cold.length === 0) return undefined;
 	let after = 0;
 	for (const cut of cold) {
@@ -674,7 +689,7 @@ function recordOf(value: unknown): IndexRecord | undefined {
 		if (start < after || end <= start || end > length) return undefined;
 		after = end;
 	}
-	return { offset, length, digest, cold };
+	return { offset, length, digest, cold, calls };
 }
 
 /**
@@ -825,7 +840,7 @@ function readLinesProven(fd: number, from: number, to: number, indexed: readonly
 				if (
 					end < bytes.length &&
 					bytes[end] === NEWLINE &&
-					recordDigest(bytes, lineStart, end, record.cold) === record.digest
+					recordDigest(bytes, lineStart, end, record.cold, record.calls) === record.digest
 				) {
 					skeletonParts(bytes, lineStart, end, record.cold, skeletons);
 					chunk.push({ offset, length: record.length, at: lineStart, record });
@@ -885,16 +900,31 @@ function takeChunk(bytes: Buffer, chunk: readonly ChunkLine[], skeletons: Buffer
 		}
 		if (typeof taken.entry.id !== "string" || taken.entry.id.length === 0) return false;
 		read.records.push(line.record);
-		const { cold, digest } = line.record;
+		const { cold, calls } = line.record;
+		let { offset, length } = line;
+		let { digest } = line.record;
+		let seed = recordSeed(length, cold, calls);
+		let first = line.at;
+		let last = line.at + line.length;
+		while (first < last && isJsonSpace(bytes[first])) first++;
+		while (last > first && isJsonSpace(bytes[last - 1])) last--;
+		if (cold && (first !== line.at || last !== line.at + line.length)) {
+			// What stays on disk is the record without the whitespace around it (a CRLF): a rewrite copying it writes
+			// the line as it writes any other.
+			offset += first - line.at;
+			length = last - first;
+			seed = 0;
+			digest = lineDigest(bytes.subarray(first, last), seed);
+		}
 		read.lines.push({
 			entry: taken.entry,
-			offset: line.offset,
-			length: line.length,
+			offset,
+			length,
 			cold: cold?.map(([key]) => key),
 			fingerprint: taken.fingerprint,
 			digest,
-			seed: recordSeed(line.length, cold),
-			toolCallIds: coldToolCallIds(bytes, line.at, taken.entry, cold),
+			seed,
+			toolCallIds: Array.isArray(calls) ? calls : undefined,
 		});
 	}
 	return next === parsed.length;

@@ -2028,6 +2028,7 @@ export class SessionManager {
 		cold.cool(
 			this.#entries,
 			entry => hot.has(entry) || holdsCheckpointState(entry),
+			entry => this.#serializedLine(entry).slice(0, -1),
 			entry => {
 				if (entry.type === "message") forgetConversion(entry.message);
 			},
