@@ -160,12 +160,15 @@ describe("HTML export template", () => {
 		const repoRoot = path.resolve(packageDir, "../..");
 		const packWorkspace = path.join(tempRoot, "pack-workspace");
 		const packageRel = path.relative(repoRoot, packageDir).split(path.sep).join("/");
-		const rootManifest = await Bun.file(path.join(repoRoot, "package.json")).json();
-		rootManifest.workspaces = { packages: [packageRel], catalog: rootManifest.workspaces.catalog };
-		await Bun.write(path.join(packWorkspace, "package.json"), JSON.stringify(rootManifest));
-		await Bun.write(path.join(packWorkspace, "bun.lock"), Bun.file(path.join(repoRoot, "bun.lock")));
+		// The workspace as it is, by its manifests: a package beside this one is found by its place in it.
+		const { workspaces } = await Bun.file(path.join(repoRoot, "package.json")).json();
+		const manifests = workspaces.packages.map((place: string) => `${place}/package.json`);
+		for (const pattern of ["package.json", "bun.lock", ...manifests]) {
+			for await (const file of new Bun.Glob(pattern).scan(repoRoot)) {
+				await Bun.write(path.join(packWorkspace, file), Bun.file(path.join(repoRoot, file)));
+			}
+		}
 		const packDir = path.join(packWorkspace, packageRel);
-		await Bun.write(path.join(packDir, "package.json"), Bun.file(path.join(packageDir, "package.json")));
 		await fs.cp(productionDir, path.join(packDir, "dist"), { recursive: true });
 		const hostedAssets = ["shell.html", "template.css", "template.js", "share-loader.js"];
 		for (const name of ["template.html.txt", "viewer.generated.json", ...hostedAssets]) {
