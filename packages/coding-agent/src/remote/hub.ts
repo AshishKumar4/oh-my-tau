@@ -237,8 +237,9 @@ const mergeTerminals = mergeChanges("id");
 function streamOf(frame: Record<string, unknown>): { stream: string; how?: How } {
 	if (typeof frame.s === "number") {
 		// A whole entry, with its output or its pictures, is asked for by itself: no word of the session waits behind it.
-		const isEntry = isRecord(frame.f) && frame.f.type === "response" && frame.f.command === "get_entry";
-		return { stream: isEntry ? `e:${String(frame.f.id)}` : `s:${frame.s}` };
+		if (isRecord(frame.f) && frame.f.type === "response" && frame.f.command === "get_entry")
+			return { stream: `e:${String(frame.f.id)}` };
+		return { stream: `s:${frame.s}` };
 	}
 	// A list or a file goes in pieces of its own: nothing else waits behind them.
 	if (frame.t === "list" || frame.t === "read") return { stream: `f:${String(frame.id)}` };
